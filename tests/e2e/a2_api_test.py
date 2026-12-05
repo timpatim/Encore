@@ -102,30 +102,42 @@ try:
     b3 = call(S, P + "/branches", {"how": "clips", "source": "b1", "leaf": t4, "upto": 3})
     B3 = b3["branch"]["id"]
     st = b3["project"]["branch_states"][B3]
-    check("duplicate with clips 1-3: taken over by reference", st["base"] == [t1, t2a, t3] and st["has_takes"], st)
+    cp = {int(k): v for k, v in (b3.get("copies") or {}).items()}
+    recs = {t["id"]: t.get("record") or t for c in call(S, P + "/takes")["clips"] for t in c["takes"]}
+    c1, c2, c3 = cp.get(1), cp.get(2), cp.get(3)
+    check("0.60: duplicate with clips 1-3: real copies, takes of the new branch", sorted(cp) == [1, 2, 3] and st["has_takes"]
+          and all(recs.get(c, {}).get("studio", {}).get("branch") == B3 for c in (c1, c2, c3)) and not {c1, c2, c3} & {t1, t2a, t3}, (cp, st))
+    check("…each after the copy before it, on the new branch's master line, its origin noted",
+          recs[c2]["studio"].get("predecessor") == c1 and recs[c3]["studio"].get("predecessor") == c2 and recs[c2].get("parent") == c1
+          and all(recs[c]["studio"].get("line") for c in (c1, c2, c3))
+          and recs[c3]["studio"].get("copy_of") == {"take": t3, "branch": "b1"}, recs.get(c3, {}).get("studio"))
+    folder = f"{root}/projets/rue/takes"
+    check("…with files of their own (video, latent)", all(os.path.isfile(f"{folder}/clip_{k:03d}/{cp[k]}.{e}") for k in (1, 2, 3) for e in ("mp4", "safetensors")))
     m3 = call(S, P + f"/plan?branch={B3}")
-    check("its master plan: clips 1-3 read-only", m3["locked"] == 3 and m3["chain"] == [t1, t2a, t3], m3.get("locked"))
-    # (before its own first take: its master plan is still free, 0.48)
+    check("its master plan: clips 1-3 launched (its master line)", m3["locked"] == 3 and m3["takes"] == {"1": c1, "2": c2, "3": c3}, (m3.get("locked"), m3.get("takes")))
     m3["plan"]["subjects"]["rue"]["pictures"][0]["file"] = "fillette"
-    call(S, P + "/plan", {"branch": B3, "plan": m3["plan"]}, "PUT")
-    m3b = call(S, P + f"/plan?branch={B3}")["plan"]
-    check("a clip taken over keeps the subjects it was made with", m3b["clips"][0]["defs"]["subjects"]["rue"]["pictures"][0]["file"] == "rue"
-          and m3b["subjects"]["rue"]["pictures"][0]["file"] == "fillette", m3b["clips"][0].get("defs"))
-    out = call(S, P + "/generate", {"clip": 2, "after": t1, "branch": B3})
-    check("0.48.2: a clip taken over gets a new take, a variant of this branch", out.get("HTTP") is None and out.get("record", {}).get("studio", {}).get("branch") == B3, out)
+    out = call(S, P + "/plan", {"branch": B3, "plan": m3["plan"]}, "PUT")
+    check("…its subjects stay editable until its own first take (the copies keep theirs)", out.get("HTTP") is None
+          and next(t.get("record") or t for c in call(S, P + "/takes")["clips"] for t in c["takes"] if t["id"] == c1) == recs[c1], out.get("error") or out.get("HTTP"))
+    out = call(S, P + "/generate", {"clip": 2, "after": c1, "branch": B3})
+    check("a copy gets a new take, a variant of this branch", out.get("HTTP") is None and out.get("record", {}).get("studio", {}).get("branch") == B3, out)
     run()
-    jb = call(S, P + "/generate", {"clip": 4, "after": t3, "branch": B3}); run(); t4c = take_of(jb)
+    jb = call(S, P + "/generate", {"clip": 4, "after": c3, "branch": B3}); run(); t4c = take_of(jb)
     rec = next((t["record"] for c in call(S, P + "/takes")["clips"] for t in c["takes"] if t["id"] == t4c), {})
-    check("clip 4 in the new branch, after the clip taken over", t4c and rec.get("studio", {}).get("branch") == B3 and rec["studio"]["predecessor"] == t3, rec.get("studio", {}).get("branch"))
-    check("its twig goes through the clips taken over", call(S, P + f"/plan?branch={B3}&leaf={t4c}")["chain"] == [t1, t2a, t3, t4c])
-    out = call(S, P + "/branches/b1", method="DELETE")
-    check("deleting a branch keeps the takes another one takes over", out.get("needs_confirm") and out.get("kept") == 3, out)
+    check("clip 4 in the new branch, after the copy of clip 3", t4c and rec.get("studio", {}).get("branch") == B3 and rec["studio"]["predecessor"] == c3, rec.get("studio", {}).get("branch"))
+    check("its twig goes through the copies", call(S, P + f"/plan?branch={B3}&leaf={t4c}")["chain"] == [c1, c2, c3, t4c])
     b4 = call(S, P + "/branches", {"how": "clips", "source": "b1", "leaf": t4, "upto": 2})
     todo = call(S, P + f"/branches/{b4['branch']['id']}/fill", {"dry_run": True})
-    check("▶▶ in a duplicated branch starts after the clips taken over", todo.get("items") and todo["items"][0]["clip"] == 3, todo)
+    check("▶▶ in a duplicated branch starts after its copies", todo.get("items") and todo["items"][0]["clip"] == 3, todo)
+    n1 = sum(1 for r in recs.values() if (r.get("studio") or {}).get("branch") == "b1")
+    out = call(S, P + "/branches/b1", method="DELETE")
+    check("deleting the branch it comes from: all its takes go (nothing is kept for another branch)", out.get("needs_confirm") and out.get("delete") >= n1 and "kept" not in out, out)
+    out = call(S, P + "/branches/b1?confirm=1", method="DELETE")
+    check("…deleted", out.get("deleted"), out)
     call(S, P + "/assemble", {"clip": 4, "take": t4c}); run()
     ex = call(S, P + "/exports")["exports"]
-    check("assembly in the duplicated branch", ex and ex[0]["takes"] == {"1": t1, "2": t2a, "3": t3, "4": t4c}, [e.get("takes") for e in ex][:1])
+    check("the copies do not depend on it: assembly in the duplicated branch", ex and ex[0]["takes"] == {"1": c1, "2": c2, "3": c3, "4": t4c}
+          and ex[0].get("status", "done") != "error", [e.get("takes") for e in ex][:1])
 
     # ---------------- the essence of the project: mode, video, song, context; the same for every branch
     out = call(S, P + "/essence", {"context_frames": 90}, "PUT")

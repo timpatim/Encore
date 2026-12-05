@@ -58,6 +58,18 @@
         "MinimaxH3LatentUpscalerNode2D"
       ],
       "why": "latent upscale (LBH 3D and 2D nodes)"
+    },
+    {
+      "id": "facerefine",
+      "name": "ComfyUI-H3-FaceRefine",
+      "url": "https://github.com/Carasibana/ComfyUI-H3-FaceRefine.git",
+      "folder": "ComfyUI-H3-FaceRefine",
+      "required": false,
+      "nodes": [
+        "H3FaceTrackCrop",
+        "H3FaceStitch"
+      ],
+      "why": "refining distant faces (optional)"
     }
   ]
 }

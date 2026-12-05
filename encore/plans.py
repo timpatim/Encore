@@ -6,7 +6,7 @@ scene). What can still change is stored here, in plans.json:
 
     {"masters": {branch id: plan},                         the plan of a branch before any take (« plan maître »)
      "suites":  {take id: {"after": k, "plan": plan}},     what comes after a take: clips k+1..N, header included
-     "frozen":  {branch id: {"clips": k, "subjects": [names]}}}   what of a master plan no longer changes (0.48)
+     "frozen":  {}}   (0.48 to 0.53.7; 0.53.8: what is frozen is read from the generations, see frozen_of)
 
 The master line (0.48): the takes made from the master plan itself (studio.line), one per clip, in a row at the
 top of the branch; they have no suite of their own, what follows them is the master plan. Once a branch has a take
@@ -48,6 +48,18 @@ FROZEN_HEADER = ("mode", "start_video", "context_frames")
 
 def _copy(value):
     return json.loads(json.dumps(value))
+
+
+def bare_clips(clips):
+    """0.52.3: the clips of a master plan without the 'defs' a generated clip carries (the subjects and files it was
+    made with): a clip to generate takes the subjects of the master plan. A duplicated branch's master plan starts
+    from a twig's plan, whose generated clips have them."""
+    out = []
+    for clip in clips or []:
+        if isinstance(clip, dict) and "defs" in clip:
+            clip = {k: v for k, v in clip.items() if k != "defs"}
+        out.append(clip)
+    return out
 
 
 def load(path: Path):
@@ -163,54 +175,25 @@ def fits_map(path: Path, known=None, pending=None):
     return out
 
 
-def base_of(path: Path, branch_id):
-    """[take id or None of clips 1..k] a duplicated branch takes over from another branch ([] otherwise); None: a
-    clip left free between two portions (0.49)."""
-    from . import projects
-    try:
-        meta = projects.read_meta(path)
-    except (OSError, ValueError, StudioError):
-        return []
-    branch = next((b for b in meta.get("branches") or [] if b["id"] == branch_id), None)
-    return projects.branch_base(branch)
-
-
-def kept_of(path: Path, branch_id):
-    """{clip index: take id} of the clips a duplicated branch takes over."""
-    return {i: t for i, t in enumerate(base_of(path, branch_id), start=1) if t}
-
-
-def holes_of(path: Path, branch_id):
-    """0.49: the clips left free before the last clip a duplicated branch takes over (their frames are locked,
-    so that the portions after them stay at their moment of the song)."""
-    base = base_of(path, branch_id)
-    return [i for i, t in enumerate(base, start=1) if not t]
-
-
 def selection_prefer(path: Path, branch_id):
-    """Where a twig meets a new scene, it follows the selection (when it is in this branch); the clips a branch
-    takes over always come first."""
+    """Where a twig meets a new scene, it follows the selection (when it is in this branch)."""
     sel = takes.read_selection(path)
-    out = {k: v for k, v in sel.items() if k != "branch"} if sel.get("branch") in (None, branch_id) else {}
-    out.update(kept_of(path, branch_id))
-    return out
+    return {k: v for k, v in sel.items() if k != "branch"} if sel.get("branch") in (None, branch_id) else {}
 
 
-def chain(path: Path, leaf_id, known=None, pending=None, prefer=None, branch=None):
+def chain(path: Path, leaf_id, known=None, pending=None, prefer=None, partial=False):
     """[(clip index, take id, record or None)] from clip 1 to the leaf, following the predecessors; at a new scene
     (✂), the take chosen in `prefer` ({clip index: take id}, the selection) for the clip before when the new scene
     fits after it (cut_fits). known: records_by_id(path) if already read. pending: {take id: (clip index,
     pseudo-record)} for generations still waiting (their take id is known at launch). Raises StudioError when a
-    link is missing. branch (0.49): the twig is read in that branch: a clip it takes over after a clip left free
-    follows its own take of that clip (the one of `prefer` when it is one, otherwise the one of its master line).
+    link is missing. partial (0.53.6): a new scene launched before the clips ahead of it have a take ends the chain there (it starts
+    at that scene) instead of raising; plan_of composes the clips before it from the master plan.
     """
     known = records_by_id(path) if known is None else known
     pending = _pending_of(path) if pending is None else pending
     prefer = prefer or {}
     masters = None
-    kept = kept_of(path, branch) if branch else {}
-    line = None
-    out, take_id, seen = [], leaf_id, set()
+    out, take_id, seen, jumped = [], leaf_id, set(), False
     while take_id:
         if take_id in seen:
             raise StudioError(_t("plans.chain_loop", take_id=take_id))
@@ -221,22 +204,35 @@ def chain(path: Path, leaf_id, known=None, pending=None, prefer=None, branch=Non
             index, record = pending[take_id]
         else:
             raise StudioError(_t("plans.take_missing", take_id=take_id))
-        if out and index != out[-1][0] - 1:
+        if out and index != out[-1][0] - 1 and not jumped:
             raise StudioError(_t("plans.chain_broken", take_id=take_id))
+        jumped = False
         out.append((index, take_id, record))
         nxt = predecessor_of(record)
-        if kept and kept.get(index) == take_id and index > 1 and (index - 1) not in kept:
-            # a portion taken over after a clip left free: it follows the branch's own take of that clip
-            fill = prefer.get(index - 1)
-            mine = (known.get(fill) or pending.get(fill)) if fill else None
-            if not (mine and int(mine[0]) == index - 1 and branch_of(mine[1]) == branch):
-                line = line_of(path, branch, known, pending) if line is None else line
-                fill = line.get(index - 1)
-            if not fill or fill in kept.values():
-                raise StudioError(_t("plans.portion_hole", index=index - 1))
-            take_id = fill
-            continue
+        if nxt and nxt not in known and nxt not in pending and is_cut(index, record):
+            nxt = None          # 0.54.2: a new scene whose take before was deleted: alone, like one made first
         alt = prefer.get(index - 1)
+        if not nxt and index > 1:
+            # 0.53.6: a new scene launched before the clip ahead of it had a take: it follows the take of that clip
+            # chosen in `prefer` when it is in its branch, else the one of its branch's master line
+            own_branch = branch_of(record)
+            cand = alt if alt and (alt in known or alt in pending) and int((known.get(alt) or pending.get(alt))[0]) == index - 1 \
+                and branch_of((known.get(alt) or pending.get(alt))[1]) == own_branch else None
+            if not cand:
+                cand = line_of(path, own_branch, known, pending).get(index - 1)
+            if not cand:
+                if partial:
+                    # 0.53.9: across the gap, the twig goes on with the take chosen before it (the selection)
+                    back = [k for k, v in prefer.items() if isinstance(k, int) and k < index - 1 and v
+                            and (v in known or v in pending) and int((known.get(v) or pending.get(v))[0]) == k
+                            and branch_of((known.get(v) or pending.get(v))[1]) == own_branch]
+                    if not back:
+                        break
+                    take_id, jumped = prefer[max(back)], True
+                    continue
+                raise StudioError(_t("plans.clip_before_missing", index=index - 1), code="clip_before_missing")
+            take_id = cand
+            continue
         if alt and alt != nxt and is_cut(index, record) and (alt in known or alt in pending):
             masters = load(path)["masters"] if masters is None else masters
             prev = (known.get(alt) or pending.get(alt))[1]
@@ -244,9 +240,16 @@ def chain(path: Path, leaf_id, known=None, pending=None, prefer=None, branch=Non
                 nxt = alt
         take_id = nxt
     out.reverse()
-    if out and out[0][0] != 1:
+    if out and out[0][0] != 1 and not (partial and is_cut(out[0][0], out[0][2]) and not predecessor_of(out[0][2])):
         raise StudioError(_t("plans.chain_broken", take_id=out[0][1]))
     return out
+
+
+def gaps_of(links):
+    """0.53.9: the clips without a take in a partial chain ([(index, take id, record)]), before its last clip."""
+    have = {i for i, _t, _r in links}
+    last = max(have) if have else 0
+    return [i for i in range(1, last + 1) if i not in have]
 
 
 # --------------------------------------------------------------------------- the master line, the frozen master
@@ -255,11 +258,11 @@ def is_line(record):
 
 
 def line_of(path: Path, branch_id, known=None, pending=None):
-    """{clip index: take id} of the master line of a branch: the clips it takes over (duplicated branch), then its
-    takes made from the master plan (generations waiting included), the oldest one when there are several."""
+    """{clip index: take id} of the master line of a branch: its takes made from the master plan (generations
+    waiting included; 0.60: the takes copied into a duplicated branch too), the oldest one when there are several."""
     known = records_by_id(path) if known is None else known
     pending = _pending_of(path) if pending is None else pending
-    out = kept_of(path, branch_id)
+    out = {}
     found = [(index, record.get("saved_at") or 0, take_id) for take_id, (index, record) in known.items()
              if is_line(record) and branch_of(record) == branch_id]
     found += [(index, float("inf"), take_id) for take_id, (index, record) in pending.items()
@@ -278,45 +281,62 @@ def line_end(line):
 
 
 def has_own_takes(path: Path, branch_id, known=None, pending=None):
-    """True when a branch has a take of its own (not one it takes over) or a generation waiting."""
+    """True when a branch has a take or a generation waiting."""
     known = records_by_id(path) if known is None else known
     pending = _pending_of(path) if pending is None else pending
-    base = set(kept_of(path, branch_id).values())
-    return (any(branch_of(r) == branch_id and t not in base for t, (_i, r) in known.items())
+    return (any(branch_of(r) == branch_id for _t, (_i, r) in known.items())
             or any(branch_of(r) == branch_id for _t, (_i, r) in pending.items()))
 
 
 def frozen_of(path: Path, branch_id, known=None, pending=None):
-    """What of a branch's master plan no longer changes: {"clips": k, "subjects": [names]}, or None while the
-    branch has no take of its own and no generation waiting."""
+    """What of a branch's master plan no longer changes, or None while the branch has no take of its own and no
+    generation waiting: {"clips": k, "launched": [indices], "subjects": [names]}.
+    0.53.6: only the clips launched on the master line are frozen (a take, or a generation waiting or running), not
+    the whole plan; k is the last of them. The clips before k that were not launched stay editable, but nothing is
+    inserted, removed or moved before k (the launched clips keep their place), and in a timed plan (music video,
+    edited video) their length and link stay (the launched clips keep their moment). The subjects stay frozen from
+    the first generation of the branch: it is the contract of the branch."""
+    known = records_by_id(path) if known is None else known
+    pending = _pending_of(path) if pending is None else pending
     if not has_own_takes(path, branch_id, known, pending):
         return None
-    data = load(path)
-    item = data["frozen"].get(branch_id)
-    if item is None:     # a branch with takes made before 0.48: frozen as it is now
-        item = _snapshot(data, branch_id)
-        data["frozen"][branch_id] = item
-        save(path, data)
-    return _copy(item)
+    launched = sorted(line_of(path, branch_id, known, pending))
+    return {"clips": max(launched) if launched else 0, "launched": launched,
+            "subjects": used_subjects(path, branch_id, known, pending)}
 
 
-def _snapshot(data, branch_id):
-    master_plan = data["masters"].get(branch_id) or {}
-    return {"clips": len(master_plan.get("clips") or []), "subjects": sorted((master_plan.get("subjects") or {}).keys())}
+def used_subjects(path: Path, branch_id, known=None, pending=None):
+    """0.53.8: the subjects of a branch's master plan that a generation used: those of its own takes and of its
+    generations waiting or running (each one keeps the names it used). The others stay free. A take that does not
+    say (made before the subjects were recorded) holds them all."""
+    known = records_by_id(path) if known is None else known
+    pending = _pending_of(path) if pending is None else pending
+    names = set(((load(path)["masters"].get(branch_id) or {}).get("subjects") or {}).keys())
+    used = set()
+    for take_id, (_index, record) in list(known.items()) + list(pending.items()):
+        if branch_of(record) != branch_id or ((record.get("studio") or {}).get("copy_of")):
+            continue        # 0.60: a take copied into a duplicated branch keeps the subjects it was made with
+        defs = (((portion_of(record) or {}).get("clip") or {}).get("defs") or {})
+        if "subjects" not in defs:
+            return sorted(names)
+        used |= set(defs.get("subjects") or [])
+    return sorted(used & names)
+
+
+def timed(plan):
+    """0.53.6: a plan whose clips have a moment (music video, edited video): lengths before a clip place it."""
+    plan = plan or {}
+    return plan.get("mode") == "music_video" or isinstance(plan.get("edit_video"), dict)
 
 
 def freeze(path: Path, branch_id, index=None, subjects=(), known=None, pending=None):
-    """A generation of the branch is launched (before it is queued): the master plan is frozen as it is, if it was
-    not already; a clip of the master line freezes that clip and the subjects it uses."""
-    active = has_own_takes(path, branch_id, known, pending)
+    """0.53.8: nothing to write: what a generation freezes is read from the generations themselves (frozen_of:
+    the clips launched on the master line, the subjects the takes and the generations waiting used). The record
+    of the frozen parts kept by older versions is dropped."""
     data = load(path)
-    item = data["frozen"].get(branch_id) if active else None
-    item = _copy(item) if item else _snapshot(data, branch_id)
-    if index:
-        item["clips"] = max(int(item["clips"]), int(index))
-    item["subjects"] = sorted(set(item["subjects"]) | set(subjects or ()))
-    data["frozen"][branch_id] = item
-    save(path, data)
+    if branch_id in data["frozen"]:
+        del data["frozen"][branch_id]
+        save(path, data)
 
 
 def _frozen_files(plan, item):
@@ -329,7 +349,8 @@ def _frozen_files(plan, item):
         out.update(p.get("file") for p in subject.get("pictures") or [] if isinstance(p, dict))
         if subject.get("voice"):
             out.add(subject["voice"])
-    for clip in (plan.get("clips") or [])[:item["clips"]]:
+    clips = plan.get("clips") or []
+    for clip in [clips[i - 1] for i in item.get("launched", range(1, int(item.get("clips") or 0) + 1)) if 0 < i <= len(clips)]:
         anchors = (clip or {}).get("anchors") or {}
         out.update(x for x in (anchors.get("first"), anchors.get("last")) if x)
         out.update(k.get("file") for k in anchors.get("keyframes") or [] if isinstance(k, dict))
@@ -346,12 +367,19 @@ def master_frozen_problems(path: Path, branch_id, new_plan):
     if not item:
         return []
     old = load(path)["masters"].get(branch_id) or {}
-    kept = kept_of(path, branch_id)      # the clips taken over are never read from the master plan
     old_clips, new_clips = old.get("clips") or [], new_plan.get("clips") or []
     problems = []
     k = min(item["clips"], len(old_clips))
-    if len(new_clips) < k or any(_copy(new_clips[i]) != _copy(old_clips[i]) for i in range(k) if (i + 1) not in kept):
-        problems.append(_t("plans.frozen_clips", k=k))
+    old_clips, new_clips = bare_clips(old_clips), bare_clips(new_clips)
+    launched = [i for i in item.get("launched", range(1, k + 1)) if i <= k]
+    if len(new_clips) < k or any(_copy(new_clips[i - 1]) != _copy(old_clips[i - 1]) for i in launched):
+        problems.append(_t("plans.frozen_clips_launched", clips=", ".join(map(str, launched)) or str(k)))
+    elif timed(old):
+        # 0.53.6: before the last clip launched, the free clips keep their length and their link (moments)
+        moved = [i for i in range(1, k) if i not in launched
+                 and any((new_clips[i - 1] or {}).get(f) != (old_clips[i - 1] or {}).get(f) for f in ("frames", "continue"))]
+        if moved:
+            problems.append(_t("plans.frozen_lengths", clips=", ".join(map(str, moved)), k=k))
     old_subjects, new_subjects = old.get("subjects") or {}, new_plan.get("subjects") or {}
     changed = [n for n in item["subjects"] if n in old_subjects and _copy(new_subjects.get(n)) != _copy(old_subjects[n])]
     if changed:
@@ -374,7 +402,9 @@ def master(path: Path, branch_id):
 
 def set_master(path: Path, branch_id, plan):
     data = load(path)
-    data["masters"][branch_id] = _copy(plan)
+    plan = _copy(plan)
+    plan["clips"] = bare_clips(plan.get("clips") or [])
+    data["masters"][branch_id] = plan
     save(path, data)
 
 
@@ -386,6 +416,15 @@ def suite(path: Path, take_id):
 def set_suite(path: Path, take_id, after: int, plan):
     data = load(path)
     data["suites"][take_id] = {"after": int(after), "plan": _copy(plan)}
+    save(path, data)
+
+
+def copy_suites(path: Path, renamed):
+    """0.60: the takes copied into a duplicated branch keep the plan after them (renamed: {old id: new id})."""
+    data = load(path)
+    for old, new in renamed.items():
+        if old in data["suites"]:
+            data["suites"][new] = _copy(data["suites"][old])
     save(path, data)
 
 
@@ -408,68 +447,44 @@ def plan_of(path: Path, branch_id, leaf_id=None, known=None, pending=None, proje
         plan.setdefault("clips", [])
         if project_name:
             plan["project"] = project_name
-        kept = kept_of(path, branch_id)
+        plan["clips"] = bare_clips(plan["clips"])
         frozen = frozen_of(path, branch_id, known, pending)
         out = {"plan": plan, "locked": 0, "chain": [], "takes": {}}
-        if kept:
-            # a duplicated branch: its master plan starts with the clips it takes over, read-only; the clips left
-            # free between them (0.49) stay editable ("free"), their length locked
-            known = records_by_id(path) if known is None else known
-            clips = list(plan["clips"])
-            last = max(kept)
-            while len(clips) < last:
-                clips.append({})
-            for i, take_id in kept.items():
-                if take_id not in known:
-                    raise StudioError(_t("plans.take_missing", take_id=take_id))
-                record = known[take_id][1]
-                clips[i - 1] = locked_entry(portion_of(record), record)
-            plan["clips"] = clips
-            prefix = []
-            while (len(prefix) + 1) in kept:
-                prefix.append(kept[len(prefix) + 1])
-            out = {"plan": plan, "locked": last, "chain": prefix, "takes": dict(kept)}
-            holes = [i for i in range(1, last + 1) if i not in kept]
-            if holes:
-                out["holes"] = holes
         if frozen:
-            # a frozen master plan: its first clips are read-only (with the take of the master line that made them)
+            # a frozen master plan: its clips launched on the master line are read-only (with their take); 0.53.6:
+            # those before the last one that were not launched stay editable ("free")
             out["locked"] = max(out["locked"], min(frozen["clips"], len(plan["clips"])))
             out["takes"] = line_of(path, branch_id, known, pending)
             out["frozen"] = frozen
-        if out.get("holes"):
+        launched = set(frozen["launched"]) if frozen else set()
+        free = [i for i in range(1, out["locked"] + 1) if i not in launched] if frozen else []
+        if free:
             # 0.49: the clips left free stay editable like any clip of a master plan (until the master line freezes
             # them); only their length and link are locked (lock_length)
-            out["free"] = [i for i in out["holes"] if not (frozen and i <= int(frozen["clips"]))]
-        return out
-    kept = kept_of(path, branch_id)
-    if leaf_id in kept.values():
-        # a clip a duplicated branch takes over: what follows is the master plan of that branch; the twig up to it
-        # goes through the branch's own takes of the clips left free (0.49), when they are made
-        master_view = plan_of(path, branch_id, None, known, pending, project_name)
-        try:
-            links = chain(path, leaf_id, known, pending, selection_prefer(path, branch_id) if prefer is None else prefer,
-                          branch=branch_id)
-        except StudioError:
-            return master_view
-        plan = master_view["plan"]
-        clips = []
-        for _index, _take_id, record in links:
-            clips.append(locked_entry(portion_of(record), record))
-        plan["clips"] = clips + (plan.get("clips") or [])[len(links):]
-        out = dict(master_view, chain=[t for _i, t, _r in links])
-        out["takes"] = {**master_view["takes"], **{i: t for i, t, _r in links}}
+            out["free"] = sorted(free)
         return out
     links = chain(path, leaf_id, known, pending, selection_prefer(path, branch_id) if prefer is None else prefer,
-                  branch=branch_id if kept else None)
+                  partial=True)
+    # 0.53.6/0.53.9: a twig with clips that have no take yet (before a new scene launched early): those clips come
+    # from the master plan of its branch, read-only here, without a take (chain: None)
+    by = {i: (t, r) for i, t, r in links}
+    gaps = gaps_of(links)
+    master_clips = _copy((data["masters"].get(branch_of(links[-1][2]) if links else branch_id) or {}).get("clips") or [])
+    if gaps and len(master_clips) < max(gaps):
+        raise StudioError(_t("plans.clip_before_missing", index=max(gaps)), code="clip_before_missing")
+    last = links[-1][0] if links else 0
     item = data["suites"].get(leaf_id)
     if item is None:
         # a take without a suite (made before its suite was written): the master after its clip
         base = _copy(data["masters"].get(branch_id) or {"clips": []})
-        item = {"after": len(links), "plan": dict(base, clips=(base.get("clips") or [])[len(links):])}
+        item = {"after": last, "plan": dict(base, clips=(base.get("clips") or [])[last:])}
     plan = head(item["plan"])
     clips = []
-    for index, _take_id, record in links:
+    for index in range(1, last + 1):
+        if index not in by:
+            clips += bare_clips([master_clips[index - 1]])
+            continue
+        _take_id, record = by[index]
         portion = portion_of(record)
         if not portion:
             raise StudioError(_t("plans.take_without_portion", take_id=_take_id))
@@ -478,8 +493,8 @@ def plan_of(path: Path, branch_id, leaf_id=None, known=None, pending=None, proje
     plan["clips"] = clips
     if project_name:
         plan["project"] = project_name
-    return {"plan": plan, "locked": len(links), "chain": [t for _i, t, _r in links],
-            "takes": {i: t for i, t, _r in links}}
+    return {"plan": plan, "locked": last, "chain": [by[i][0] if i in by else None for i in range(1, last + 1)],
+            "takes": {i: t for i, t, _r in links}, **({"gaps": gaps} if gaps else {})}
 
 
 def suite_from(plan, locked: int):
@@ -494,11 +509,11 @@ def save_twig_plan(path: Path, branch_id, leaf_id, plan, known=None):
     twig are the portions of its takes: they are not stored again."""
     if not isinstance(plan, dict) or not isinstance(plan.get("clips"), list):
         raise StudioError(_t("projects.the_plan_must_be_a_json"))
-    kept = kept_of(path, branch_id)
-    if not leaf_id or leaf_id in kept.values():
+    if not leaf_id:
         set_master(path, branch_id, plan)
-        return max(kept) if kept else 0
-    locked = len(chain(path, leaf_id, known, prefer=selection_prefer(path, branch_id), branch=branch_id if kept else None))
+        return 0
+    links = chain(path, leaf_id, known, prefer=selection_prefer(path, branch_id), partial=True)
+    locked = links[-1][0] if links else 0
     set_suite(path, leaf_id, locked, suite_from(plan, locked))
     return locked
 

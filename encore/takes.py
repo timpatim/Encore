@@ -125,6 +125,13 @@ def predecessor(record):
     return studio.get("predecessor") or (record or {}).get("parent")
 
 
+def lone(record, known):
+    """0.54.2: a take with no take before it: a new scene made alone, or one whose take before was deleted (only a
+    new scene outlives the take before it: the takes that continue one go with it)."""
+    pred = predecessor(record)
+    return not pred or pred not in known
+
+
 def listing(project: Path, names=None):
     """What the Takes screen shows: every take (with its record and preview), by clip, and the selection.
     names: {clip index: name} for the column headers (from the selected twig's plan); the clips listed go
@@ -173,11 +180,29 @@ def select_chain(project: Path, plan_raw, index: int, take_id: str, branch=None,
         if alt and alt != prev and alt in known and follows(cur, known[cur][1], alt, fits):
             prev = alt
         cur, i = prev, i - 1
+    if same and i >= 1 and (not cur or cur not in known):
+        # 0.53.9: a new scene made before the clips ahead of it: the takes chosen before it stay chosen
+        for k in range(1, i + 1):
+            if old.get(k) in known:
+                selection[k] = old[k]
     # after: kept while each one follows the one before
     i, prev = index + 1, take_id
     while same and old.get(i) in known and follows(old[i], known[old[i]][1], prev, fits):
         selection[i] = prev = old[i]
         i += 1
+    if same:
+        # 0.53.9: after a gap (or a take dropped), the portions that start again at a new scene made alone stay chosen
+        last = i - 1
+        for k in sorted(x for x in old if isinstance(x, int) and x > i):
+            t = old[k]
+            if t not in known or known[t][0] != k:
+                break
+            if k == last + 1:
+                if not follows(t, known[t][1], prev, fits):
+                    break
+            elif not lone(known[t][1], known):
+                break
+            selection[k], prev, last = t, t, k
     write_selection(project, selection)
     return selection
 
@@ -190,14 +215,28 @@ def save_selection(project: Path, plan_raw, selection, fits=None, pending=None):
     clean = {}
     if (selection or {}).get("branch"):
         clean["branch"] = str(selection["branch"])
-    prev, index = None, 1
-    while True:
-        take_id = (selection or {}).get(index, (selection or {}).get(str(index)))
-        if not take_id or take_id not in known or known[take_id][0] != index or (
-                index > 1 and not follows(take_id, known[take_id][1], prev, fits)) or (index == 1 and predecessor(known[take_id][1])):
+    # 0.53.9: a selection may have gaps: after a clip without a take it goes on at a new scene made before the clips
+    # ahead of it (a take without a predecessor); a take right after another one must follow it, as before
+    picks = {}
+    for k, v in (selection or {}).items():
+        if str(k).isdigit() and v:
+            picks[int(k)] = v
+    prev, last = None, 0
+    for index in sorted(picks):
+        take_id = picks[index]
+        if take_id not in known or known[take_id][0] != index:
+            break
+        record = known[take_id][1]
+        if index == 1:
+            ok = not predecessor(record)
+        elif index == last + 1 and prev:
+            ok = follows(take_id, record, prev, fits)
+        else:
+            ok = lone(record, known)
+        if not ok:
             break
         clean[index] = prev = take_id
-        index += 1
+        last = index
     write_selection(project, clean)
     return clean
 
@@ -231,3 +270,58 @@ def plan_video(plan):
         if isinstance(plan.get(key), dict):
             return plan[key]
     return None
+
+
+# --------------------------------------------------------------------------- 0.60: a take copied into another branch
+def new_take_id(seed):
+    """A take id like those ComfyUI's outputs get: s<seed>_<8 hex digits>."""
+    import secrets
+    try:
+        seed = int(seed)
+    except (TypeError, ValueError):
+        seed = 0
+    return f"s{abs(seed)}_{secrets.token_hex(4)}"
+
+
+def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: dict):
+    """0.60 (branch duplication): a real copy of a take in another branch: new id, its own files (video, latent,
+    record, its versions made larger), on the master line of that branch; the take before it is the copy of the one
+    before (renamed: {old id: new id}), none when that one was not copied (a new scene then starts alone).
+    studio.copy_of says where it comes from (shown only). Returns the new id."""
+    import shutil
+    latent, meta, video = take_files(project, index, take_id)
+    record = json.loads(meta.read_text(encoding="utf-8"))
+    st = record.setdefault("studio", {})
+    new_id = new_take_id(record.get("seed"))
+    while take_files(project, index, new_id)[1].exists():
+        new_id = new_take_id(record.get("seed"))
+    n_latent, n_meta, n_video = take_files(project, index, new_id)
+    for src, dst in ((latent, n_latent), (video, n_video)):
+        if src.is_file():
+            shutil.copy2(src, dst)
+    old_branch = st.get("branch")
+    st["copy_of"] = {"take": take_id, "branch": old_branch}
+    st["branch"] = branch_id
+    st["line"] = True
+    pred = st.get("predecessor")
+    st["predecessor"] = renamed.get(pred) if pred else None
+    if not st["predecessor"]:
+        st.pop("predecessor", None)
+    if record.get("parent"):
+        record["parent"] = renamed.get(record["parent"])
+    st.pop("prompt_id", None)
+    tmp = n_meta.with_suffix(".json.part")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, n_meta)
+    # its versions made larger (RelayVSR)
+    from . import vsr
+    for scale in vsr.SCALES:
+        src = vsr.file_of(project, take_id, scale)
+        if src.is_file():
+            shutil.copy2(src, vsr.file_of(project, new_id, scale))
+    # 0.61: its version with the faces refined (video, list of faces, detection videos)
+    from . import faces
+    for src in faces.files_of(project, take_id):
+        shutil.copy2(src, src.with_name(new_id + src.name[len(take_id):]))
+    return new_id
+

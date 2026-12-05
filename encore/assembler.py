@@ -9,7 +9,13 @@ no wait in ComfyUI's queue). It follows the plugin's assembly (H3 Plan - Assembl
   overlap, a new scene keeps the previous clip's sound under its lead-in); an edited video with its original sound
   keeps that sound over the edited part.
 
-Every take needs its preview, and ffmpeg (0.50: the plugin's assembly is not used any more)."""
+Every take needs its preview, and ffmpeg (0.50: the plugin's assembly is not used any more).
+
+0.62.1: at the cut between two clips that follow on, when one of them has its faces refined, the faces are blended
+over the last frames before the cut (setting « faces_blend », 8 by default, 0 = none): a « continue » clip starts with
+a copy of the end of the clip before it (its context, cut in the assembly), so these frames show the same moments on
+both sides; inside the faces' masks (faces/<take>_mask.mp4, of either take), the end of the first clip passes into the
+start of the next one, then the cut. Outside the faces, the picture of the first clip stays."""
 from __future__ import annotations
 
 import array
@@ -25,14 +31,27 @@ from .projects import StudioError
 
 FPS = plan_core.FPS
 RATE = 48000
+FACES_BLEND = 8           # 0.62.1: frames over which the refined faces are blended at a cut (setting faces_blend)
+
+
+def faces_blend(config=None):
+    try:
+        return max(0, min(24, int((config if config is not None else projects.CONFIG or {}).get("faces_blend", FACES_BLEND))))
+    except (TypeError, ValueError):
+        return FACES_BLEND
 
 
 def previews_of(project: Path, job):
-    """The preview of each take of the job, or None when one is missing."""
+    """The preview of each take of the job, or None when one is missing (0.55: an assembly made ×f takes the takes
+    made larger, upscaled/; 0.61: a take whose faces were refined shows its refined version, faces/)."""
+    from . import faces, vsr
     out = []
-    for index in range(1, int(job["clips"]) + 1):
+    for index in range(int(job.get("first") or 1), int(job["clips"]) + 1):
         take = (job.get("takes") or {}).get(str(index))
-        mp4 = takes.take_files(project, index, take)[2] if take else None
+        if take and job.get("vsr"):
+            mp4 = vsr.file_of(project, take, job["vsr"])
+        else:       # 0.61: the faces refined, when they are
+            mp4 = faces.video_of(project, index, take) if take else None
         if mp4 is None or not mp4.is_file():
             return None
         out.append(mp4)
@@ -80,22 +99,23 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
     spec = job["spec"]
     plan = plan_core.normalize(spec["raw"])
     count = int(job["clips"])
-    rows = plan_core.timeline(plan)[:count]
+    first = int(job.get("first") or 1)       # 0.53.9: a portion after a gap (clips first..count)
+    rows = plan_core.timeline(plan)[first - 1:count]
     files = previews_of(project, job)
     if files is None:
         raise StudioError(_t("assembler.preview_missing"))
     width, height = (int(v) for v in job["size"])
-    first_frame = plan_core.final_start(plan)
+    first_frame = plan_core.final_start(plan) if first == 1 else rows[0]["visible"]
     end_frame = rows[-1]["end"]
     total = end_frame - first_frame
     crossfade = int(plan.get("crossfade_frames") or 0)
-    report = [f"assembled clips 1 to {count} of {len(plan['clips'])} with ffmpeg, from the takes' previews; takes: "
-              + ", ".join(f"{i}={job['takes'][str(i)]}" for i in range(1, count + 1))]
+    report = [f"assembled clips {first} to {count} of {len(plan['clips'])} with ffmpeg, from the takes' previews; takes: "
+              + ", ".join(f"{i}={job['takes'][str(i)]}" for i in range(first, count + 1))]
 
     # ---- picture: the pieces, each with the frames it shows
     inputs, pieces = [], []          # pieces: (input index, first local frame, end local frame, needs fitting)
     sv = spec.get("start_video")
-    start_spec = plan.get("start_video") if sv else None
+    start_spec = plan.get("start_video") if sv and first == 1 else None
     if start_spec:
         source = projects.safe_join(project, sv["video"])
         inputs.append(["-ss", f"{start_spec['start_frame'] / FPS:.6f}", "-t", f"{start_spec['frames'] / FPS + 1:.6f}", "-i", str(source)])
@@ -105,14 +125,45 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
         inputs.append(["-i", str(mp4)])
         skip = row["visible"] - row["raw_start"] if (pieces or row["index"] > 1) else 0
         pieces.append((len(inputs) - 1, skip, row["frames"], False))
+    # 0.62.1: the faces blended at the cuts between clips that follow on (piece k: its first frames blended)
+    offset = 1 if start_spec else 0
+    blend = {} if crossfade else _faces_blends(project, job, rows, pieces, offset, faces_blend())
+    fit_size = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
     graph, labels = [], []
     for k, (inp, a, b, fit) in enumerate(pieces):
         if k and crossfade and a >= crossfade:
             a -= crossfade                      # shown earlier, blended with the end of the piece before
         head = f"fps={FPS}," if fit else ""
-        graph.append(f"[{inp}:v]{head}scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
-                     f"trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[v{k}]")
-        labels.append((f"v{k}", b - a))
+        cut = blend.get(k + 1, (0,))[0]
+        graph.append(f"[{inp}:v]{head}{fit_size},"
+                     f"trim=start_frame={a}:end_frame={b - cut},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[v{k}]")
+        labels.append((f"v{k}", b - cut - a))
+        if cut:
+            n, masks = blend[k + 1]
+            b_inp, b_skip = pieces[k + 1][0], pieces[k + 1][1]
+            ins = {}
+            for key, path in (("a", files[k - offset]), ("b", files[k + 1 - offset])):
+                inputs.append(["-i", str(path)]); ins[key] = len(inputs) - 1
+            mask_labels = []
+            for side, path in masks:
+                inputs.append(["-i", str(path)])
+                lo, hi = (b - n, b) if side == "a" else (b_skip - n, b_skip)
+                graph.append(f"[{len(inputs) - 1}:v]extractplanes=y,lut=c0='clip((val-16)*255/219,0,255)',{fit_size},"
+                             f"trim=start_frame={lo}:end_frame={hi},setpts=PTS-STARTPTS,format=gray[m{k}{side}]")
+                mask_labels.append(f"m{k}{side}")
+            if len(mask_labels) == 2:
+                graph.append(f"[{mask_labels[0]}][{mask_labels[1]}]blend=all_mode=lighten[m{k}u]")
+                union = f"m{k}u"
+            else:
+                union = mask_labels[0]
+            graph.append(f"[{ins['a']}:v]{fit_size},trim=start_frame={b - n}:end_frame={b},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[ta{k}]")
+            graph.append(f"[{ins['b']}:v]{fit_size},trim=start_frame={b_skip - n}:end_frame={b_skip},setpts=PTS-STARTPTS,setsar=1,"
+                         f"format=yuv420p[tb{k}]")
+            graph.append(f"[{union}]geq=lum='p(X,Y)*(N+1)/{n + 1}'[mr{k}];[tb{k}][mr{k}]alphamerge[tba{k}];"
+                         f"[ta{k}][tba{k}]overlay=format=yuv420:shortest=1,setsar=1,format=yuv420p[t{k}]")
+            labels.append((f"t{k}", n))
+    if blend:
+        report.append("faces blended over " + ", ".join(f"{n} frames before clip {rows[k - offset]['index']}" for k, (n, _m) in sorted(blend.items())))
     if crossfade:
         current, length = labels[0]
         for k, (label, frames) in enumerate(labels[1:], start=1):
@@ -218,6 +269,27 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
                 pass
     report.append(f"{total} frames ({total / FPS:.2f} s), {width}x{height}, crf {crf}")
     return "; ".join(report)
+
+
+def _faces_blends(project: Path, job, rows, pieces, offset, count):
+    """{piece index: (frames, [(side, mask file)])}: the cuts where the faces are blended — a clip that continues the
+    one before it (its context: the same moments), one of the two with its faces refined (its mask); as many frames as
+    asked, no more than the context nor the frames the first one shows."""
+    from . import faces
+    out = {}
+    if not count:
+        return out
+    for k in range(offset + 1, len(pieces)):
+        row, before = rows[k - offset], rows[k - offset - 1]
+        if not row["continue"] or not row["context"] or before["end"] != row["visible"]:
+            continue
+        a_take, b_take = (job.get("takes") or {}).get(str(before["index"])), (job.get("takes") or {}).get(str(row["index"]))
+        masks = [(side, faces.mask_of(project, take)) for side, take in (("a", a_take), ("b", b_take))
+                 if take and faces.mask_of(project, take).is_file() and faces.file_of(project, take).is_file()]
+        n = min(count, int(pieces[k][1]), int(pieces[k - 1][2]) - int(pieces[k - 1][1]) - 1)
+        if masks and n > 0:
+            out[k] = (n, masks)
+    return out
 
 
 def ready_for(project: Path, job, config):

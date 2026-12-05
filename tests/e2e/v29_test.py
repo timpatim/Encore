@@ -50,8 +50,8 @@ try:
             # select the take of the middle branch, then fold that branch
             card = page.locator(f".tk-card[data-take='{takes[ids[1]]}']"); await card.click(); await page.wait_for_timeout(800)
             check("selection in the middle branch", await page.evaluate("H3Takes.activeBranch()") == ids[1])
-            folds = page.locator(".tk-band-head .tk-fold")
-            await folds.nth(1).click(); await page.wait_for_timeout(1200)
+            # by its branch: since 0.52.1 the header pinned at the top comes first in the page
+            await page.locator(f".tk-band-head[data-branch='{ids[1]}'] .tk-fold").first.click(); await page.wait_for_timeout(1200)
             active = await page.evaluate("H3Takes.activeBranch()")
             check("folding the selected branch moves the selection to the first unfolded branch", active == ids[0], active)
             check("… on its first twig", await page.locator(f".tk-card.chosen[data-take='{takes[ids[0]]}']").count() == 1)

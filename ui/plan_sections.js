@@ -224,7 +224,7 @@ const H3Sections = (() => {
             onmousedown: (e) => { e.preventDefault(); pick(it); },
             onmousemove: () => { if (ac.active !== i) { ac.active = i; drawAc(); } } },
             h("span", { class: `sx-k sx-k${it.kind}` }, it.kind),
-            it.img ? h("img", { src: it.img, alt: "" }) : null,
+            it.img ? zoom(h("img", { src: it.img, alt: "" }), it.label) : null,
             h("span", { class: "sx-ac-label" }, it.label),
             it.hint ? h("span", { class: "sx-ac-hint" }, it.hint) : null)));
     }
@@ -236,6 +236,8 @@ const H3Sections = (() => {
         const item = H3.definitions(ctx.plan, ctx.clip).files[label];
         return item && item.file && ctx.media && ctx.media.fileUrl ? ctx.media.fileUrl(item.file) : null;
     }
+    // 0.52.2: a picture's thumbnail shows it large when hovered (as in Resources)
+    function zoom(img, label) { return window.H3Takes && window.H3Takes.zoomable ? window.H3Takes.zoomable(img, label) : img; }
     function subjectThumb(ctx, name, subjects) {
         const s = (subjects || subjectsOf(ctx))[name];
         const pic = s && (s.pictures || [])[0];
@@ -361,7 +363,7 @@ const H3Sections = (() => {
             const done = (rel) => { overlay.remove(); document.removeEventListener("keydown", onKey, true); resolve(rel || null); };
             const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); } };
             const grid = h("div", { class: "sx-picker-grid" }, res.images.map((f) => h("button", { class: "sx-picker-item", title: f.name, onclick: () => done(f.path) },
-                h("img", { src: media.fileUrl(f.path), alt: "", class: "sx-thumb" }), h("div", { class: "sx-file-name" }, f.name))));
+                zoom(h("img", { src: media.fileUrl(f.path), alt: "", class: "sx-thumb" }), f.name), h("div", { class: "sx-file-name" }, f.name))));
             const box = h("div", { class: "tk-box tk-form wide" },
                 h("div", { class: "tk-box-head" }, h("b", {}, _t("sx.pick_image")), h("span", { style: "flex:1" }),
                     media.importFiles ? h("button", { class: "primary sx-picker-import", onclick: async () => { const [p] = await media.importFiles("images"); if (p) done(p); } }, _t("sx.import_from_computer")) : null,
@@ -400,8 +402,16 @@ const H3Sections = (() => {
             requestAnimationFrame(() => autosize(t));
             return h("div", { class: "sx-box", "data-field": key }, h("div", { class: "sx-head" }, h("span", { class: "sx-code" }, label), h("span", { class: "sx-hint" }, hint)), t);
         };
-        card.append(area("summary", _t("sx.summary"), _t("sx.summary_hint"), { one: true }));
-        card.append(area("description", _t("sx.description"), _t("sx.description_hint")));
+        if (ctx.edits) {
+            // 0.52.4: a clip that edits a video: the common instruction (in the summary of every edited clip), read-only here
+            card.append(h("div", { class: "sx-box sx-edit-instr" }, h("div", { class: "sx-head" }, h("span", { class: "sx-code" }, _t("sx.edit_common")),
+                h("span", { class: "sx-hint" }, _t("sx.edit_common_hint")),
+                ctx.locked || !ctx.editCommon ? null : h("button", { class: "small sx-edit-common", onclick: () => ctx.editCommon() }, _t("plan.common_instruction_edit")),
+                ctx.locked || !ctx.retouch ? null : h("button", { class: "small rt-open", title: _t("retouch.entry_hint"), onclick: () => ctx.retouch() }, _t("retouch.open"))),
+                h("div", { class: ctx.editInstruction ? "sx-edit-instr-text" : "hint" }, ctx.editInstruction || _t("plan.common_instruction_empty"))));
+        }
+        card.append(area("summary", _t("sx.summary"), ctx.edits ? _t("sx.summary_hint_edit") : _t("sx.summary_hint"), { one: true }));
+        card.append(area("description", _t("sx.description"), ctx.edits ? _t("sx.description_hint_edit") : _t("sx.description_hint")));
         card.append(area("soundscape", _t("sx.soundscape"), ctx.free ? _t("sx.soundscape_hint_free") : _t("sx.soundscape_hint_music"), { one: true }));
         card.append(area("music", _t("sx.music"), ctx.free ? _t("sx.music_hint_free") : _t("sx.music_hint_music"), { one: true }));
         const uses = h("div", { class: "sx-box", id: "sxUses" });
@@ -424,7 +434,7 @@ const H3Sections = (() => {
                 h("option", { value: "" }, label ? "…" : "+"), images.map((f) => h("option", { value: f.path }, f.name)));
             const node = h("div", { class: `sx-anchor${disabledWhy ? " off" : ""}`, title: disabledWhy || "" },
                 h("div", { class: "sx-anchor-t" }, title),
-                url ? h("img", { src: url, alt: "", class: "sx-thumb" }) : h("div", { class: "sx-thumb sx-thumb-empty" }, disabledWhy ? "🔒" : "—"),
+                url ? zoom(h("img", { src: url, alt: "", class: "sx-thumb" }), title) : h("div", { class: "sx-thumb sx-thumb-empty" }, disabledWhy ? "🔒" : "—"),
                 h("div", { class: "sx-row" }, choose, label ? h("button", { class: "small", title: _t("sx.anchor_remove"), onclick: onClear }, "✕") : null));
             if (!disabledWhy) dropFile(node, "image", (rel) => onSet(fileLabel(ctx.plan, rel, "image")));
             return node;
@@ -469,6 +479,10 @@ const H3Sections = (() => {
             const voice = ctx.free && s.voice ? h("select", { class: "sx-voicekeep", title: _t("sx.voice_keep_hint"),
                 onchange: (e) => { setUse(c, name, "voice_keep", e.target.value, "timbre"); ctx.changed(true); } },
                 H3.VOICE_KEEPS.map((k) => h("option", { value: k, selected: (u.voice_keep || "timbre") === k || null }, "🎙 " + _t("sx.voice_keep_" + k)))) : null;
+            // 0.62.4: when its voice goes with this clip
+            const voiceUse = ctx.free && s.voice ? h("select", { class: "sx-voiceuse", title: _t("sx.voice_use_hint"),
+                onchange: (e) => { setUse(c, name, "voice_use", e.target.value, "auto"); ctx.changed(true); } },
+                H3.VOICE_USES.map((k) => h("option", { value: k, selected: (u.voice_use || "auto") === k || null }, _t("sx.voice_use_" + k)))) : null;
             const note = h("input", { class: "sx-note", value: u.note || "", placeholder: _t("sx.note_placeholder"), title: _t("sx.note_hint"),
                 oninput: (e) => { setUse(c, name, "note", e.target.value.trim() ? e.target.value : "", ""); ctx.changed(false); } });
             const img = subjectThumb(ctx, name, subjects);
@@ -476,18 +490,31 @@ const H3Sections = (() => {
             return h("div", { class: "sx-row sx-use", "data-subject": name },
                 spk ? h("span", { class: "sx-speaker", title: _t("sx.speaker_hint", { k: spk[1] }) }, `🗣 S${spk[1]}`) : null,
                 h("span", { class: "sx-chip sx-chipS", draggable: "true", ondragstart: dragText("@" + name), title: s.description || "" },
-                    img ? h("img", { src: img, alt: "" }) : h("span", {}, KIND_ICON[s.kind || "person"]), "@" + name),
-                keep, voice, note);
+                    img ? zoom(h("img", { src: img, alt: "" }), "@" + name) : h("span", {}, KIND_ICON[s.kind || "person"]), "@" + name),
+                keep, voiceUse, voice, note);
         });
         const got = H3.clipFiles(ctx.plan, c, ctx.index);
         const edits = !!H3.editSlice(ctx.plan, ctx.index);
         const total = got.pictures.length + got.voices.length + (edits ? 1 : 0);
         const count = (n, max, label) => h("span", { class: n > max ? "sx-over-limit" : "" }, `${n}/${max} ${label}`);
+        // 0.52.2: drawn again while typing (the composed prompt came back): the field being typed in keeps the focus
+        // and the caret
+        const act = document.activeElement;
+        const was = act && box.contains(act) && act.closest(".sx-use") ? { subject: act.closest(".sx-use").dataset.subject,
+            cls: [...act.classList].find((k) => k.startsWith("sx-")), start: act.selectionStart, end: act.selectionEnd } : null;
         box.replaceChildren(h("div", { class: "sx-head" }, h("span", { class: "sx-code" }, _t("sx.clip_subjects")), h("span", { class: "sx-hint" }, _t("sx.clip_subjects_hint"))),
             rows.length ? h("div", {}, ...rows) : h("div", { class: "hint" }, _t("sx.no_subject_named")),
             h("div", { class: "sx-quota" }, count(got.pictures.length, H3.MAX_REFS, "🖼"), " · ",
                 ctx.free ? count(got.voices.length, H3.MAX_VOICES, "🎙") : null, ctx.free ? " · " : null,
                 count(total, H3.MAX_REF_FILES, _t("sx.files"))));
+        if (was && was.cls) {
+            const again = [...box.querySelectorAll(".sx-use")].find((r) => r.dataset.subject === was.subject);
+            const field = again && again.querySelector("." + was.cls);
+            if (field) {
+                field.focus();
+                if (was.start != null && field.setSelectionRange) try { field.setSelectionRange(was.start, was.end); } catch (_) { /* a select */ }
+            }
+        }
     }
     // ---- the H3 prompt: composed by the server, editable (prompt_override); the numbers of the clip beside it
     function renderH3(card, ctx) {
@@ -514,7 +541,7 @@ const H3Sections = (() => {
         box.replaceChildren(
             ...L.subjects.map((n, i) => h("span", { class: "sx-chip sx-chipS", title: (subjects[n] || {}).description || "" }, `<Subject ${i + 1}> = @${n}`)),
             ...L.pictures.map((f, i) => h("span", { class: "sx-chip sx-chipR", title: fileName(f) },
-                fileUrl(ctx, f) ? h("img", { src: fileUrl(ctx, f), alt: "" }) : null, `<Picture ${i + 1}>`)),
+                fileUrl(ctx, f) ? zoom(h("img", { src: fileUrl(ctx, f), alt: "" }), `<Picture ${i + 1}>`) : null, `<Picture ${i + 1}>`)),
             ...L.audio.map((f, i) => h("span", { class: "sx-chip sx-chipD", title: f === "<video sound>" ? _t("sx.video_sound") : fileName(f) },
                 `<Audio ${i + 1}> ${f === "<video sound>" ? "🎞" : "🎙 " + fileName(f)}`)),
             ...(L.video ? [h("span", { class: "sx-chip sx-chipP" }, `<Video 1> 🎞`)] : []),
@@ -559,7 +586,7 @@ const H3Sections = (() => {
                 const setRel = (r) => { if (!r) return; if (rel) p.file = fileLabel(plan, r, "image"); else fills[p.file] = r; drawPics(); };
                 const choose = async () => { if (!frozen) setRel(await pickImage()); };
                 const thumb = rel
-                    ? h("img", { src: media.fileUrl ? media.fileUrl(rel) : "", alt: "", class: "sx-thumb sx-pic-thumb", title: frozen ? "" : _t("sx.replace_picture"), onclick: choose })
+                    ? zoom(h("img", { src: media.fileUrl ? media.fileUrl(rel) : "", alt: "", class: "sx-thumb sx-pic-thumb", title: frozen ? "" : _t("sx.replace_picture"), onclick: choose }), p.role || rel.split("/").pop())
                     : h("div", { class: "sx-thumb sx-pic-missing", title: _t("sx.missing_picture_title", { label: p.file }) + (note ? "\n" + note : ""), onclick: choose },
                         h("b", {}, p.file), note ? h("span", {}, note) : null, h("span", { class: "sx-pic-missing-act" }, _t("sx.missing_picture_choose")));
                 const item = h("div", { class: `sx-pic${rel ? "" : " missing"}`, "data-label": p.file },
@@ -650,7 +677,7 @@ const H3Sections = (() => {
         const subjects = plan.subjects || {};
         const used = ctx.clip ? H3.clipSubjects(plan, ctx.clip, ctx.index) : [];
         const list = Object.entries(subjects).map(([n, s]) => {
-            const thumbs = (s.pictures || []).map((p) => { const rel = (plan.files[p.file] || {}).file; return rel && media.fileUrl ? h("img", { src: media.fileUrl(rel), alt: "", title: p.role || "", class: "sx-mini" })
+            const thumbs = (s.pictures || []).map((p) => { const rel = (plan.files[p.file] || {}).file; return rel && media.fileUrl ? zoom(h("img", { src: media.fileUrl(rel), alt: "", title: p.role || "", class: "sx-mini" }), p.role || rel.split("/").pop())
                 : h("span", { class: "sx-mini sx-mini-missing", title: _t("sx.missing_picture_title", { label: p.file }) }, "?"); });
             return h("div", { class: `sx-lib-subject${used.includes(n) ? " in-clip" : ""}`, "data-subject": n },
                 h("span", { class: "sx-chip sx-chipS", draggable: "true", ondragstart: dragText("@" + n), title: _t("sx.drag_subject") }, `${KIND_ICON[s.kind || "person"]} @${n}`),
@@ -688,7 +715,7 @@ const H3Sections = (() => {
                 const kind = KIND_OF_FOLDER[view.files];
                 const url = media.fileUrl(f.path);
                 return h("div", { class: "sx-file", draggable: "true", ondragstart: dragFile(f.path, kind), title: f.name },
-                    kind === "image" ? h("img", { src: url, alt: f.name, class: "sx-thumb" }) : h("div", { class: "sx-thumb sx-thumb-empty" }, "🎙"),
+                    kind === "image" ? zoom(h("img", { src: url, alt: f.name, class: "sx-thumb" }), f.name) : h("div", { class: "sx-thumb sx-thumb-empty" }, "🎙"),
                     h("div", { class: "sx-file-name" }, f.name),
                     kind === "voice" ? playButton(url) : null);
             });

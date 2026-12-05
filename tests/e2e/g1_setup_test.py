@@ -32,6 +32,13 @@ try:
     check("the fake ComfyUI has every node needed: Encore can be used", st["required_ok"] and not st["core_missing"], (st["required_ok"], st["core_missing"]))
     check("the ffmpeg found is given", st.get("ffmpeg") == ffmpeg and ffmpeg, st.get("ffmpeg"))
     check("an old ComfyUI-H3-ClipPlan folder is seen", st.get("old_plugin") is True)
+    # 0.52.1: the client id given to ComfyUI is kept from one start to the next (ComfyUI tells the progress to it only)
+    cid = json.load(open(cfg)).get("comfy_client_id", "")
+    srv.terminate(); srv.wait(10)
+    srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8254", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL,
+                           stderr=open(os.path.join(ENCORE, "tests", "e2e", "out", "g1_srv.log"), "a"), env=dict(os.environ, H3_FFMPEG=ffmpeg))
+    time.sleep(1.5)
+    check("the ComfyUI client id is kept after a restart", cid.startswith("encore-") and json.load(open(cfg)).get("comfy_client_id") == cid, cid)
 
     async def main():
         async with async_playwright() as p:

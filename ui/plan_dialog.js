@@ -79,4 +79,5 @@ const H3Dialog = (() => {
     };
 })();
 window.H3Dialog = H3Dialog;
-window.alert = (text) => { H3Dialog.alert(text); };
+// 0.53.5: an answer of a project no longer open is refused without a message: nothing to show
+window.alert = (text) => { if (String(text ?? "").trim()) H3Dialog.alert(text); };

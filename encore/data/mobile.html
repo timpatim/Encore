@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#15171c">
+<title>Encore</title>
+<!--__STRINGS__-->
+<style>
+:root { --bg: #15171c; --panel: #1d2027; --panel2: #252932; --line: #333845; --text: #e4e6eb; --muted: #969cab; --accent: #4f8cff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       padding: 10px 10px calc(24px + env(safe-area-inset-bottom)); }
+header { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 2px; position: sticky; top: 0; background: var(--bg); padding: 4px 0 8px; z-index: 2; }
+header h1 { font-size: 18px; margin: 0; white-space: nowrap; }
+.muted { color: var(--muted); font-size: 12.5px; }
+.paused { color: #e0b050; font-size: 13px; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 16px 0 6px; }
+.job { display: flex; gap: 10px; align-items: center; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px; margin-bottom: 8px; }
+.job.running { border-color: #4f8a5c; }
+.job.error { border-color: #8a4f4f; }
+.job.cancelled { opacity: .7; }
+.media { width: 112px; height: 63px; flex: none; border-radius: 6px; background: #000; object-fit: cover; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 20px; }
+.info { flex: 1; min-width: 0; }
+.title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+.state { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.err { color: #e06666; font-size: 12.5px; margin-top: 2px; word-break: break-word; }
+.bar { height: 4px; background: #8884; border-radius: 2px; margin-top: 6px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.ok { color: #5cb85c; } .ko { color: #e06666; }
+.empty { color: var(--muted); font-size: 13px; padding: 4px 2px; }
+#viewer { position: fixed; inset: 0; background: #000; display: none; flex-direction: column; z-index: 10; }
+#viewer.on { display: flex; }
+#viewer .top { display: flex; align-items: center; gap: 8px; padding: calc(8px + env(safe-area-inset-top)) 10px 8px; }
+#viewer .top b { flex: 1; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#viewer .stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
+#viewer video, #viewer img { max-width: 100%; max-height: 100%; }
+#viewer .foot { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; font-size: 14px; }
+button.active { background: var(--accent); border-color: transparent; color: #fff; }
+.zones { position: relative; height: 8px; border-radius: 4px; overflow: hidden; background: #8884; margin-top: 6px; }
+.zones i { position: absolute; top: 0; bottom: 0; }
+.z-edit { background: var(--accent); }
+.z-cut { background: repeating-linear-gradient(135deg, #999 0 4px, #555 4px 8px); }
+.cursor { position: absolute; top: -2px; bottom: -2px; width: 3px; background: #fff; border-radius: 2px; }
+.time { color: var(--muted); font-size: 12.5px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.ibtn { flex: none; align-self: flex-start; padding: 4px 9px; font-size: 15px; }
+#vpanel { flex: 1; overflow: auto; padding: 4px 12px 16px; display: none; background: var(--bg); -webkit-overflow-scrolling: touch; }
+#viewer.info #vpanel { display: block; } #viewer.info .stage { display: none; } #viewer.info .foot { display: none; }
+#vpanel h3 { font-size: 12.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 4px; }
+#vpanel .kv { font-size: 13.5px; margin: 2px 0; word-break: break-word; } #vpanel .kv b { color: var(--muted); font-weight: 500; }
+#vpanel pre { white-space: pre-wrap; word-break: break-word; font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 4px 0; user-select: text; -webkit-user-select: text; }
+</style>
+</head>
+<body>
+<header><h1 id="h1"></h1><span class="muted" id="upd"></span><span class="paused" id="paused"></span></header>
+<main id="main"></main>
+<div id="viewer"><div class="top"><b id="vtitle"></b><button id="vlong"></button><button id="vinfo"></button><button id="vclose"></button></div>
+  <div class="stage" id="vstage"></div><div id="vpanel"></div><div class="foot" id="vfoot"></div></div>
+<script>
+"use strict";
+const T = window.T || {};
+const t = (k, v) => (T[k] || k).replace(/\{(\w+)\}/g, (_, n) => (v && v[n] != null ? v[n] : ""));
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const FPS = 24;
+const media = new Map();          // id -> its <img>/<video> (kept from one drawing to the next)
+let last = null;
+$("h1").textContent = t("title");
+document.title = t("title");
+$("vclose").textContent = t("close");
+
+const fileUrl = (p, rel) => `/files/${encodeURIComponent(p)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
+const previewUrl = (p, id, s) => `/preview/${encodeURIComponent(p)}/${encodeURIComponent(id)}?s=${s}`;
+const dur = (s) => { s = Math.round(s || 0); return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")}` : `${Math.floor(s / 3600)} h ${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}`; };
+const hhmm = (sec) => new Date(sec * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function what(j) {
+  const len = j.frames ? ` · ${(j.frames / FPS).toFixed(1)} s` : "";
+  if (j.kind === "vsr") return t("vsr_take", { scale: j.vsr, clip: j.clip });
+  if (j.kind === "faces") return t("faces_take", { count: j.faces || 1, clip: j.clip });
+  if (j.kind === "assemble") return j.vsr ? t("vsr_assembly", { scale: j.vsr, name: j.vsr_of || "" }) : t("assembly", { a: j.first || 1, b: j.clips });
+  return t("clip", { clip: j.clip }) + (j.parentToken ? t("next") : "") + len;
+}
+function title(j) {
+  return `<div class="title"><span class="dot" style="background:${esc(j.branch_color || "#888")}"></span>${esc(j.project)} · ${esc(j.branch_name || "")} · ${esc(what(j))}</div>`;
+}
+function spanOf(f) {
+  const r = f.record || {}, st = r.studio || {}, frames = Number(r.frames) || 0;
+  const ctx = Math.max(0, Math.min(Number(st.context) || 0, frames));
+  return frames ? { context: ctx, frames, tail: Number(st.tail) || 0, start: ctx / FPS, end: frames / FPS } : null;
+}
+// the sampling preview: a picture, or a short animated video (KJNodes)
+const isVideo = (j) => String(j.previewMime || "").startsWith("video/");
+const liveSeen = new Map();
+function makeLive(j, big) {
+  const el = document.createElement(isVideo(j) ? "video" : "img");
+  if (el.tagName === "VIDEO") { el.muted = true; el.autoplay = true; el.loop = true; el.playsInline = true; el.setAttribute("playsinline", ""); el.setAttribute("muted", ""); }
+  el.className = big ? "" : "media";
+  el.dataset.kind = isVideo(j) ? "video" : "img";
+  showLive(el, j);
+  return el;
+}
+function showLive(el, j) {
+  if (el.dataset.seq === String(j.preview)) return;
+  el.dataset.seq = String(j.preview);
+  const url = previewUrl(j.project, j.id, j.preview);
+  if (el.tagName === "VIDEO") { el.src = url; el.play().catch(() => {}); return; }
+  const next = new Image(); next.onload = () => { el.src = next.src; }; next.src = url;
+}
+function liveMedia(j) {
+  liveSeen.set(j.id, j);
+  let el = media.get("live:" + j.id);
+  if (!el || el.dataset.kind !== (isVideo(j) ? "video" : "img")) { el = makeLive(j, false); media.set("live:" + j.id, el); }
+  el.onclick = () => openLive(j);
+  showLive(el, j);
+  return el;
+}
+function doneMedia(f) {
+  let v = media.get("done:" + f.id);
+  if (!v) {
+    v = document.createElement("video");
+    v.className = "media"; v.muted = true; v.preload = "metadata"; v.playsInline = true; v.setAttribute("playsinline", "");
+    const sp = spanOf(f);
+    v.addEventListener("loadeddata", () => { v.currentTime = sp && sp.end > sp.start ? sp.start + Math.min(0.5, (sp.end - sp.start) / 3) : Math.min(0.5, (v.duration || 1) / 3); }, { once: true });
+    v.src = fileUrl(f.project, f.file) + "#t=0.5";
+    media.set("done:" + f.id, v);
+  }
+  v.onclick = () => openFile(f);
+  return v;
+}
+function stateOf(j, paused) {
+  if (j.dispatched) {
+    if (j.status === "running") return `▶ ${j.step || ""}${j.progress ? ` ${j.progress.value}/${j.progress.max}` : ""}${j.eta != null ? " · " + dur(j.eta) : ""}`;
+    return t("sent");
+  }
+  if (paused) return t("paused");
+  return j.start_in != null ? t("started_in", { time: dur(j.start_in) }) : "";
+}
+function row(cls, mediaEl, html, placeholder, job) {
+  const d = document.createElement("div");
+  d.className = "job " + cls;
+  if (mediaEl) d.append(mediaEl);
+  else if (placeholder) { const m = document.createElement("div"); m.className = "media"; m.textContent = placeholder; d.append(m); }
+  const info = document.createElement("div"); info.className = "info"; info.innerHTML = html; d.append(info);
+  if (job) {          // 0.62.6: ⓘ Infos of the generation
+    const b = document.createElement("button"); b.className = "ibtn"; b.textContent = "ⓘ"; b.title = t("info");
+    b.onclick = (e) => { e.stopPropagation(); openInfo(job); };
+    d.append(b);
+  }
+  return d;
+}
+function section(name, items, empty) {
+  const out = [];
+  const h = document.createElement("h2"); h.textContent = name; out.push(h);
+  if (!items.length) { const p = document.createElement("div"); p.className = "empty"; p.textContent = empty; out.push(p); }
+  return out.concat(items);
+}
+function draw(q) {
+  last = q;
+  $("paused").textContent = q.paused ? "⏸ " + t("paused") : "";
+  $("upd").textContent = t("updated", { time: new Date().toLocaleTimeString() });
+  const running = q.running.map((j) => row(j.status === "running" ? "running" : "", j.kind === "clip" && j.preview ? liveMedia(j) : null,
+    title(j) + `<div class="state">${esc(stateOf(j, q.paused))}</div>`
+    + (j.status === "running" && j.progress ? `<div class="bar"><i style="width:${Math.round(100 * j.progress.value / Math.max(1, j.progress.max))}%"></i></div>` : ""), "⏳", j));
+  const waiting = q.waiting.map((j) => row("", null, title(j) + `<div class="state">${esc(stateOf(j, q.paused))}</div>`, null, j));
+  const finished = q.finished.map((f) => {
+    const icon = f.status === "done" ? '<span class="ok">✓</span>' : f.status === "error" ? '<span class="ko">✗</span>' : "⊘";
+    const when = f.status === "done" ? t("done_at", { time: hhmm(f.ended), took: dur(f.took) }) : f.status === "error" ? t("error_at", { time: hhmm(f.ended) }) : t("cancelled_at", { time: hhmm(f.ended) });
+    return row(f.status, f.file ? doneMedia(f) : null, title(f) + `<div class="state">${icon} ${esc(when)}</div>` + (f.error ? `<div class="err">${esc(f.error)}</div>` : ""), f.status === "error" ? "✗" : "⊘", f);
+  });
+  $("main").replaceChildren(...section(t("running"), running, t("nothing_running")), ...section(t("waiting"), waiting, t("nothing_waiting")),
+    ...section(t("finished"), finished, t("nothing_finished")));
+  for (const [k, el] of media) {
+    if (!el.isConnected) media.delete(k);
+    else if (el.tagName === "VIDEO" && k.startsWith("live:") && el.paused) el.play().catch(() => {});
+  }
+}
+async function poll() {
+  try {
+    const r = await fetch("/api/queue", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    draw(await r.json());
+  } catch (e) {
+    $("upd").textContent = t("unreachable");
+  }
+  setTimeout(poll, 2000);
+}
+
+// the viewer: a finished take (short version; the long one on demand), a video, the live preview
+let stopViewer = () => {};
+function closeViewer() { stopViewer(); stopViewer = () => {}; $("viewer").classList.remove("on", "info"); $("vstage").replaceChildren(); $("vfoot").replaceChildren(); $("vpanel").replaceChildren(); }
+// 0.62.6: ⓘ Infos — the header of a generation, the prompt sent to H3 (or about to be), its references, its models
+$("vinfo").textContent = "ⓘ";
+$("vinfo").title = t("info");
+let infoOf = null;
+$("vinfo").onclick = () => {
+  const on = !$("viewer").classList.contains("info");
+  $("viewer").classList.toggle("info", on);
+  $("vinfo").classList.toggle("active", on);
+  if (on && infoOf && !$("vpanel").childElementCount) fillInfo(infoOf);
+};
+const kv = (label, value) => (value == null || value === "" ? "" : `<div class="kv"><b>${esc(label)}</b> ${esc(value)}</div>`);
+async function fillInfo(j) {
+  const panel = $("vpanel");
+  panel.innerHTML = `<div class="empty">${esc(t("info_loading"))}</div>`;
+  let d;
+  try {
+    const r = await fetch(`/api/info/${encodeURIComponent(j.id)}`, { cache: "no-store" });
+    d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.status);
+  } catch (e) { panel.innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  const when = (s) => (s ? new Date(s * 1000).toLocaleString() : "");
+  let html = `<h3>${esc(t("info"))}</h3>`
+    + kv(t("clip", { clip: d.clip ?? "" }), d.name ? `« ${d.name} »` : "")
+    + kv("", `${d.project} · ${d.branch_name || ""}`)
+    + kv(t("info_take"), d.take) + kv(t("info_seed"), d.seed)
+    + kv(t("info_size"), d.size && d.size[0] ? `${d.size[0]} × ${d.size[1]}` : "")
+    + kv(t("info_length"), d.frames ? `${(d.frames / FPS).toFixed(2)} s (${d.frames})` : "")
+    + kv(t("info_made"), when(d.saved_at || d.ended || d.created)) + kv(t("info_took"), d.took != null ? dur(d.took) : "")
+    + (d.mode ? kv("", d.mode === "free" ? t("info_mode_free") : t("info_mode_music")) : "");
+  if (d.kind === "vsr") html += kv(t("info_vsr"), `×${d.vsr}`);
+  if (d.kind === "faces" && d.faces) html += `<h3>${esc(t("info_faces"))}</h3>` + (d.faces.length ? d.faces.map((f, k) => `<div class="kv">${esc(t("info_face_row",
+    { n: k + 1, strength: Number(f.strength).toFixed(2), near: f.near != null ? Number(f.near).toFixed(2) : "0.30", frame: (f.frame ?? 0) + 1 }))}</div>`).join("") : kv("", t("info_none")));
+  if (d.prompt) html += `<h3>${esc(t("info_prompt"))} <button id="icopy" class="ibtn">${esc(t("info_copy"))}</button></h3><pre id="iprompt">${esc(d.prompt)}</pre>`;
+  else if (d.kind !== "assemble") html += `<h3>${esc(t("info_prompt"))}</h3><div class="err">${esc(d.prompt_error || t("info_no_prompt"))}</div>`;
+  const refs = (d.pictures || []).map((p, k) => kv(`<Picture ${k + 1}>`, `${p.name}${p.file ? " — " + p.file : ""}`))
+    .concat((d.voices || []).map((p, k) => kv(`<Audio ${k + 1 + (d.audio_offset || 0)}>`, `${p.name}${p.file ? " — " + p.file : ""}`)));
+  if (refs.length) html += `<h3>${esc(t("info_refs"))}</h3>` + refs.join("");
+  const g = d.generation;
+  if (g) {
+    const m = g.models || {};
+    const loras = (m.loras || []).concat(g.extra_loras || []).map((l) => `${l.name} (${l.strength})`).join(", ");
+    html += `<h3>${esc(t("info_generation"))}</h3>` + kv(t("info_model"), m.unet_name) + kv(t("info_loras"), loras)
+      + kv(t("info_steps"), m.steps ? `${m.steps} · ${m.sampler_name || ""} · ${m.scheduler || ""}` : "")
+      + kv(t("info_upscale"), typeof g.upscale === "string" ? g.upscale : g.upscale ? JSON.stringify(g.upscale) : "");
+  }
+  panel.innerHTML = html;
+  const copy = $("icopy");
+  if (copy) copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(d.prompt); copy.textContent = t("info_copied"); }
+    catch (e) { const r = document.createRange(); r.selectNodeContents($("iprompt")); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  };
+}
+function openInfo(j) {
+  closeViewer();
+  infoOf = j;
+  $("vtitle").textContent = `${j.project} · ${what(j)}`;
+  $("vlong").style.display = "none";
+  $("viewer").classList.add("info");
+  $("vinfo").classList.add("active");
+  fillInfo(j);
+  showViewer();
+}
+// the phone's « back » closes the viewer (back to the list) instead of leaving the page: an entry of the history per
+// viewer opened; « Close » goes back through it too
+let inHistory = false;
+function showViewer() {
+  $("viewer").classList.add("on");
+  if (!inHistory) { history.pushState({ viewer: true }, ""); inHistory = true; }
+}
+window.addEventListener("popstate", () => { inHistory = false; closeViewer(); });
+$("vclose").onclick = () => { if (inHistory) history.back(); else closeViewer(); };
+function openFile(f) {
+  closeViewer();
+  infoOf = f; $("vinfo").classList.remove("active");
+  const v = document.createElement("video");
+  v.controls = true; v.autoplay = true; v.loop = true; v.playsInline = true; v.setAttribute("playsinline", "");
+  v.src = fileUrl(f.project, f.file);
+  $("vtitle").textContent = `${f.project} · ${what(f)}`;
+  $("vstage").replaceChildren(v);
+  const sp = f.kind === "clip" ? spanOf(f) : null;
+  const hasLong = sp && (sp.context > 0 || sp.tail > 0);
+  let long = false, alive = true;
+  const zones = document.createElement("div"); zones.className = "zones";
+  const time = document.createElement("div"); time.className = "time";
+  const drawZones = () => {
+    if (!sp) return;
+    const T0 = long ? sp.frames + sp.tail : sp.frames - sp.context;
+    const part = (cls, a, b) => (b > a ? `<i class="${cls}" style="left:${100 * a / T0}%;width:${100 * (b - a) / T0}%"></i>` : "");
+    zones.innerHTML = (long ? part("z-cut", 0, sp.context) + part("z-edit", sp.context, sp.frames) + part("z-cut", sp.frames, sp.frames + sp.tail)
+      : part("z-edit", 0, T0)) + '<span class="cursor"></span>';
+  };
+  if (sp) { $("vfoot").replaceChildren(zones, time); drawZones(); }
+  $("vlong").style.display = hasLong ? "" : "none";
+  $("vlong").textContent = t("long"); $("vlong").classList.remove("active");
+  $("vlong").onclick = () => { long = !long; $("vlong").classList.toggle("active", long); if (!long && (v.currentTime < sp.start || v.currentTime > sp.end)) v.currentTime = sp.start; drawZones(); };
+  v.addEventListener("loadeddata", () => { if (sp && v.currentTime < sp.start) v.currentTime = sp.start; }, { once: true });
+  const tick = () => {
+    if (!alive) return;
+    if (sp) {
+      if (!long && !v.paused && (v.currentTime >= sp.end - 0.25 / FPS || v.currentTime < sp.start - 0.02)) v.currentTime = sp.start;
+      const a = long ? 0 : sp.start, b = long ? (sp.frames + sp.tail) / FPS : sp.end;
+      const x = Math.max(0, Math.min(1, (v.currentTime - a) / (b - a)));
+      const c = zones.querySelector(".cursor"); if (c) c.style.left = `calc(${100 * x}% - 1px)`;
+      const f = v.currentTime * FPS;
+      const zone = f < sp.context ? t("zone_context") : f < sp.frames ? t("zone_edit") : t("zone_tail");
+      time.textContent = `${Math.max(0, v.currentTime - a).toFixed(1)} / ${(b - a).toFixed(1)} s` + (long ? ` · ${zone}` : "");
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  stopViewer = () => { alive = false; v.pause(); v.removeAttribute("src"); v.load(); };
+  showViewer();
+}
+function openLive(j) {
+  closeViewer();
+  infoOf = j; $("vinfo").classList.remove("active");
+  let el = makeLive(j, true);
+  $("vtitle").textContent = `${j.project} · ${what(j)} — ${t("live")}`;
+  $("vlong").style.display = "none";
+  $("vstage").replaceChildren(el);
+  let alive = true;
+  const tick = () => {
+    if (!alive) return;
+    const now = liveSeen.get(j.id);
+    if (now && now.preview) {
+      if ((isVideo(now) ? "video" : "img") !== el.dataset.kind) { el = makeLive(now, true); $("vstage").replaceChildren(el); }
+      else showLive(el, now);
+    }
+    setTimeout(tick, 1000);
+  };
+  setTimeout(tick, 1000);
+  stopViewer = () => { alive = false; if (el.tagName === "VIDEO") el.pause(); };
+  showViewer();
+}
+poll();
+</script>
+</body>
+</html>

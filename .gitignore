@@ -11,3 +11,4 @@ queue.json
 # test and screenshot outputs
 tests/e2e/out/
 tests/screenshots/out/
+logs/

@@ -50,6 +50,8 @@
         let how = dup ? (opts.how === "clips" ? "clips" : "copy") : (opts.how === "file" ? "file" : "empty");
         let source = opts.source || twig.branch || (branches[branches.length - 1] || {}).id || null;
         const nameIn = h("input", { placeholder: _t("branch.name_auto"), style: "flex:1" });
+        // 0.62.5: a branch from a file keeps the media of the selected branch's subjects (same names) and files
+        const keepIn = h("input", { type: "checkbox", class: "br-keep-media", checked: true });
         const body = h("div", { class: "br-new" });
         const choice = (value, label, hint) => h("label", { class: `br-opt${how === value ? " on" : ""}` },
             h("input", { type: "radio", name: "brhow", checked: how === value || null, onchange: () => { how = value; draw(); } }),
@@ -65,7 +67,7 @@
             thumbs.set(id, v);
             if (tk() && tk().previewUrl) tk().previewUrl(id).then((url) => {
                 if (!url) return;
-                v.addEventListener("loadeddata", () => { v.currentTime = Math.min(0.5, (v.duration || 1) / 3); }, { once: true });
+                v.addEventListener("loadeddata", () => { if (tk().restThumb) tk().restThumb(v, id); else v.currentTime = Math.min(0.5, (v.duration || 1) / 3); }, { once: true });
                 v.src = url;
             });
             return v;
@@ -79,19 +81,22 @@
             const src = branches.find((b) => b.id === source) || {};
             const sel = twig.branch === source && twig.leaf ? twig : null;
             const chain = sel ? Object.keys(sel.takes || {}).map(Number).sort((a, b) => a - b) : [];
-            const n = chain.length;
+            const n = Math.max(0, ...chain);          // 0.53.9: the selection may have gaps (clips without a take)
             const cont = (i) => i > 1 && !!(((sel && sel.plan && sel.plan.clips) || [])[i - 1] || {}).continue;
             if (keep === null) keep = new Set(chain);
             const sceneStart = (i) => { let a = i; while (a > 1 && cont(a)) a--; return a; };
             const sceneEnd = (i) => { let b = i; while (b < n && cont(b + 1)) b++; return b; };
             const toggle = (i) => {
                 if (keep.has(i)) for (let j = i; j <= sceneEnd(i); j++) keep.delete(j);
-                else for (let j = sceneStart(i); j <= i; j++) keep.add(j);
+                else for (let j = sceneStart(i); j <= i; j++) if (chain.includes(j)) keep.add(j);
                 how = "clips";
                 draw();
             };
             const strip = h("div", { class: "br-pick" });
+            let before = 0;
             for (const i of chain) {
+                if (i > before + 1 && before) strip.append(h("span", { class: "br-gap", title: _t("branch.gap_title", { a: before + 1, b: i - 1 }) }, "⋯"));
+                before = i;
                 if (i > 1 && !cont(i)) strip.append(h("span", { class: "br-cut", title: _t("plan.new_scene_cut") }, "✂"));
                 else if (i > 1) strip.append(h("span", { class: "br-link" }, "→"));
                 const on = keep.has(i);
@@ -99,7 +104,7 @@
                     title: on ? _t("branch.clip_kept_title", { index: i }) : _t("branch.clip_free_title", { index: i }), onclick: () => toggle(i) },
                     thumb(sel.takes[i]), h("b", {}, String(i)), h("span", { class: "br-state" }, on ? "✓" : _t("branch.clip_free"))));
             }
-            const kept = chain.filter((i) => keep.has(i)), free = chain.filter((i) => !keep.has(i) && i < Math.max(0, ...kept));
+            const kept = chain.filter((i) => keep.has(i)), free = Array.from({ length: Math.max(0, ...kept) }, (_v, k) => k + 1).filter((i) => !keep.has(i));
             const copyBox = h("div", { class: "br-sub" },
                 choice("copy", _t("branch.without_clips"), _t("branch.without_clips_hint")),
                 n
@@ -112,6 +117,9 @@
                 h("div", { class: "tk-inline" }, h("span", { class: "hint", style: "width:60px" }, _t("branch.name")), nameIn),
                 ...(dup ? [copyBox] : [choice("empty", _t("branch.empty"), _t("branch.empty_hint")), choice("file", _t("branch.from_file"), _t("branch.from_file_hint"))]),
             ];
+            if (!dup && how === "file" && source)
+                parts.push(h("label", { class: "hint br-keep", style: "margin-left:26px" }, keepIn,
+                    " " + _t("branch.keep_media", { name: (branches.find((b) => b.id === source) || {}).name || "?" })));
             if (how === "clips" && sel) {
                 parts.push(h("div", { class: "hint br-summary", style: "margin-top:6px" }, kept.length
                     ? _t("branch.portions_summary", { kept: ranges(kept), n: kept.length }) : _t("branch.portions_none")));
@@ -128,8 +136,8 @@
                 if (how === "file") {
                     const [file] = await K().pickFiles(".json,application/json");
                     if (!file) return;
-                    res = await K().api(`${K().base()}/branches?how=file&filename=${encodeURIComponent(file.name)}&name=${encodeURIComponent(label)}`,
-                        { method: "POST", body: await file.arrayBuffer() });
+                    res = await K().api(`${K().base()}/branches?how=file&filename=${encodeURIComponent(file.name)}&name=${encodeURIComponent(label)}`
+                        + (source && keepIn.checked ? `&keep_from=${encodeURIComponent(source)}` : ""), { method: "POST", body: await file.arrayBuffer() });
                 } else {
                     const payload = { how, name: label || null };
                     if (how === "copy" || how === "clips") payload.source = source;
@@ -145,8 +153,9 @@
                 await K().saveIfDirty();
                 K().applyProject(res.project);
                 if (how === "empty" && !res.copied_from) await settings(res.branch.id, { first: true });
-                if (tk()) tk().recompute();
-                K().toast(_t("branch.created", { name: res.branch.name }));
+                if (tk()) { await tk().recompute(); setTimeout(() => tk().showBranch && tk().showBranch(res.branch.id), 50); }
+                K().toast(_t("branch.created", { name: res.branch.name })
+                    + (res.kept ? " — " + _t("studio.media_kept", { subjects: res.kept.subjects, files: res.kept.files }) : ""));
             } catch (e) { alert(e.message); }
         } }, _t("branch.create"));
         draw();
@@ -214,16 +223,56 @@
         const box = h("div", { class: "studio-upscale" });
         K().loraValues().then((values) => {
             const list = JSON.parse(JSON.stringify(br.loras || []));
-            let timer = null;
-            const save = () => { clearTimeout(timer); timer = setTimeout(() => K().putBranch(id, { loras: K().cleanList(list) }).catch((e) => K().toast(e.message)), 250); };
+            const save = () => K().saveBranchLater(id, "loras", () => K().cleanList(list), (e) => e.message);
             const up = K().branchUpscale(br);
             const sum = up.enabled ? K().upscaleSummary(up, br) : null;
             K().fill(box, h("p", { class: "hint" }, _t("branch.generation_free"), " ", K().projectStackHint()),
                 h("label", {}, _t("studio.extra_lora")), K().loraEditor(list, values, save),
                 h("div", { class: "tk-inline", style: "margin-top:8px" }, h("span", {}, _t("studio.latent_upscale") + " : " + (!up.enabled ? _t("studio.upscale_off") : sum.error ? "⚠ " + sum.error : sum.text)),
-                    h("button", { class: "small", onclick: () => K().openUpscale(id) }, _t("studio.modify"))));
+                    h("button", { class: "small", onclick: () => K().openUpscale(id) }, _t("studio.modify"))),
+                tailRows(id, br, up), geiruRow(id, br));
         });
         return box;
+    }
+
+    // 0.54: « adoucir la fin du débruitage » (Encore computes the noise levels, the last ones lifted: sigmas.py)
+    function tailRows(id, br, up) {
+        const tail = Object.assign({ enabled: false, steps: 3, strength: 0.5 }, br.sigma_tail || {});
+        const scheduler = ((S().settings || {}).scheduler) || "simple";
+        const why = up.enabled ? _t("branch.sigma_tail_upscale") : scheduler !== "simple" ? _t("branch.sigma_tail_scheduler", { scheduler }) : null;
+        const save = (changes) => {
+            Object.assign(tail, changes);
+            br.sigma_tail = Object.assign({}, tail);
+            K().saveBranchLater(id, "sigma_tail", () => Object.assign({}, tail), (e) => e.message);
+            K().fill(box, ...rows());
+        };
+        const box = h("div", { class: "br-tail" });
+        const rows = () => [
+            h("label", { class: "tk-inline", style: "margin-top:10px", title: _t("branch.sigma_tail_title") },
+                h("input", { type: "checkbox", class: "br-tail-on", checked: tail.enabled || null, onchange: (e) => save({ enabled: e.target.checked }) }),
+                h("span", {}, _t("branch.sigma_tail"))),
+            tail.enabled ? h("div", { class: "tk-inline", style: "margin-left:26px" },
+                h("span", { class: "hint" }, _t("branch.sigma_tail_steps")),
+                h("input", { type: "number", class: "br-tail-steps", min: 1, max: 6, step: 1, value: tail.steps, style: "width:56px",
+                    onchange: (e) => save({ steps: Math.min(6, Math.max(1, Math.round(Number(e.target.value) || 3))) }) }),
+                h("span", { class: "hint" }, _t("branch.sigma_tail_strength")),
+                h("input", { type: "number", class: "br-tail-strength", min: 0.05, max: 2, step: 0.05, value: tail.strength, style: "width:70px",
+                    onchange: (e) => save({ strength: Math.min(2, Math.max(0.05, Number(e.target.value) || 0.5)) }) })) : null,
+            tail.enabled && why ? h("div", { class: "hint br-tail-why", style: "margin-left:26px" }, "⚠ " + why) : null,
+            h("div", { class: "hint", style: "margin-left:26px" }, _t("branch.sigma_tail_hint")),
+        ];
+        K().fill(box, ...rows());
+        return box;
+    }
+
+    // 0.56: « tampon de fin » (Geiru drop): each clip generated 17 frames longer, the next continues from its planned end
+    function geiruRow(id, br) {
+        return h("div", { class: "br-geiru" },
+            h("label", { class: "tk-inline", style: "margin-top:10px", title: _t("branch.geiru_title") },
+                h("input", { type: "checkbox", class: "br-geiru-on", checked: br.geiru || null,
+                    onchange: (e) => { br.geiru = e.target.checked; K().saveBranchLater(id, "geiru", () => !!br.geiru, (err) => err.message); } }),
+                h("span", {}, _t("branch.geiru"))),
+            h("div", { class: "hint", style: "margin-left:26px" }, _t("branch.geiru_hint")));
     }
 
     // ------------------------------------------------------------------ the essence of the project (« Réglages du projet »)

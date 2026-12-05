@@ -61,6 +61,48 @@ EDIT_VARIANTS += [with_instruction(), ends_early(),
                   dict(with_instruction(), edit_video=dict(with_instruction()["edit_video"], instruction=None))]
 
 
+# 0.62.4: the voices of a clip (only the subjects that speak, voice_use), the same in the page and on the server
+def with_voices(clip_changes):
+    raw = copy.deepcopy(RAW)
+    for name in ("fillette", "homme", "rue"):
+        raw["files"][f"v_{name}"] = {"kind": "voice"}
+        raw["subjects"][name]["voice"] = f"v_{name}"
+    for k, change in clip_changes.items():
+        raw["clips"][k].update(change)
+    return raw
+
+
+VOICE_VARIANTS = [
+    with_voices({}),                                                          # the fixture as it is
+    with_voices({0: {"subjects": [{"name": "rue", "voice_use": "always"}]}}),   # one that does not speak, always
+    with_voices({0: {"subjects": [{"name": "homme", "voice_use": "never"}]}}),  # one that speaks, never
+    with_voices({0: {"dialogue": [], "description": "[Shot 1] @fillette waves. @homme (S) says <d>Bonjour</d>. @rue is empty. "
+                                                   "@fillette laughs <d>Ha</d>, then <d>Encore</d>."}}),
+    with_voices({0: {"dialogue": [{"speaker": "rue", "text": "Silence", "language": "French"}],
+                     "description": "[Shot 1] @homme looks at @fillette. <d>Silence !</d>"}}),
+    with_voices({0: {"prompt_override": "@fillette and @homme and @rue in the street."}}),  # by hand: all its voices
+    with_voices({0: {"dialogue": [], "summary": "@rue (S) hums, @homme waits.", "description": "[Shot 1] @fillette sits."}}),  # marked (S)
+]
+
+
+def voice_check():
+    bad = 0
+    for number, raw in enumerate(VOICE_VARIANTS, start=1):
+        normal = plan_core.normalize(copy.deepcopy(raw))
+        want = []
+        for k, clip in enumerate(raw["clips"], start=1):
+            audio = plan_core.compose_clip(normal, clip, k)["legend"]["audio"]
+            want.append([a for a in audio if a != "<video sound>"])
+        got = json.loads(subprocess.run(["node", "-e", "const H3=require(process.argv[1]);let s='';process.stdin.on('data',d=>s+=d);"
+                                         "process.stdin.on('end',async()=>{const p=JSON.parse(s);"
+                                         "process.stdout.write(JSON.stringify(p.clips.map((c,i)=>H3.clipFiles(p,c,i+1).voices)))})",
+                                         os.path.join(ROOT, "ui", "plan_core.js")], input=json.dumps(raw), capture_output=True, text=True,
+                                        check=True).stdout)
+        if got != want:
+            bad += 1; print(f"FAIL voices variant {number}: js {got} / python {want}")
+        else:
+            print(f"PASS voices variant {number} (clip 1: {want[0]})")
+    return bad
 
 
 def main():
@@ -93,8 +135,10 @@ def main():
             bad += 1; print(f"FAIL edit video variant {number}: js {got} / python {want}")
         else:
             print(f"PASS edit video variant {number}")
-    total = len(VIDEO_VARIANTS) + len(EDIT_VARIANTS)
-    print(f"\n{total - bad}/{total} passed (start video {len(VIDEO_VARIANTS)} variants + edited video {len(EDIT_VARIANTS)} variants)")
+    bad += voice_check()
+    total = len(VIDEO_VARIANTS) + len(EDIT_VARIANTS) + len(VOICE_VARIANTS)
+    print(f"\n{total - bad}/{total} passed (start video {len(VIDEO_VARIANTS)} variants + edited video {len(EDIT_VARIANTS)} variants"
+          f" + voices {len(VOICE_VARIANTS)} variants)")
     return 1 if bad else 0
 
 

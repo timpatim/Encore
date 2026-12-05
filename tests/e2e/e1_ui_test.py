@@ -130,12 +130,12 @@ try:
                   and await page.locator(".launch-opt .launch-th").count() >= 4)
             check("no chain of take ids any more", "→" not in text)
             await page.locator("#launchPanel button", has_text="Cancel").last.click(); await page.wait_for_timeout(500)
-            # ---------------- a new take of a clip taken over from another branch
+            # ---------------- a new take of a clip copied from another branch (0.60)
             dup = call(S, P + "/branches", {"how": "clips", "source": "b1", "leaf": t2a, "upto": 2})
             did = dup["branch"]["id"]
             await page.reload(); await page.wait_for_timeout(1500); await takes_screen(page); await page.wait_for_timeout(2000)
-            reused = page.locator(f".tk-card.tk-reused[data-take='{t1}'][data-band='{did}']")
-            check("a take taken over has « new take »", await reused.locator(".tk-retake").count() == 1)
+            reused = page.locator(f".tk-card[data-take='{dup['copies']['1']}'][data-band='{did}']")
+            check("a take copied has « new take »", await reused.locator(".tk-retake").count() == 1)
             src_before = json.dumps([b for b in call(S, P)["branches"] if b["id"] == "b1"], sort_keys=True)
             await reused.hover(); await reused.locator(".tk-retake").click(); await page.wait_for_selector("#launchPanel"); await page.wait_for_timeout(1500)
             await launch_go(page); await page.wait_for_timeout(800)
@@ -156,7 +156,11 @@ try:
                 await page.locator(".studio-q-group summary").first.click(); await page.wait_for_timeout(1500)
                 check("« see the n jobs » opens the list", await page.eval_on_selector(".studio-q-group details", "d => d.open"))
             handle = page.locator(".studio-q-group").nth(len(before) - 1).locator(".studio-q-handle")
-            hb = await handle.bounding_box(); top = await page.locator(".studio-q-group").nth(0).bounding_box()
+            hb = top = None
+            for _ in range(10):        # the window is drawn again every second: a box can be caught while it is replaced
+                hb = await handle.bounding_box(); top = await page.locator(".studio-q-group").nth(0).bounding_box()
+                if hb and top: break
+                await page.wait_for_timeout(150)
             await page.mouse.move(hb["x"] + 5, hb["y"] + 5); await page.mouse.down()
             for k in range(1, 21):
                 await page.mouse.move(hb["x"] + 5, hb["y"] + 5 - (hb["y"] - top["y"]) * k / 20); await page.wait_for_timeout(30)

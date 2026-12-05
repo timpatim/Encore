@@ -22,6 +22,10 @@ FREE_CONTEXT = "MiniMaxH3GeneratedAVMaskedContext"
 SONG_CONTEXT = "MiniMaxH3SongMaskedAVContext"
 VIDEO_CONTEXT = "MiniMaxH3ExistingVideoMaskedContext"
 REF_GROUPS = ("ref_image", "ref_video", "ref_video_audio", "ref_audio")
+# 0.58: the silent end buffer (free mode): a silence encoded in place of the target's sound, a mask on the sound
+SET_AV_MASK = "MiniMaxH3SetAVNoiseMask"
+SILENT_TAIL_NODES = ["LoadAudio", "VAEEncodeAudio", "LTXVSeparateAVLatent", "LTXVConcatAVLatent", "VHS_LoadVideo", "ImageToMask",
+                     SET_AV_MASK]
 
 
 def ref_inputs(info):
@@ -106,6 +110,13 @@ def clip_workflow(job):
     p["20"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": r2v}
     # the latent to sample: the empty one, or with the end of the take (or video) it continues and the song protected
     source, latent, sound = job.get("source") or {}, ["20", 1], None
+    silent = job.get("silent_tail") if free else None
+    if silent:      # 0.58: the target's sound replaced by a silence encoded by H3's audio VAE (its end is kept so)
+        p["80"] = {"class_type": "LoadAudio", "inputs": {"audio": silent["silence"]}}
+        p["81"] = {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["80", 0], "vae": ["8", 0]}}
+        p["82"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["20", 1]}}
+        p["83"] = {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["82", 0], "audio_latent": ["81", 0]}}
+        latent = ["83", 0]
     if source.get("latent"):
         p["18"] = {"class_type": LOAD_LATENT, "inputs": {"latent_path": source["latent"], "clip_index": 0}}
     if source.get("video"):
@@ -121,20 +132,29 @@ def clip_workflow(job):
         p["19"] = {"class_type": SONG_CONTEXT, "inputs": ctx}
         latent, sound = ["19", 0], ["19", 2]
     elif source.get("latent"):
-        p["19"] = {"class_type": FREE_CONTEXT, "inputs": {"latent": ["20", 1], "source_latent": ["18", 0],
+        p["19"] = {"class_type": FREE_CONTEXT, "inputs": {"latent": latent, "source_latent": ["18", 0],
                                                           "context_length": int(job["context"]), "audio_feather_ticks": int(job.get("feather", 8))}}
         latent = ["19", 0]
     elif source.get("video"):
-        p["19"] = {"class_type": VIDEO_CONTEXT, "inputs": {"latent": ["20", 1], "vae": ["6", 0], "audio_vae": ["8", 0],
+        p["19"] = {"class_type": VIDEO_CONTEXT, "inputs": {"latent": latent, "vae": ["6", 0], "audio_vae": ["8", 0],
                                                            "source_frames": ["12", 0], "source_audio": ["12", 2], "source_fps": 24.0,
                                                            "context_length": int(job["context"]), "crop": "disabled",
                                                            "audio_feather_ticks": int(job.get("feather", 8))}}
         latent = ["19", 0]
+    if silent:      # the sound's mask (it replaces the context's: the same release is in it): generate, then keep the silence
+        p["84"] = _load_video(silent["mask"])
+        p["85"] = {"class_type": "ImageToMask", "inputs": {"image": ["84", 0], "channel": "red"}}
+        p["86"] = {"class_type": SET_AV_MASK, "inputs": {"latent": latent, "audio_mask": ["85", 0]}}
+        latent = ["86", 0]
     job["latent_link"] = latent
     p["21"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": int(job["seed"])}}
     p["22"] = {"class_type": "BasicGuider", "inputs": {"model": model, "conditioning": ["20", 0]}}
     p["23"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": s["sampler_name"]}}
-    p["24"] = {"class_type": "BasicScheduler", "inputs": {"model": model, "scheduler": s["scheduler"], "steps": int(s["steps"]), "denoise": 1.0}}
+    if job.get("sigmas") and not job.get("upscale"):
+        # 0.54: the levels computed by Encore (sigmas.py: « simple » with the end softened)
+        p["24"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": ", ".join(f"{v:.6f}" for v in job["sigmas"])}}
+    else:
+        p["24"] = {"class_type": "BasicScheduler", "inputs": {"model": model, "scheduler": s["scheduler"], "steps": int(s["steps"]), "denoise": 1.0}}
     p["25"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["21", 0], "guider": ["22", 0], "sampler": ["23", 0],
                                                                  "sigmas": ["24", 0], "latent_image": latent}}
     p["26"] = {"class_type": "MiniMaxH3MotionContextSaveLatent", "inputs": {"latent": ["25", 0], "filename_prefix": job["save_prefix"],
@@ -354,7 +374,7 @@ def add_upscale(p, job, model):
     return p
 
 
-def missing_nodes(info, settings, music=False, upscale=None, video=False, voices=False, continues=False):
+def missing_nodes(info, settings, music=False, upscale=None, video=False, voices=False, continues=False, silent_tail=False):
     """The nodes a generation needs that ComfyUI does not have (0.50: native, MultiRef and VHS nodes)."""
     need = list(NEEDED_NODES)
     if video:
@@ -367,6 +387,8 @@ def missing_nodes(info, settings, music=False, upscale=None, video=False, voices
         need.append("LoadAudio")
     if continues:
         need += [LOAD_LATENT, FREE_CONTEXT if not music else SONG_CONTEXT]
+    if silent_tail:
+        need += SILENT_TAIL_NODES
     if upscale:
         need += UPSCALE_NODES + UPSCALER_NODES[upscale["upscaler"]]
         if upscale.get("pass2_loras"):

@@ -28,7 +28,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import assembler, comfy, comfy_setup, latents, plan_core, plans, prepare, previews, projects, takeplan, takes
+from . import assembler, comfy, comfy_setup, faces, latents, log, notify, plan_core, plans, prepare, previews, projects, sigmas, takeplan, takes, trash, vsr
 from .diagnostic import Diagnostic, image_size
 from .exports import export_name, write_infos
 from .projects import StudioError
@@ -44,6 +44,9 @@ ACTIVE = ("queued", "running")
 
 
 # --------------------------------------------------------------------------- engine
+FINISHED_MAX = 200      # 0.57: the finished generations the queue keeps (in memory: empty again after a restart)
+
+
 def _failed_dep(job):
     """Error message of a job that waited for `job`, which failed."""
     if job.get("kind") == "clip" and job.get("clip"):
@@ -67,7 +70,16 @@ class Engine:
         self.studio = studio
         self.lock = threading.RLock()
         self.launch_lock = threading.RLock()
-        self.client_id = "encore-" + uuid.uuid4().hex
+        # 0.52.1: the same client id from one start to the next (kept in config.json): ComfyUI tells the progress of a
+        # generation only to the client that queued it, and tells it the node running again when it reconnects
+        self.client_id = str(studio.config.get("comfy_client_id") or "")
+        if not self.client_id.startswith("encore-"):
+            self.client_id = "encore-" + uuid.uuid4().hex
+            studio.config["comfy_client_id"] = self.client_id
+            try:
+                projects.save_config(studio.config_path, studio.config)
+            except OSError:
+                pass
         plans.PENDING = self._pending_takes      # a twig (the selection) can go through a take still being made
         self.jobs = {}              # job id -> job (job["prompt_id"]: its prompt in ComfyUI once dispatched)
         self.order = []             # ids of the jobs waiting in the Studio's own queue, in order (all projects)
@@ -80,10 +92,12 @@ class Engine:
         self.info = None
         self.info_time = 0
         self.previews = {}          # prompt id -> (image bytes, mime type)
+        self.finished = []          # 0.57: what ended (done, error, cancelled), newest first, in memory only (FINISHED_MAX)
         self.local_procs = {}       # job id -> ffmpeg process of an assembly made by Encore
         self.diagnostic = Diagnostic(Path(studio.config_path).resolve().parent) if studio.config.get("diagnostic_preview", False) else None
         self.wake = threading.Event()
         self._load_queue()
+        self.listener = notify.Listener(lambda: self.studio.config, self.notify_state)     # 0.52: « 📊 State »
         self.poller = threading.Thread(target=self._poll_loop, daemon=True, name="encore-poll")
         self.poller.start()
 
@@ -99,6 +113,8 @@ class Engine:
         """ComfyUI does not answer: it may come back restarted, or reinstalled with empty folders. A job gone from
         its queue after this was lost by the restart, and what Encore sent it before is sent again."""
         with self.lock:
+            if not self.comfy_down_at or time.time() - self.comfy_down_at > 60:
+                log.warning("ComfyUI does not answer", url=self.studio.config.get("comfy_url"))
             self.comfy_down_at = time.time()
             self.uploaded.clear()
 
@@ -108,9 +124,15 @@ class Engine:
             return
         if self.socket:
             self.socket.stop()
-        self.socket = comfy.EventSocket(url, self.client_id, self._on_event, on_binary=self._on_binary)
+        self.socket = comfy.EventSocket(url, self.client_id, self._on_event, on_binary=self._on_binary, on_state=self._socket_state)
         self.socket_url = url
         self.socket.start()
+
+    def _socket_state(self, connected):
+        with self.lock:
+            active = [j["id"] for j in self.jobs.values() if j["status"] in ACTIVE and j.get("dispatched")]
+        (log.info if connected else log.warning)(f"ComfyUI event connection {'opened' if connected else 'lost'}",
+                                                 url=self.socket_url, client=self.client_id, jobs_sent=",".join(active))
 
     def _object_info(self, force=False):
         if force or not self.info or time.time() - self.info_time > 60:
@@ -140,6 +162,10 @@ class Engine:
                 self.jobs[job["id"]] = job
                 if not job.get("dispatched") and job["status"] in ACTIVE and job["id"] not in self.order:
                     self.order.append(job["id"])
+        mine = [j for j in self.jobs.values() if j["project"] == name and j["status"] in ACTIVE + ("harvest",)]
+        if mine:
+            log.info(f"jobs taken over from the last run: {len(mine)}", project=name,
+                     jobs=", ".join(f"{j['id']}:{j.get('kind')}{j.get('clip') or ''}:{j['status']}{':sent' if j.get('dispatched') else ''}" for j in mine))
         if any(j["status"] in ACTIVE for j in self.jobs.values()):
             self._ensure_socket()
             self.wake.set()
@@ -292,8 +318,69 @@ class Engine:
                        "jobs": [describe(self.jobs[i]) for i in ids]} for root, ids in self._groups()]
             errors = [{"id": j["id"], "project": j["project"], "clip": j.get("clip"), "kind": j["kind"], "error": j.get("error")}
                       for j in self.jobs.values() if j["status"] == "error"]
+            self._sweep_finished()
+            finished = [dict(e) for e in self.finished]
         return {"paused": self.paused, "comfy_foreign": getattr(self, "comfy_foreign", 0), "sent": sent, "groups": groups, "waiting": sum(len(g["jobs"]) for g in groups), "errors": errors,
+                "finished": finished,
                 "socket": bool(self.socket and self.socket.connected)}
+
+    # ------------------------------------------------------------------ 0.57: the finished generations
+    def _finished_entry(self, job, status=None, names=None):
+        """What the queue shows of a job that ended: enough to show it (and its video) when the job itself is gone."""
+        st = job.get("studio") or {}
+        status = status or job["status"]
+        ended = job.get("ended") or time.time()
+        began = job.get("t_start") or job.get("dispatched_at") or job.get("created") or ended
+        names = names if names is not None else {}
+        key = job["project"]
+        if key not in names:
+            try:
+                names[key] = {b["id"]: (b["name"], b.get("color")) for b in projects.read_meta(self._project(key))["branches"]}
+            except Exception:  # noqa: BLE001
+                names[key] = {}
+        bname, color = names[key].get(job.get("branch"), (job.get("branch_name") or job.get("branch"), None))
+        out = {"id": job["id"], "project": job["project"], "kind": job["kind"], "status": status, "clip": job.get("clip"),
+               "clips": job.get("clips"), "first": job.get("first"), "branch": job.get("branch"), "branch_name": bname,
+               "branch_color": color, "take": job.get("take") or job.get("take_id"), "export": job.get("export"),
+               "vsr": job.get("vsr"), "vsr_of": job.get("vsr_of"), "source_take": job.get("source_take"),
+               "faces": len(job.get("faces") or []) or None,
+               "lot_label": job.get("lot_label"), "seed": job.get("seed"), "error": job.get("error") if status == "error" else None,
+               "created": job.get("created"), "ended": ended, "took": max(0.0, ended - began) if status == "done" else None,
+               "frames": job.get("frames"), "upscale": job.get("upscale"), "loras": job.get("loras"),
+               "parentToken": job.get("parentToken"), "file": None, "record": None}
+        if status == "done":
+            if job["kind"] == "clip" and out["take"] and job.get("clip"):
+                out["file"] = f"takes/clip_{int(job['clip']):03d}/{out['take']}.mp4"
+                out["record"] = {"id": out["take"], "clip": int(job["clip"]), "frames": job.get("frames"), "seed": job.get("seed"),
+                                 "studio": {k: st.get(k) for k in ("context", "tail", "portion", "branch", "raw_start") if st.get(k) is not None}}
+            elif job["kind"] == "assemble" and job.get("export"):
+                out["file"] = f"exports/{job['export']}.mp4"
+            elif job["kind"] == "vsr" and job.get("source_take") and job.get("vsr"):
+                out["file"] = f"{vsr.DIR}/{job['source_take']}_x{int(job['vsr'])}.mp4"
+            elif job["kind"] == "faces" and job.get("source_take"):
+                out["file"] = f"{faces.DIR}/{job['source_take']}.mp4"
+        return out
+
+    def _sweep_finished(self):
+        """(lock held) The jobs that ended since the last look join the finished list (once each)."""
+        names = {}
+        for job in sorted(self.jobs.values(), key=lambda j: j.get("ended") or 0):
+            if job["status"] in ("done", "error") and not job.get("listed"):
+                job["listed"] = True
+                self.finished.insert(0, self._finished_entry(job, names=names))
+        del self.finished[FINISHED_MAX:]
+
+    def finished_list(self):
+        with self.lock:
+            self._sweep_finished()
+            return [dict(e) for e in self.finished]
+
+    def finished_clear(self):
+        with self.lock:
+            self._sweep_finished()
+            self.finished.clear()
+            log.info("queue: the finished list was cleared")
+        return self.queue_state()
 
     def queue_pause(self, mode):
         """mode "after": the job running ends, nothing else starts; "now": it is interrupted and goes back to the
@@ -380,6 +467,7 @@ class Engine:
         with self.lock:
             self._load(name)
             now = time.time()
+            self._sweep_finished()
             for jid in [j for j, job in self.jobs.items() if job["status"] == "done" and now - job.get("ended", now) > 60]:
                 del self.jobs[jid]
             estimates = self._estimates(now)
@@ -409,9 +497,9 @@ class Engine:
         if not units or not job.get("t_start"):
             return
         data = self._timings()
-        if job.get("kind") == "assemble":
+        if job.get("kind") in ("assemble", "vsr", "faces"):
             entry = {"unit": (end - job["t_start"]) / units}
-            data.setdefault("assemble", []).append(entry)
+            data.setdefault(job["kind"], []).append(entry)
         elif job.get("upscale"):
             data.setdefault("clip_upscale", []).append({"unit": (end - job["t_start"]) / units})
         else:
@@ -421,7 +509,7 @@ class Engine:
                      "step": (job["t_sample_end"] - job["t_sample"]) / job["steps"] / units,
                      "post": (end - job["t_sample_end"]) / units}
             data.setdefault("clip", []).append(entry)
-        for key in ("clip", "assemble", "clip_upscale"):
+        for key in ("clip", "assemble", "clip_upscale", "vsr", "faces"):
             data[key] = data.get(key, [])[-30:]
         try:
             self._timings_path().write_text(json.dumps(data, indent=0), encoding="utf-8")
@@ -438,8 +526,9 @@ class Engine:
         data, units = self._timings(), job.get("units")
         if not units:
             return None
-        if job.get("kind") == "assemble" or job.get("upscale"):
-            unit = self._median([e.get("unit") for e in data.get("assemble" if job.get("kind") == "assemble" else "clip_upscale", [])])
+        if job.get("kind") in ("assemble", "vsr", "faces") or job.get("upscale"):
+            key = job["kind"] if job.get("kind") in ("assemble", "vsr", "faces") else "clip_upscale"
+            unit = self._median([e.get("unit") for e in data.get(key, [])])
             return unit * units if unit is not None else None
         prep = self._median([e.get("prep") for e in data.get("clip", [])])
         step = self._median([e.get("step") for e in data.get("clip", [])])
@@ -465,7 +554,7 @@ class Engine:
         """Seconds left for a running job (None if unknown)."""
         data, units = self._timings(), job.get("units") or 0
         post = self._median([e.get("post") for e in data.get("clip", [])])
-        if job.get("kind") == "assemble" or job.get("upscale"):
+        if job.get("kind") in ("assemble", "vsr", "faces") or job.get("upscale"):
             total = self._total_estimate(job)
             return max(0.0, total - (now - job.get("t_start", now))) if total is not None else None
         if job.get("t_sample_end"):
@@ -515,9 +604,12 @@ class Engine:
     def _public(job):
         out = {k: job.get(k) for k in ("id", "kind", "clip", "token", "parentToken", "parentJob", "status", "progress", "step",
                                        "error", "take", "created", "seed", "preview", "previewMime", "branch",
-                                       "clips", "export", "eta", "start_in", "takes", "upscale", "suspended", "take_id", "leaf",
-                                       "frames", "loras", "lot", "waitFor", "comfy_ahead", "at_least")}
+                                       "clips", "first", "export", "eta", "start_in", "takes", "upscale", "suspended", "take_id", "leaf",
+                                       "frames", "loras", "lot", "waitFor", "comfy_ahead", "at_least",
+                                       "vsr", "vsr_of", "source_take", "lot_label")}
         out["dispatched"] = bool(job.get("dispatched"))
+        if job.get("kind") == "faces":
+            out["faces"] = len(job.get("faces") or [])
         out["predecessor"] = (job.get("studio") or {}).get("predecessor")
         if job.get("kind") == "clip" and job.get("take_id"):
             # the take this generation will make, as far as it is known: ↻ « new take » works before it is finished
@@ -538,10 +630,12 @@ class Engine:
 
     def remove(self, name, job_id):
         with self.lock:
+            self._sweep_finished()
             job = self.jobs.get(job_id)
             if job and job["project"] == name and job["status"] not in ACTIVE:
                 del self.jobs[job_id]
                 self._save(name)
+                log.info(f"job removed from the list ({job['status']})", **self._log_fields(job))
         return self.list_jobs(name)
 
     def cancel(self, name, ids):
@@ -551,6 +645,8 @@ class Engine:
             for i in list(wanted):                       # what depends on a cancelled job cannot run any more
                 wanted += [d for d in self._dependents(i) if d not in wanted]
             targets = [self.jobs[i] for i in wanted]
+        for job in targets:
+            log.info(f"job cancelled ({job['status']})", **self._log_fields(job))
         sent = [j for j in targets if j.get("dispatched") and j["status"] in ACTIVE]
         client = self.client
         if sent:
@@ -573,6 +669,12 @@ class Engine:
                 except OSError:
                     pass
         with self.lock:
+            names = {}
+            for job in targets:
+                if job["status"] in ACTIVE + ("harvest",) and not job.get("listed"):     # 0.57: in the finished list
+                    job["listed"] = True
+                    self.finished.insert(0, self._finished_entry(job, "cancelled", names))
+            del self.finished[FINISHED_MAX:]
             for job in targets:
                 self.jobs.pop(job["id"], None)
                 self.previews.pop(job["id"], None)
@@ -627,9 +729,12 @@ class Engine:
             steps = int(settings.get("steps") or 8)
             w, h = branch.get("width") or 960, branch.get("height") or 544
             items, total, known = [], 0.0, True
-            skip = set(line) if on_line else set()        # 0.49: the clips taken over after clips left free
-            for clip in plan["clips"][(0 if on_line else twig["locked"]):]:
-                if (on_line and (clip["index"] <= end or clip["index"] in skip)):
+            skip = set(line) if on_line else set()        # the line's takes after clips left free (a duplicated branch)
+            gaps = set(twig.get("gaps") or []) if not on_line else set()     # 0.53.9: clips without a take before a new scene
+            for clip in plan["clips"]:
+                if on_line and (clip["index"] <= end or clip["index"] in skip):
+                    continue
+                if not on_line and clip["index"] <= twig["locked"] and clip["index"] not in gaps:
                     continue
                 estimate = self._total_estimate({"units": int(w) * int(h) * int(clip["frames"]) / 1e6, "steps": steps,
                                                  "upscale": bool(projects.upscale_of(branch).get("enabled"))})
@@ -646,24 +751,33 @@ class Engine:
             lot = uuid.uuid4().hex[:10]
             label = _t("engine.fill_label", branch=branch["name"], s="s" if len(items) > 1 else "",
                        clips=_ranges([i["clip"] for i in items])) + (_t("engine.assembly") if assemble else "")
-            # a duplicated branch without its own take yet: after the last clip it takes over
             launched, made, previous = [], {}, leaf or (twig["chain"][-1] if twig["chain"] else None)
+            chain_at = {i + 1: t for i, t in enumerate(twig.get("chain") or []) if t}
             for item in items:
                 if on_line and item["clip"] - 1 in line and item["clip"] - 1 not in made:
-                    previous = line[item["clip"] - 1]     # after a portion taken over
-                job = self._generate(name, item["clip"], previous, None if on_line else previous, None, None, branch_id, None,
-                                     None, None, lot=lot, lot_label=label, line=on_line)
+                    previous = line[item["clip"] - 1]     # after a take of the line past a clip left free
+                entry = None
+                if not on_line:
+                    k = item["clip"]
+                    previous = made.get(k - 1) or chain_at.get(k - 1) or (leaf if k > twig["locked"] else None)
+                    if k <= twig["locked"]:           # a clip of the gap: as the twig's plan has it (the master plan's)
+                        entry = json.loads(json.dumps(plan_raw["clips"][k - 1]))
+                job = self._generate(name, item["clip"], previous, None if on_line or entry is not None else previous, entry, None,
+                                     branch_id, None, None, None, lot=lot, lot_label=label, line=on_line)
                 launched.append(job["id"])
                 made[item["clip"]] = job["take_id"]
                 previous = job["take_id"]
             assembly = None
             if assemble:
                 last = previous
-                if on_line:         # 0.49: the line goes on with the clips taken over after the last one generated
+                if not on_line and twig["locked"] > items[-1]["clip"]:
+                    last = leaf                      # the gap filled: the twig still ends with its leaf
+                if on_line:         # the line goes on with its takes after the last clip generated
                     k = items[-1]["clip"] + 1
                     while k in line:
                         last, k = line[k], k + 1
-                assembly = self._assemble_twig(name, last, lot=lot, lot_label=label, branch_id=branch_id)
+                assembly = self._assemble_twig(name, last, lot=lot, lot_label=label,
+                                               fill=None if on_line else made)
             return dict(todo, launched=launched, assembly=assembly["id"] if assembly else None)
 
     def project_busy(self, name):
@@ -675,6 +789,7 @@ class Engine:
     def forget_project(self, name):
         """A deleted project: its finished jobs leave the list (none is waiting: see project_busy)."""
         with self.lock:
+            self.finished[:] = [e for e in self.finished if e["project"] != name]
             for jid in [i for i, j in self.jobs.items() if j.get("project") == name]:
                 self.jobs.pop(jid, None)
                 if jid in self.order:
@@ -715,9 +830,8 @@ class Engine:
                     and j.get("take_id") and j["status"] in ACTIVE + ("harvest",)}
 
     # ------------------------------------------------------------------ assemblies (from a take, a twig or the queue)
-    def assemble(self, name, clip=None, take_id=None, job_id=None, branch=None):
-        """Assembles the twig ending with take_id (or with the take a waiting generation will make). branch: the
-        branch that takes over take_id, when it is a clip taken over (0.49)."""
+    def assemble(self, name, clip=None, take_id=None, job_id=None):
+        """Assembles the twig ending with take_id (or with the take a waiting generation will make)."""
         with self.launch_lock:
             if job_id:
                 with self.lock:
@@ -726,11 +840,13 @@ class Engine:
                 if not job or job["project"] != name or job["kind"] != "clip" or job["status"] not in ACTIVE:
                     raise StudioError(_t("engine.this_generation_is_no_longer_waiting"))
                 return self._assemble_twig(name, job["take_id"], lot=job.get("lot"), lot_label=job.get("lot_label"))
-            return self._assemble_twig(name, str(take_id or ""), branch_id=branch or None)
+            return self._assemble_twig(name, str(take_id or ""))
 
-    def _assemble_twig(self, name, leaf_id, lot=None, lot_label=None, branch_id=None):
+    def _assemble_twig(self, name, leaf_id, lot=None, lot_label=None, fill=None):
         """The assembly of the clips 1..k of a twig. Takes still to come (generations waiting) are given when they
-        are harvested. The plan sent is the plan of the twig as its takes were made."""
+        are harvested. The plan sent is the plan of the twig as its takes were made. 0.53.9: clips without a take
+        before the leaf (a gap before a new scene): the portion after the last of them is assembled (clips s..k).
+        fill: {clip: take id} for the clips of a gap being generated (▶▶)."""
         path = self._project(name)
         project = projects.read_project(self.studio.root, name)
         pending = self._pending_takes(name)
@@ -738,23 +854,31 @@ class Engine:
         if leaf_id not in known and leaf_id not in pending:
             raise StudioError(_t("engine.take_no_longer_exists", leaf_id=leaf_id))
         leaf_record = known[leaf_id][1] if leaf_id in known else pending[leaf_id][1]
-        # branch_id: a clip taken over is assembled in the branch that takes it over (its leaf is not its own)
-        if not branch_id or leaf_id not in plans.kept_of(path, branch_id).values():
-            branch_id = takes.take_branch(leaf_record, None)
+        branch_id = takes.take_branch(leaf_record, None)
         branch = projects.find_branch(project["branches"], branch_id)
         twig = plans.plan_of(path, branch_id, leaf_id, known, pending, project_name=name)
-        count = len(twig["chain"]) if leaf_id in plans.kept_of(path, branch_id).values() else twig["locked"]
+        count = twig["locked"]
         raw = dict(twig["plan"], clips=twig["plan"]["clips"][:count])
         plan = plan_core.normalize(json.loads(json.dumps(raw)))
         steps = {int(i): t for i, t in twig["takes"].items() if int(i) <= count}
+        for i, t in (fill or {}).items():
+            if int(i) <= count:
+                steps.setdefault(int(i), t)
+        missing = [i for i in range(1, count + 1) if i not in steps]
+        first = max(missing) + 1 if missing else 1     # 0.53.9: the portion after the gap
+        if first > count:
+            raise StudioError(_t("plans.clip_before_missing", index=count))
+        steps = {i: t for i, t in steps.items() if i >= first}
         chosen = {i: t for i, t in steps.items() if t in known}
-        waiting = {i: pending[t][1]["job"] for i, t in steps.items() if t not in known}
+        waiting = {i: pending[t][1]["job"] for i, t in steps.items() if t not in known and t in pending}
+        if len(chosen) + len(waiting) < len(steps):
+            raise StudioError(_t("engine.take_no_longer_exists", leaf_id=next(t for t in steps.values() if t not in known and t not in pending)))
         return self._make_assembly(name, path, raw, plan, project["settings"], branch, chosen, count, leaf=leaf_id,
-                                   pending=waiting, wait_for=list(waiting.values()), lot=lot, lot_label=lot_label)
+                                   pending=waiting, wait_for=list(waiting.values()), lot=lot, lot_label=lot_label, first=first)
 
     def _make_assembly(self, name, path, raw, plan, settings, branch, chosen, count, leaf=None, pending=None,
-                       wait_for=None, lot=None, lot_label=None):
-        """The assembly job of clips 1..count. chosen: {clip: take id} for takes that exist; pending: {clip: job id}
+                       wait_for=None, lot=None, lot_label=None, first=1):
+        """The assembly job of clips first..count (0.53.9: a portion after a gap; 1 otherwise). chosen: {clip: take id} for takes that exist; pending: {clip: job id}
         for takes still to generate (resolved when they are harvested). raw: the plan of the twig."""
         branch_id = branch["id"]
         free = plan["mode"] == "free"
@@ -764,7 +888,7 @@ class Engine:
                        and j["status"] in ACTIVE + ("harvest",)}
         export = export_name(path, name, branch["name"], taken=waiting)
         # 0.50: Encore assembles itself with ffmpeg, from the takes' previews (assembler.py): ComfyUI is not needed
-        start = plan.get("start_video") if (plan.get("start_video") or {}).get("in_assembly") else None
+        start = plan.get("start_video") if (plan.get("start_video") or {}).get("in_assembly") and first == 1 else None
         edit = plan.get("edit_video") if (plan.get("edit_video") or {}).get("sound") == "original" else None
         start_video = None
         if start:                                     # the segment opens the video: the project's start video
@@ -786,8 +910,9 @@ class Engine:
         job = {"id": "j" + uuid.uuid4().hex[:15], "prompt_id": None, "dispatched": False,
                "spec": {"raw": raw, "mode": plan["mode"], "settings": settings, "song": None if free else branch.get("song"),
                         "start_video": start_video, "edit_video": edit_video},
-               "project": name, "branch": branch_id, "kind": "assemble", "clips": count,
-               "frames": int(plan_core.timeline(plan)[count - 1]["end"]) - plan_core.final_start(plan),
+               "project": name, "branch": branch_id, "kind": "assemble", "clips": count, "first": first,
+               "frames": int(plan_core.timeline(plan)[count - 1]["end"]) - (plan_core.final_start(plan) if first == 1
+                                                                             else int(plan_core.timeline(plan)[first - 1]["visible"])),
                "leaf": leaf,
                "takes": {str(k): v for k, v in chosen.items()}, "pending": {str(k): v for k, v in (pending or {}).items()},
                "parentJob": None, "waitFor": list(wait_for or []), "lot": lot, "lot_label": lot_label,
@@ -803,6 +928,385 @@ class Engine:
             self._save(name)
         self.wake.set()
         return self._public(job)
+
+    # ------------------------------------------------------------------ RelayVSR (0.55, vsr.py)
+    def vsr_state(self, name):
+        """What the page needs: the scales ComfyUI can make, the takes made larger, those being made."""
+        path = self._project(name)
+        try:
+            available = vsr.availability(self._object_info())
+        except comfy.ComfyError:
+            available = None
+        with self.lock:
+            self._load(name)
+            running = sorted({(j["source_take"], j["vsr"]) for j in self.jobs.values() if j.get("kind") == "vsr"
+                              and j["project"] == name and j["status"] in ACTIVE + ("harvest",)})
+        return {"available": available, "takes": vsr.listing(path), "running": [list(r) for r in running],
+                "default": vsr.DEFAULT_SCALE, "scales": list(vsr.SCALES)}
+
+    def _vsr_check(self, scale):
+        try:
+            available = vsr.availability(self._object_info(force=True))
+        except comfy.ComfyError as exc:
+            raise StudioError(str(exc)) from exc
+        if not available[scale]["ok"]:
+            raise StudioError(_t("vsr.missing", scale=scale, what=", ".join(available[scale]["missing"])))
+
+    def _vsr_job(self, name, path, take_id, scale, settings, lot=None, lot_label=None, known=None):
+        """The generation that makes a take ×scale (one already waiting for it is given back)."""
+        with self.lock:
+            for j in self.jobs.values():
+                if j.get("kind") == "vsr" and j["project"] == name and j.get("source_take") == take_id \
+                        and j.get("vsr") == scale and j["status"] in ACTIVE + ("harvest",):
+                    return j
+        known = plans.records_by_id(path) if known is None else known
+        if take_id not in known:
+            raise StudioError(_t("engine.take_no_longer_exists", leaf_id=take_id))
+        index, record = known[take_id]
+        if not takes.take_files(path, index, take_id)[2].is_file():
+            raise StudioError(_t("vsr.no_video", index=index))
+        w, h, frames = int(record.get("width") or 0), int(record.get("height") or 0), int(record.get("frames") or 0)
+        job = {"id": "j" + uuid.uuid4().hex[:15], "prompt_id": None, "dispatched": False, "project": name,
+               "branch": takes.take_branch(record, None) or "b1", "kind": "vsr", "vsr": scale, "source_take": take_id,
+               "clip": index, "token": None, "parentToken": None, "parentJob": None, "waitFor": [], "lot": lot,
+               "lot_label": lot_label, "status": "queued", "progress": None, "step": None, "error": None, "take": None,
+               "take_id": None, "created": time.time(), "seed": None, "frames": frames or None,
+               "crf": int(settings.get("crf") or 19), "size": [w * scale, h * scale] if w and h else None,
+               "units": (w * h * frames / 1e6) or None}
+        with self.lock:
+            self.jobs[job["id"]] = job
+            self._enqueue(job)
+            self._save(name)
+        self.wake.set()
+        return job
+
+    def vsr_take(self, name, take_id, scale):
+        """A take made ×scale on its own (a « clip isolé »: upscaled/<take>_x<f>.mp4)."""
+        scale = vsr.clean_scale(scale)
+        path = self._project(name)
+        if vsr.file_of(path, take_id, scale).is_file():
+            raise StudioError(_t("vsr.take_done", scale=scale))
+        self._vsr_check(scale)
+        settings = projects.read_project(self.studio.root, name)["settings"]
+        with self.launch_lock:
+            job = self._vsr_job(name, path, str(take_id), scale, settings)
+        return self._public(job)
+
+    def vsr_export(self, name, file, scale):
+        """An assembled video made ×scale: its takes made larger (those not made yet), then the same assembly with
+        them; the new video goes under the original in the list."""
+        scale = vsr.clean_scale(scale)
+        path = self._project(name)
+        stem, source = vsr.assembly_of(path, file)
+        self._vsr_check(scale)
+        settings = projects.read_project(self.studio.root, name)["settings"]
+        known = plans.records_by_id(path)
+        first, count = int(source.get("first") or 1), int(source["clips"])
+        lot = uuid.uuid4().hex[:10]
+        label = _t("vsr.lot_label", scale=scale, name=stem)
+        with self.launch_lock:
+            wait = []
+            for index in range(first, count + 1):
+                take_id = source["takes"][str(index)]
+                if vsr.file_of(path, take_id, scale).is_file():
+                    continue
+                wait.append(self._vsr_job(name, path, take_id, scale, settings, lot=lot, lot_label=label, known=known)["id"])
+            with self.lock:
+                self._load(name)
+                taken = {j.get("export") for j in self.jobs.values() if j["project"] == name and j.get("kind") == "assemble"
+                         and j["status"] in ACTIVE + ("harvest",)}
+            export = f"{stem}_x{scale}"
+            n = 2
+            while export in taken or (path / "exports" / f"{export}.mp4").exists():
+                export, n = f"{stem}_x{scale}_{n}", n + 1
+            size = [int(v) * scale for v in source["size"]]
+            frames = int(source.get("frames") or 0)
+            job = dict(source, **{
+                "id": "j" + uuid.uuid4().hex[:15], "prompt_id": None, "dispatched": False, "project": name,
+                "kind": "assemble", "vsr": scale, "vsr_of": stem, "export": export, "size": size,
+                "takes": {str(k): v for k, v in source["takes"].items()}, "pending": {}, "parentJob": None,
+                "waitFor": wait, "lot": lot, "lot_label": label, "status": "queued", "progress": None, "step": None,
+                "error": None, "take": None, "created": time.time(), "clip": count + 1, "token": None,
+                "parentToken": None, "seed": None, "leaf": None,
+                "units": (size[0] * size[1] * frames / 1e6) or None})
+            with self.lock:
+                self.jobs[job["id"]] = job
+                self._enqueue(job)
+                self._save(name)
+        self.wake.set()
+        return self._public(job)
+
+    def _dispatch_vsr(self, client, job):
+        """Sends a take's video to ComfyUI and queues its RelayVSR workflow."""
+        name = job["project"]
+        path = self._project(name)
+        mp4 = faces.video_of(path, job["clip"], job["source_take"])     # 0.61: the faces refined, when they are
+        if not mp4.is_file():
+            raise StudioError(_t("vsr.no_video", index=job["clip"]))
+        info = self._object_info()
+        available = vsr.availability(info)[job["vsr"]]
+        if not available["ok"]:
+            raise StudioError(_t("vsr.missing", scale=job["vsr"], what=", ".join(available["missing"])))
+        video = self._send_input(client, mp4, takes.file_sha(mp4), "", prefix=f"{WORK_DIR}_{name}_", job=job)
+        prefix = f"{WORK_DIR}/{name}/upscaled/{job['source_take']}_x{job['vsr']}"
+        with self.lock:
+            job.update(save_prefix=prefix, step=_t("vsr.step", scale=job["vsr"]))
+        return client.queue_prompt(vsr.workflow(video, job["vsr"], job.get("crf") or 19, prefix), self.client_id,
+                                   {"project": name, "clip": job["clip"], "token": None})
+
+    # ------------------------------------------------------------------ faces refined (0.61, faces.py)
+    def faces_state(self, name):
+        """What the page needs: whether ComfyUI can refine faces, the takes refined (their faces), those being refined."""
+        path = self._project(name)
+        try:
+            available = faces.availability(self._object_info())
+        except comfy.ComfyError:
+            available = None
+        with self.lock:
+            self._load(name)
+            running = sorted({j["source_take"] for j in self.jobs.values() if j.get("kind") == "faces"
+                              and j["project"] == name and j["status"] in ACTIVE + ("harvest",)})
+        return {"available": available, "takes": faces.listing(path), "running": running,
+                "strength": faces.DEFAULT_STRENGTH, "min": faces.MIN_STRENGTH, "max": faces.MAX_STRENGTH, "max_faces": faces.MAX_FACES,
+                "near": faces.LOW_STRENGTH, "near_min": faces.MIN_NEAR, "near_max": faces.MAX_NEAR}
+
+    def faces_take(self, name, take_id, wanted):
+        """A take's faces refined: the faces clicked (positions on one of its frames, strength each). Only the new
+        ones when the list adds faces to its refined version, otherwise all of them from the take."""
+        path = self._project(name)
+        take_id = str(take_id or "")
+        known = plans.records_by_id(path)
+        if take_id not in known:
+            raise StudioError(_t("engine.take_no_longer_exists", leaf_id=take_id))
+        index, record = known[take_id]
+        mp4 = takes.take_files(path, index, take_id)[2]
+        if not mp4.is_file():
+            raise StudioError(_t("vsr.no_video", index=index))
+        w, h = int(record.get("width") or 0), int(record.get("height") or 0)
+        total = int(record.get("frames") or 0) + int((record.get("studio") or {}).get("tail") or 0)
+        wanted = faces.clean_faces(wanted, w, h, total)
+        try:
+            available = faces.availability(self._object_info(force=True))
+        except comfy.ComfyError as exc:
+            raise StudioError(str(exc)) from exc
+        if not available["ok"]:
+            raise StudioError(_t("faces.missing", what=", ".join(available["missing"])))
+        faces.take_prompt(path, name, index, take_id, record)        # refused now rather than in the queue
+        with self.launch_lock:
+            with self.lock:
+                self._load(name)
+                if any(j.get("kind") == "faces" and j["project"] == name and j.get("source_take") == take_id
+                       and j["status"] in ACTIVE + ("harvest",) for j in self.jobs.values()):
+                    raise StudioError(_t("faces.running"))
+            how, passes = faces.plan_passes(path, take_id, wanted)
+            job = {"id": "j" + uuid.uuid4().hex[:15], "prompt_id": None, "dispatched": False, "project": name,
+                   "branch": takes.take_branch(record, None) or "b1", "kind": "faces", "source_take": take_id,
+                   "clip": index, "faces": wanted, "passes": passes, "how": how, "phase": "analyse", "token": None, "parentToken": None,
+                   "parentJob": None, "waitFor": [], "lot": None, "lot_label": None, "status": "queued", "progress": None,
+                   "step": None, "error": None, "take": None, "take_id": None, "created": time.time(),
+                   "seed": int(record.get("seed") or 0) % 2 ** 31, "frames": total or None, "size": [w, h] if w and h else None,
+                   "units": (faces.CANVAS ** 2 * total * len(passes) / 1e6) or None}
+            with self.lock:
+                self.jobs[job["id"]] = job
+                self._enqueue(job)
+                self._save(name)
+        self.wake.set()
+        return self._public(job)
+
+    def _dispatch_faces(self, client, job):
+        """Sends the take (or its refined version, to add faces) and queues, first the analysis (each face followed, its
+        crop window measured), then the refinement (0.62: each face's strength mask from its size, its pictures)."""
+        name = job["project"]
+        path = self._project(name)
+        known = plans.records_by_id(path)
+        if job["source_take"] not in known:
+            raise StudioError(_t("engine.take_no_longer_exists", leaf_id=job["source_take"]))
+        index, record = known[job["source_take"]]
+        source = faces.file_of(path, job["source_take"]) if job.get("how") == "add" else takes.take_files(path, index, job["source_take"])[2]
+        if not source.is_file():
+            raise StudioError(_t("vsr.no_video", index=index))
+        info = self._object_info()
+        available = faces.availability(info)
+        if not available["ok"]:
+            raise StudioError(_t("faces.missing", what=", ".join(available["missing"])))
+        ffmpeg = previews.find_ffmpeg(self.studio.config)
+        here, root_prefix = f"{WORK_DIR}/{name}", f"{WORK_DIR}_{name}_"
+        ready = faces.sound_ready(ffmpeg, path, source, takes.file_sha(source))
+        video = self._send_input(client, ready, takes.file_sha(ready), "", prefix=root_prefix, job=job)
+        size = faces.video_size(ffmpeg, source) or [int(record.get("width") or 0), int(record.get("height") or 0)]
+        passes = faces.scaled(job["passes"], job.get("size"), size)
+        prefix = f"{here}/faces/{job['source_take']}"
+        first = len(job["faces"]) - len(job["passes"]) + 1          # the number of the first face this run makes
+        count = len(passes)
+        if job.get("phase") != "refine":
+            workflow = faces.analysis_workflow(video, passes, available["detector"], size,
+                                               [f"{prefix}_area{first + n}" for n in range(count)],
+                                               [f"{prefix}_detect{first + n}" for n in range(count)],
+                                               (record.get("studio") or {}).get("models"))
+            step = _t("faces.step_analyse", count=count)
+        else:
+            prompt, pictures = faces.take_prompt(path, name, index, job["source_take"], record)
+            images = [self._send_input(client, f, takes.file_sha(f), here, job=job) for _n, f in pictures]
+            strengths = []
+            for curve in job.get("curves") or []:
+                mask = faces.strength_video(ffmpeg, path, curve["strength"])
+                strengths.append(self._send_input(client, mask, takes.file_sha(mask), here, job=job))
+            if len(strengths) != count:
+                raise StudioError(_t("faces.mask_failed"))
+            workflow = faces.workflow(video, passes, prompt, images, (record.get("studio") or {}).get("models"), job.get("seed") or 0,
+                                      prefix, [f"{prefix}_mask{first + n}" for n in range(count)], strengths, available["detector"], size,
+                                      ref_inputs(info)["ref_image"],
+                                      ref_size=(record.get("studio") or {}).get("ref_image_size") or projects.DEFAULT_REF_SIZE,
+                                      margin=faces.margin_of(self.studio.config))
+            step = _t("faces.step", count=count)
+        missing = sorted({n["class_type"] for n in workflow.values() if n["class_type"] not in info})
+        if missing:
+            raise StudioError(_t("engine.nodes_missing_from_comfyui") + ", ".join(missing))
+        with self.lock:
+            job.update(save_prefix=prefix, step=step, video_size=size)
+        return client.queue_prompt(workflow, self.client_id, {"project": name, "clip": index, "token": None})
+
+    def _harvest_faces(self, client, job):
+        """The analysis: each face's crop window measured on every frame, its two curves (strength of H3, weight of the
+        paste) kept on the job, which goes back to the head of the queue for the refinement. The refinement: the version
+        comes into the project (faces/): the take's pixels everywhere but the faces (their masks weighed by their
+        curves), the take's own sound, its list of faces; a version made larger from the old one goes to the trash."""
+        try:
+            path = self._project(job["project"])
+            entry = client.history(job["prompt_id"]).get(job["prompt_id"]) or {}
+            outputs = entry.get("outputs") or {}
+
+            def video_of(node):
+                out = outputs.get(node) or {}
+                found = [f for f in (out.get("gifs") or out.get("videos") or []) if str(f.get("filename", "")).lower().endswith(".mp4")]
+                return found[-1] if found else None
+
+            def fetch(found, target):
+                client.download(found["filename"], found.get("subfolder", ""), str(target), found.get("type", "output"))
+                return target
+            known = plans.records_by_id(path)
+            if job["source_take"] not in known:
+                raise StudioError(_t("engine.take_no_longer_exists", leaf_id=job["source_take"]))
+            index, record = known[job["source_take"]]
+            target = faces.file_of(path, job["source_take"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            ffmpeg = previews.find_ffmpeg(self.studio.config)
+            count = len(job["passes"])
+            first = len(job["faces"]) - count + 1
+            size = job.get("video_size") or [int(record.get("width") or 0), int(record.get("height") or 0)]
+            t0 = time.time()
+            comfy = t0 - (job.get("dispatched_at") or t0)
+            if job.get("phase") != "refine":
+                curves, scratch = [], []
+                for n, (area, detect) in enumerate(zip(faces.area_nodes(count), faces.detect_nodes(count))):
+                    found = video_of(area)
+                    if not found:
+                        raise StudioError(_t("faces.no_output"))
+                    measured = fetch(found, target.with_name(f"{target.stem}.area{n}.mp4"))
+                    scratch.append(measured)
+                    sizes = faces.sizes_from(ffmpeg, measured, size)
+                    strength, weight = faces.curves(sizes, job["passes"][n]["strength"],
+                                                    job["passes"][n].get("near", faces.LOW_STRENGTH))
+                    curves.append({"strength": strength, "weight": weight, "sizes": sizes})
+                    found = video_of(detect)
+                    if found:
+                        fetch(found, target.with_name(f"{target.stem}.detect{first + n}.part.mp4"))
+                for f in scratch:
+                    f.unlink(missing_ok=True)
+                log.info(f"faces timing: analysis ComfyUI {comfy:.1f}s, curves {time.time() - t0:.1f}s", **self._log_fields(job))
+                with self.lock:
+                    job.update(phase="refine", curves=curves, status="queued", dispatched=False, prompt_id=None, progress=None,
+                               step=_t("faces.analysed"))
+                    self.order.insert(0, job["id"])
+                    self._save(job["project"])
+                    self._save_queue()
+                self.wake.set()
+                return
+            final = video_of(faces.OUT_NODE)
+            masks = [video_of(n) for n in faces.mask_nodes(count)]
+            if not final or not all(masks):
+                raise StudioError(_t("faces.no_output"))
+            part = fetch(final, target.with_name(target.stem + ".part.mp4"))
+            take_mp4 = takes.take_files(path, index, job["source_take"])[2]
+            adding = job.get("how") == "add" and target.is_file()
+            # each face's paste mask weighed by its curve (a large face stays the original), then all together
+            mask_new = target.with_name(target.stem + ".mask.part.mp4")
+            for n, found in enumerate(masks):
+                raw = fetch(found, target.with_name(f"{target.stem}.m{n}.mp4"))
+                weighed = target.with_name(f"{target.stem}.mw{n}.mp4")
+                faces.weighted_mask(ffmpeg, raw, (job.get("curves") or [{}] * count)[n].get("weight") or [], size, weighed)
+                raw.unlink()
+                if n == 0:
+                    weighed.replace(mask_new)
+                else:
+                    faces.mask_union(ffmpeg, mask_new, weighed, mask_new)
+                    weighed.unlink()
+            # 0.61.1: only the faces change: the take's pixels (or the refined version's, faces added) everywhere else
+            t1 = time.time()
+            mixed = target.with_name(target.stem + ".new.mp4")
+            faces.compose(ffmpeg, target if adding else take_mp4, part, mask_new, take_mp4, mixed)
+            old_mask = faces.mask_of(path, job["source_take"])
+            if adding and old_mask.is_file():
+                faces.mask_union(ffmpeg, old_mask, mask_new, mask_new)
+            if not adding:
+                for old in faces.files_of(path, job["source_take"]):
+                    old.unlink()
+            log.info(f"faces timing: refinement ComfyUI {comfy:.1f}s, masks {t1 - t0:.1f}s, compose {time.time() - t1:.1f}s",
+                     **self._log_fields(job))
+            mixed.replace(target)
+            mask_new.replace(old_mask)
+            part.unlink(missing_ok=True)
+            for n in range(count):          # the detection videos of the analysis, now that the version is made
+                got = target.with_name(f"{target.stem}.detect{first + n}.part.mp4")
+                if got.is_file():
+                    got.replace(faces.detect_of(path, job["source_take"], first + n))
+            old_curves = ((faces.read_sheet(path, job["source_take"]) or {}).get("curves") or []) if adding else []
+            curves = old_curves + [{"strength": c["strength"], "weight": c["weight"], "sizes": c.get("sizes")}
+                                    for c in job.get("curves") or []]
+            faces.sheet_of(path, job["source_take"]).write_text(json.dumps(
+                {"faces": job["faces"], "made": time.time(), "size": job.get("size"), "frames": job.get("frames"), "curves": curves},
+                indent=1), encoding="utf-8")
+            trash.upscaled_stale(path, job["source_take"])
+            with self.lock:
+                job["status"], job["ended"], job["progress"] = "done", time.time(), None
+                self._record_timing(job)
+                self.previews.pop(job["id"], None)
+        except (StudioError, comfy.ComfyError, OSError, ValueError) as exc:
+            log.error(f"refined video not collected (try {job.get('harvest_tries', 0) + 1} of 3): {exc}", exc=exc, **self._log_fields(job))
+            with self.lock:
+                job["harvest_tries"] = job.get("harvest_tries", 0) + 1
+                if job["harvest_tries"] >= 3:
+                    job["status"], job["error"] = "error", _t("faces.not_collected", exc=exc)
+                    self._save_queue()
+
+    def _harvest_vsr(self, client, job):
+        """The take's video made larger comes into the project (upscaled/)."""
+        try:
+            path = self._project(job["project"])
+            entry = client.history(job["prompt_id"]).get(job["prompt_id"]) or {}
+            out = (entry.get("outputs") or {}).get(vsr.OUT_NODE) or {}
+            videos = [f for f in (out.get("gifs") or out.get("videos") or []) if str(f.get("filename", "")).lower().endswith(".mp4")]
+            if not videos:
+                raise StudioError(_t("vsr.no_output"))
+            target = vsr.file_of(path, job["source_take"], job["vsr"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_name(target.name + ".part")
+            client.download(videos[-1]["filename"], videos[-1].get("subfolder", ""), str(part), videos[-1].get("type", "output"))
+            os.replace(part, target)
+            with self.lock:
+                job["status"], job["ended"], job["progress"] = "done", time.time(), None
+                self._record_timing(job)
+                self.previews.pop(job["id"], None)
+        except (StudioError, comfy.ComfyError, OSError, ValueError) as exc:
+            log.error(f"upscaled video not collected (try {job.get('harvest_tries', 0) + 1} of 3): {exc}", exc=exc, **self._log_fields(job))
+            with self.lock:
+                job["harvest_tries"] = job.get("harvest_tries", 0) + 1
+                if job["harvest_tries"] >= 3:
+                    job["status"], job["error"] = "error", _t("vsr.not_collected", exc=exc)
+                    for jid in self._dependents(job["id"]):
+                        self.jobs[jid].update(status="error", error=_failed_dep(job), dep_of=job["id"])
+                        if jid in self.order:
+                            self.order.remove(jid)
 
     def active_in_branch(self, name, branch, default):
         return [j for j in self.active(name) if (j.get("branch") or default) == branch]
@@ -822,21 +1326,27 @@ class Engine:
             raise StudioError(_t("engine.an_active_lora_has_no_file"))
         known = plans.records_by_id(path)
         pending = self._pending_takes(name)
+        # 0.53.6: a clip that starts a scene needs nothing of the clip before (no latent, no picture is sent): it can be
+        # launched at any time, alone; a clip that continues one still needs the take (or the generation) before it
+        scene_start = index > 1 and self._starts_scene(path, branch_id, index, known, pending)
         if line:
-            # a cell of the master line: generated once, in order, after the take of the line for the clip before
+            # a cell of the master line: generated once, after the take of the line for the clip before (a new scene:
+            # at any time)
             if not branch_id:
                 raise StudioError(_t("engine.no_branch_create_one_with_new"))
             cells = plans.line_of(path, branch_id, known, pending)
             if index in cells:
                 raise StudioError(_t("engine.line_cell_done", index=index))
-            if index != plans.line_end(cells) + 1:
-                raise StudioError(_t("engine.line_cell_order", index=index, before=plans.line_end(cells) + 1))
+            if index > 1 and (index - 1) not in cells and not scene_start:
+                raise StudioError(_t("engine.line_cell_order", index=index, before=index - 1))
             after, plan_from, entry = cells.get(index - 1), None, None
 
         # the take before this one (it continues it, or the new scene is timed after it)
         after_job = None
         if index == 1:
             after = None
+        elif not after and scene_start and branch_id:
+            pass                    # 0.53.6: a new scene alone, before the clip ahead of it has a take
         else:
             if not after:
                 raise StudioError(_t("engine.clip_needs_the_take_before", index=index, v1=index - 1))
@@ -849,17 +1359,11 @@ class Engine:
                 raise StudioError(_t("engine.the_take_of_clip_this_clip", v0=index - 1))
             if after_index != index - 1:
                 raise StudioError(_t("engine.the_take_of_clip_this_clip", v0=index - 1))
-            # the branch of the take before, unless it is one the given branch takes over (duplicated with clips)
-            if not branch_id or after not in plans.kept_of(path, branch_id).values():
-                branch_id = takes.take_branch(after_record, branch_id)
-            elif plans.holes_of(path, branch_id):
-                # 0.49: after a clip taken over that follows a clip left free, that clip must have a take here first
-                plans.chain(path, after, known, pending, plans.selection_prefer(path, branch_id), branch=branch_id)
+            # the branch of the take before
+            branch_id = takes.take_branch(after_record, branch_id)
         if not branch_id:
             raise StudioError(_t("engine.no_branch_create_one_with_new"))
         branch = projects.find_branch(branches, branch_id)
-        # (0.48.2) a clip the branch takes over from another one can get a take of its own: a variant in this branch,
-        # after the clip taken over before it; the branch it comes from does not change
 
         # the plan: the twig before (portions), this clip, then the suite of the twig it is taken from (the master
         # plan for the master line)
@@ -875,13 +1379,8 @@ class Engine:
             raise StudioError(_t("engine.the_plan_has_no_clip", index=index))
         entry = json.loads(json.dumps(entry))
         entry.pop("seed", None)
-        kept = plans.kept_of(path, branch_id)
-        if plans.holes_of(path, branch_id) and index < max(kept):
-            # 0.49: before a portion taken over, the clips keep their length (the portion stays at its moment)
-            want = ((plans.plan_of(path, branch_id, None, known, pending)["plan"]["clips"] or [])[index - 1] or {}).get("frames")
-            if want is not None and int(entry.get("frames") or 0) != int(want):
-                raise StudioError(_t("engine.portion_frames_locked", index=index, frames=int(want)))
-        before = plans.plan_of(path, branch_id, after, known, pending, project_name=name)["plan"] if after else {"clips": []}
+        # the clips before: those of the twig it follows; a new scene launched alone: the master plan's (its moment)
+        before = plans.plan_of(path, branch_id, after, known, pending, project_name=name)["plan"] if after else {"clips": src["clips"]}
         composed = plans.head(src)
         if edit_instruction is not None and isinstance(composed.get("edit_video"), dict):
             composed["edit_video"]["instruction"] = str(edit_instruction)
@@ -915,6 +1414,22 @@ class Engine:
         if upscale and extra_loras and upscale.get("pass2_loras") is not None:   # own LoRA for pass 2: the take's are added
             base2 = [{"name": l["name"], "strength": float(l["strength"])} for l in projects.active_loras({"loras": upscale["pass2_loras"]})]
             upscale["pass2_loras"] = [dict(l, enabled=True) for l in projects.merge_loras(base2, extra_loras)]
+        # 0.54: the end of the noise schedule softened (sigmas.py): without the latent upscale, « simple » scheduler
+        tail_setting = projects.sigma_tail_of(branch)
+        tail_off = sigmas.why_off(tail_setting, settings, upscale)
+        manual_sigmas = sigmas.schedule(tail_setting, settings) if tail_off is None else None
+        # 0.56: « tampon de fin » (Geiru drop): the clip is generated GEIRU_FRAMES longer (not a clip that edits a
+        # video: it follows the source; not past the longest length)
+        tail, tail_note = 0, None
+        if projects.geiru_of(branch):
+            if plan_core.edit_slice(plan, index):
+                tail_note = _t("engine.geiru_not_on_edit")
+            elif int(clip["frames"]) + projects.GEIRU_FRAMES > plan_core.HARD_MAX_FRAMES:
+                tail_note = _t("engine.geiru_too_long", frames=int(clip["frames"]))
+            elif free and upscale:          # 0.58: the silent buffer is not put back by the latent upscale's 2nd pass
+                tail_note = _t("engine.geiru_not_with_upscale_free")
+            else:
+                tail = projects.GEIRU_FRAMES
         context_latent = 0
         if upscale and clip["continue"]:     # clip 1 too when it continues the start video
             context = int(plan_core.timeline(plan)[index - 1]["context"])
@@ -939,7 +1454,7 @@ class Engine:
             raise StudioError(str(exc)) from exc
         missing = missing_nodes(info, settings, music=not free, upscale=upscale,
                                 video=any(r.get("video") for r in refs), voices=free and any(r.get("voice") for r in refs),
-                                continues=bool(clip["continue"] and index > 1))
+                                continues=bool(clip["continue"] and index > 1), silent_tail=bool(free and tail))
         if missing:
             raise StudioError(_t("engine.nodes_missing_from_comfyui") + ", ".join(missing)
                               + (_t("engine.kjnodes_preview_install_comfyui_kjnodes_or")
@@ -974,7 +1489,8 @@ class Engine:
         spec = {"raw": raw, "mode": plan["mode"], "refs": [r["name"] for r in refs], "files": files,
                 "song": None if free else branch["song"], "song_sha": song_sha,
                 "parent_take": after if cont and after in known else None,
-                "settings": settings, "upscale": upscale, "context_latent": context_latent}
+                "settings": settings, "upscale": upscale, "context_latent": context_latent, "sigmas": manual_sigmas,
+                "tail": tail, "tail_note": tail_note}
 
         studio_info = {
             "branch": branch_id,
@@ -988,25 +1504,33 @@ class Engine:
             "models": dict({k: settings.get(k) for k in ("unet_name", "weight_dtype", "clip_name", "video_vae", "audio_vae",
                                                          "sampler_name", "scheduler", "steps", "shift_video", "shift_audio",
                                                          "attention")},
-                           loras=[{"name": l["name"], "strength": l["strength"]} for l in projects.active_loras(settings)]),
+                           loras=[{"name": l["name"], "strength": l["strength"]} for l in projects.active_loras(settings)],
+                           **({"sigma_tail": {"steps": tail_setting["steps"], "strength": tail_setting["strength"],
+                                              "sigmas": [round(v, 6) for v in manual_sigmas]}} if manual_sigmas else {})),
             "extra_loras": extra_loras,
             # the portion of plan this take is made with, and the take before it: a take never changes
             "portion": {"clip": dict(entry, defs=plan_core.snapshot_defs(raw, plan, index))},
             "predecessor": after,
             "raw_start": plan_core.timeline(plan)[index - 1]["raw_start"],
+            # 0.56: the frames of the file before the planned part shows (the end of the clip continued) and after it
+            # (the tail of Geiru drop): the picture of the take is from context to frames
+            "context": int(plan_core.timeline(plan)[index - 1]["context"]) if clip["continue"] else 0,
+            **({"tail": tail} if tail else {}),
             **({"line": True} if line else {}),
         }
         if upscale:
             studio_info["upscale"] = {k: upscale[k] for k in ("summary", "upscaler", "model", "w0", "h0", "start_mp", "steps",
                                                              "pass1", "pass2", "pass2_loras", "pass2_sampler")}
             studio_info["upscale"].update(settings={k: v for k, v in up_settings.items() if k != "enabled"}, source=up_source)
-        job = {"units": int(settings["width"]) * int(settings["height"]) * int(clip["frames"]) / 1e6,
+        job = {"units": int(settings["width"]) * int(settings["height"]) * (int(clip["frames"]) + tail) / 1e6,
                "steps": sum(upscale["steps"]) if upscale else int(settings["steps"]), "upscale": bool(upscale),
                "id": "j" + uuid.uuid4().hex[:15], "prompt_id": None, "dispatched": False, "spec": spec,
                "project": name, "branch": branch_id, "kind": "clip", "clip": index, "token": token, "take_id": take_id,
                "frames": int(clip["frames"]),
                "parentToken": after.split("_")[-1] if cont and after else None,
-               "parentJob": after_job, "seed": seed, "status": "queued", "loras": extra_loras,
+               # 0.54.2: only a clip that continues the take waits for its generation (a new scene needs nothing of it:
+               # it is not cancelled with it)
+               "parentJob": after_job if cont else None, "seed": seed, "status": "queued", "loras": extra_loras,
                "progress": None, "step": None, "error": None, "take": None, "created": time.time(), "studio": studio_info,
                "lot": lot, "lot_label": lot_label}
         # the master plan of the branch no longer changes (a clip of the master line freezes that clip and its subjects)
@@ -1079,7 +1603,8 @@ class Engine:
             song_file = projects.safe_join(path, spec["song"] or "")
             if not song_file.is_file() or takes.file_sha(song_file) != spec.get("song_sha"):
                 raise StudioError(_t("engine.the_song_has_changed_or_disappeared", v0=spec["song"]))
-            shifted = prepare.shifted_song(ffmpeg, path, song_file, spec["song_sha"], plan_core.song_offset(plan))
+            shifted = prepare.shifted_song(ffmpeg, path, song_file, spec["song_sha"], plan_core.song_offset(plan),
+                                           pad_frames=int(spec.get("tail") or 0))
             song = self._send_input(client, shifted, takes.file_sha(shifted), "", prefix=root_prefix, job=job)
         # what it continues: the end of the start video (clip 1), or the take before it
         source, parent = None, None
@@ -1088,15 +1613,25 @@ class Engine:
             if (start_spec["ref"], "video") not in local:
                 raise StudioError(_t("engine.start_video_not_chosen"))
             frames = min(int(start_spec["frames"]), prepare.START_CONTEXT_SOURCE)
+            self._inside_video(local[(start_spec["ref"], "video")][0], int(start_spec["end_frame"]), index)
             piece = prepare.video_piece(ffmpeg, path, *local[(start_spec["ref"], "video")], int(start_spec["end_frame"]) - frames,
                                         frames, width, height, sound=True)
             source = {"video": self._send_input(client, piece, takes.file_sha(piece), "", prefix=root_prefix, job=job)}
         elif entry["continue"] and index > 1:
             parent = spec.get("parent_take") or self._parent_of(path, job)
             source = {"latent": self._send_latent(client, path, name, index - 1, parent, job)}
+        # 0.58: free mode, end buffer: its sound kept silent (a silence encoded, a mask), so the lines end in time
+        silent = None
+        if free and int(spec.get("tail") or 0):
+            context = int(row["context"]) if source else 0
+            wav, mask = prepare.silent_tail(ffmpeg, path, int(entry["frames"]), context, int(spec["tail"]),
+                                            feather=int(plan.get("audio_feather_ticks", 8)))
+            silent = {"silence": self._send_input(client, wav, takes.file_sha(wav), "", prefix=root_prefix, job=job),
+                      "mask": self._send_input(client, mask, takes.file_sha(mask), "", prefix=root_prefix, job=job)}
         edit = None
         if edit_spec:
             first, count = plan_core.edit_slice(plan, index)
+            self._inside_video(local[(edit_spec["ref"], "video")][0], first + count, index)
             piece = prepare.video_piece(ffmpeg, path, *local[(edit_spec["ref"], "video")], first, count, width, height, sound=edit_sound)
             edit = {"video": self._send_input(client, piece, takes.file_sha(piece), "", prefix=root_prefix, job=job), "sound": edit_sound}
         try:
@@ -1106,16 +1641,19 @@ class Engine:
         take_id = job["take_id"]
         save_prefix = f"{here}/takes/{take_id}"
         workflow = clip_workflow({
-            "settings": spec["settings"], "mode": spec["mode"], "prompt": prompt, "length": int(entry["frames"]),
+            "settings": spec["settings"], "mode": spec["mode"], "prompt": prompt,
+            "length": int(entry["frames"]) + int(spec.get("tail") or 0),
             "ref_image_size": plan.get("ref_image_size"), "seed": job["seed"], "images": images, "voices": voices,
             "song": song, "clip_start": row["raw_start_seconds"], "context": int(row["context"]),
             "feather": int(plan.get("audio_feather_ticks", 8)), "source": source, "edit": edit,
             "save_prefix": save_prefix, "preview_prefix": f"{here}/previews/{take_id}", "names": ref_inputs(info),
             "upscale": spec.get("upscale"), "context_latent": spec.get("context_latent") or 0,
+            "sigmas": spec.get("sigmas"), "silent_tail": silent,
         })
         missing = sorted({n["class_type"] for n in workflow.values() if n["class_type"] not in info})
         if missing:
             raise StudioError(_t("engine.nodes_missing_from_comfyui") + ", ".join(missing))
+        notes = ([spec["tail_note"]] if spec.get("tail_note") else []) + notes
         with self.lock:
             job.update(save_prefix=save_prefix, notes=notes, fingerprint=plan_core.take_fingerprint(plan, index),
                        clip_name=entry.get("name") or "", parent=parent if source and source.get("latent") else None)
@@ -1131,21 +1669,59 @@ class Engine:
             raise StudioError(_t("engine.the_take_of_clip_this_clip", v0=job["clip"] - 1))
         return record["id"]
 
+    def _inside_video(self, file, end_frame, index):
+        """0.53.3: a clip whose piece of the video goes past its end is refused (it would get a short or empty piece)."""
+        try:
+            duration = previews.duration_of(Path(file), self.studio.config)
+        except (OSError, StudioError):
+            return
+        if duration and end_frame / plan_core.FPS > duration + 0.5 / plan_core.FPS:
+            raise StudioError(_t("engine.past_video_end", index=index, end=f"{end_frame / plan_core.FPS:.2f}", duration=f"{duration:.2f}"))
+
+    @staticmethod
+    def _starts_scene(path, branch_id, index, known, pending):
+        """0.53.6: True when clip `index` of the branch's master plan starts a scene (it does not continue the one
+        before)."""
+        if not branch_id:
+            return False
+        try:
+            clips = plans.plan_of(path, branch_id, None, known, pending)["plan"].get("clips") or []
+        except StudioError:
+            return False
+        clip = clips[index - 1] if 0 < index <= len(clips) else None
+        return bool(clip) and not clip.get("continue")
+
     def _send_latent(self, client, path, name, index, take_id, job):
         """The latent of the take a generation continues, into ComfyUI's output folder (MultiRef's loader reads it
         there), sent once per ComfyUI; returns its path from the output folder."""
         if not take_id or not takes.latent_ok(path, index, take_id):
             raise StudioError(_t("engine.take_cannot_be_continued", take=take_id or "?"))
-        file = takes.take_files(path, index, take_id)[0]
+        file, meta, _mp4 = takes.take_files(path, index, take_id)
         sub = f"{WORK_DIR}/{name}/latents"
-        key = (self.studio.config["comfy_url"], sub, take_id)
+        remote, key_id = file.name, take_id
+        # 0.56: a take made longer (Geiru drop) is continued from the end of its planned part: its latent cut back
+        try:
+            record = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = {}
+        tail = int(((record.get("studio") or {}).get("tail")) or 0)
+        if tail:
+            frames = int(record.get("frames") or 0)
+            cut = prepare._cache(path, ("latent_cut", take_id, frames, file.stat().st_size), ".safetensors")
+            if not cut.is_file():
+                try:
+                    latents.cut_end(file, cut, frames)
+                except latents.LatentError as exc:
+                    raise StudioError(_t("engine.geiru_cut_failed", take=take_id, error=str(exc))) from exc
+            file, remote, key_id = cut, f"{take_id}_cut.safetensors", take_id + "_cut"
+        key = (self.studio.config["comfy_url"], sub, key_id)
         if key not in self.uploaded:
             def progress(sent, total):
                 if total > 8 * 1024 * 1024:
-                    job["step"] = _t("engine.sending_to_comfyui", file=file.name, v1=int(100 * sent / total))
-            self._put(client, file, file.name, sub, "output", progress)
+                    job["step"] = _t("engine.sending_to_comfyui", file=remote, v1=int(100 * sent / total))
+            self._put(client, file, remote, sub, "output", progress)
             self.uploaded[key] = True
-        return f"{sub}/{file.name}"
+        return f"{sub}/{remote}"
 
     def _resolve_assembly(self, job):
         """The takes of a planned assembly (generations it waited for), known only now."""
@@ -1199,16 +1775,19 @@ class Engine:
                 self._save(job["project"])
         except Exception as exc:  # noqa: BLE001 - the job shows the error
             if job["id"] in self.jobs:
-                self._fail(job, str(exc))
+                self._fail(job, str(exc), exc)
         finally:
             self.wake.set()
 
     def _write_export(self, path, job, report):
         """The information file of an assembled video (exports/<name>.json and its infos)."""
         info = {"name": job["export"], "created": time.time(), "branch": job.get("branch"), "branch_name": job.get("branch_name"),
-                "clips": job.get("clips"), "takes": {str(k): v for k, v in (job.get("takes") or {}).items()},
+                "clips": job.get("clips"), "first": job.get("first") or 1,
+                "takes": {str(k): v for k, v in (job.get("takes") or {}).items()},
                 "size": job.get("size"), "report": report, "prompt_id": job.get("prompt_id"),
-                "assembled_by": "ffmpeg"}
+                "assembled_by": "ffmpeg",
+                # 0.55: what it was made of (to make it again ×f), and an upscaled one's origin
+                "assembly": vsr.keep_of(job), **({"vsr": job["vsr"], "vsr_of": job.get("vsr_of")} if job.get("vsr") else {})}
         meta = path / "exports" / f"{job['export']}.json"
         tmp = meta.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -1265,14 +1844,15 @@ class Engine:
             client = self.client
             self._ensure_socket()
             try:
-                answer = self._dispatch_clip(client, job)
+                answer = (self._dispatch_vsr(client, job) if job["kind"] == "vsr" else self._dispatch_faces(client, job)
+                          if job["kind"] == "faces" else self._dispatch_clip(client, job))
             except comfy.ComfyError as exc:
                 if exc.unreachable:
                     self._comfy_down()
                     return                              # ComfyUI unreachable: try again later
-                return self._fail(job, str(exc))
+                return self._fail(job, str(exc), exc)
             except (StudioError, OSError, ValueError) as exc:
-                return self._fail(job, str(exc))
+                return self._fail(job, str(exc), exc)
             with self.lock:
                 job.update(prompt_id=answer["prompt_id"], dispatched=True, dispatched_at=time.time())
                 if job["id"] in self.order:
@@ -1280,13 +1860,15 @@ class Engine:
                 self._save(job["project"])
                 self._save_queue()
 
-    def _fail(self, job, message):
+    def _fail(self, job, message, exc=None):
         """A job that cannot run: error, and the jobs that depend on it are taken out of the queue."""
+        if exc is not None and not isinstance(exc, StudioError):
+            job["error_detail"] = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         with self.lock:
             job.update(status="error", error=message)
             dependents = self._dependents(job["id"])
             for jid in dependents:
-                self.jobs[jid].update(status="error", error=_failed_dep(job))
+                self.jobs[jid].update(status="error", error=_failed_dep(job), dep_of=job["id"])
             for jid in [job["id"]] + dependents:
                 if jid in self.order:
                     self.order.remove(jid)
@@ -1466,15 +2048,160 @@ class Engine:
             self.wake.wait(1.0)
             self.wake.clear()
             try:
+                with self.lock:
+                    self._sweep_finished()
                 self._poll()
-            except Exception:  # noqa: BLE001 - keep following
+            except Exception as exc:  # noqa: BLE001 - keep following
                 traceback.print_exc()
+                log.error("engine: following the queue failed", exc=exc)
                 time.sleep(1.0)
 
     def _poll(self):
         self._follow()
         self._local_assemblies()
         self._dispatch_next()
+        self._notify_sweep()
+        self._log_sweep()
+
+    # ---------------------------------------------------------------- the error log (0.53.1)
+    @staticmethod
+    def _log_fields(job):
+        studio = job.get("studio") or {}
+        return {"project": job.get("project"), "branch": job.get("branch_name") or job.get("branch"), "kind": job.get("kind"),
+                "clip": job.get("clip"), "take": job.get("take_id"), "job": job.get("id"), "prompt": job.get("prompt_id"),
+                "seed": job.get("seed"), "size": f"{studio.get('width')}x{studio.get('height')}" if studio.get("width") else None}
+
+    def _log_sweep(self):
+        """Every job that failed is written once in the log, with what ComfyUI said."""
+        with self.lock:
+            failed = [j for j in self.jobs.values() if j["status"] == "error" and not j.get("logged")]
+            for job in failed:
+                job["logged"] = True
+        for job in failed:
+            if job.get("dep_of"):
+                log.warning("not run: the job it waited for failed", depends_on=job["dep_of"], **self._log_fields(job))
+            else:
+                log.error(f"{'assembly' if job.get('kind') == 'assemble' else 'generation'} failed: {job.get('error')}",
+                          detail=job.get("error_detail"), **self._log_fields(job))
+
+    # ---------------------------------------------------------------- notifications on the phone (0.51, 0.52)
+    NOTIFY_GRACE = 8.0      # seconds an end waits for the next generation to start, to be told with it
+
+    def _notify_sweep(self):
+        """One notification per generation started when nothing ran, per generation or assembly over and per error
+        (not for the jobs cancelled because the one they waited for failed: its notification counts them); an end
+        followed by the start of the next generation is one notification. Each gives the state of the queue; a
+        start has the button « 📊 State ». Only the jobs seen waiting or running since Encore started are told."""
+        seen = self.__dict__.setdefault("_notify_seen", set())
+        held = self.__dict__.setdefault("_notify_held", [])      # ends waiting a little for the next start
+        ends, start = [], None
+        now = time.time()
+        with self.lock:
+            for job in self.jobs.values():
+                if job["status"] in ACTIVE + ("harvest",):
+                    seen.add(job["id"])
+                    if (job["status"] in ("running", "harvest") and job.get("kind") == "clip" and not job.get("notified_start")
+                            and job.get("dispatched")):
+                        job["notified_start"] = True
+                        start = start or dict(job)
+                elif job["status"] in ("done", "error") and job["id"] in seen and not job.get("notified"):
+                    job["notified"] = True
+                    seen.discard(job["id"])
+                    if not job.get("dep_of"):
+                        ends.append(dict(job, dependents_failed=sum(1 for j in self.jobs.values() if j.get("dep_of") == job["id"]),
+                                         held_at=now))
+            waiting = sum(1 for j in self.jobs.values() if j["status"] == "queued")
+            running = sum(1 for j in self.jobs.values() if j["status"] in ("running", "harvest"))
+            more = waiting + running > 0
+        held.extend(ends)
+        out = []
+        if start:
+            out.append((list(held), start))
+            held.clear()
+        else:
+            # an end is told alone when nothing waits any more, or when no start came in time
+            due = [e for e in held if not more or now - e["held_at"] >= self.NOTIFY_GRACE]
+            if due:
+                out.append((due, None))
+                held[:] = [e for e in held if e not in due]
+        for done, started in out:
+            try:
+                self._notify(done, started, waiting, running)
+            except Exception:  # noqa: BLE001 - a notification never stops the generations
+                traceback.print_exc()
+
+    def _branch_name(self, job):
+        try:
+            names = {b["id"]: b["name"] for b in projects.read_meta(self._project(job["project"]))["branches"]}
+            return names.get(job.get("branch"), job.get("branch_name") or job.get("branch") or "")
+        except Exception:  # noqa: BLE001
+            return job.get("branch_name") or job.get("branch") or ""
+
+    def _notify(self, ends, start, waiting, running):
+        """One notification: the ends (usually one) and the start that follows them, if any."""
+        config = self.studio.config
+        if not notify.settings(config)[0]:
+            return
+        titles, lines, priority, tags = [], [], 3, []
+        for job in ends:
+            where = " · ".join(x for x in (job["project"], self._branch_name(job)) if x)
+            took = notify.duration((job.get("ended") or time.time()) - (job.get("t_start") or job.get("dispatched_at") or job.get("created") or time.time()))
+            if job["status"] == "error":
+                what = _t("notify.what_clip", clip=job["clip"]) if job.get("kind") == "clip" else _t("notify.what_assembly")
+                titles.append(_t("notify.error_title", what=what))
+                error = str(job.get("error") or _t("engine.error"))
+                lines += [where, error if len(error) <= 300 else error[:299] + "…"]
+                if job.get("dependents_failed"):
+                    lines.append(_t("notify.dependents_failed", n=job["dependents_failed"]))
+                priority, tags = 5, tags + ["warning"]
+            elif job.get("kind") == "assemble":
+                titles.append(_t("notify.assembly_title"))
+                lines += [where, _t("notify.assembly_body", name=job.get("export") or "", clips=_ranges(list(range(int(job.get("first") or 1), int(job.get("clips") or 0) + 1))) or "?", took=took)]
+                tags.append("clapper")
+            else:
+                titles.append(_t("notify.take_title", clip=job.get("clip")))
+                lines += [where, _t("notify.take_body", take=job.get("take") or job.get("take_id") or "", took=took)]
+                tags.append("white_check_mark")
+        actions = ()
+        if start:
+            titles.append(_t("notify.start_title", clip=start.get("clip")))
+            if ends:
+                lines.append("")
+            lines.append(" · ".join(x for x in (start["project"], self._branch_name(start)) if x))
+            tags.append("arrow_forward")
+            actions = (notify.state_button(config),)
+        lines.append(notify.queue_line(waiting, running))
+        notify.publish(config, " · ".join(titles), "\n".join(lines), priority=priority, tags=tuple(dict.fromkeys(tags)), actions=actions)
+
+    def notify_state(self, _command=None):
+        """0.52: the answer to « 📊 State »: the generation running (project, branch, clip, step, %, time left) and the
+        queue (how many wait, the next three)."""
+        q = self.queue_state()
+        lines = []
+        for job in q["sent"]:
+            where = " · ".join(x for x in (job["project"], job.get("branch_name") or "", _t("notify.what_clip", clip=job.get("clip"))
+                                           if job.get("kind") == "clip" else _t("notify.what_assembly")) if x)
+            bits = [where]
+            if job.get("step"):
+                bits.append(str(job["step"]))
+            prog = job.get("progress") or {}
+            if prog.get("max"):
+                bits.append(f"{round(100 * (prog.get('value') or 0) / prog['max'])} %")
+            if job.get("eta") is not None:
+                bits.append(_t("notify.left", time=notify.duration(job["eta"])))
+            lines.append("▶ " + " · ".join(bits))
+        waiting = [j for g in q["groups"] for j in g["jobs"]]
+        if waiting:
+            lines.append(_t("notify.waiting_count", n=len(waiting)))
+            for job in waiting[:3]:
+                what = _t("notify.what_clip", clip=job.get("clip")) if job.get("kind") == "clip" else _t("notify.what_assembly")
+                lines.append(f"• {job['project']} · {job.get('branch_name') or ''} · {what}".replace(" ·  · ", " · "))
+        if not lines:
+            lines.append(_t("notify.nothing"))
+        if q.get("paused"):
+            lines.append(_t("notify.paused"))
+        notify.publish(self.studio.config, _t("notify.state_title"), "\n".join(lines), priority=3, tags=("bar_chart",),
+                       actions=(notify.state_button(self.studio.config),))
 
     def _follow(self):
         with self.lock:
@@ -1523,7 +2250,7 @@ class Engine:
                     if job["missing"] >= 5:
                         job["status"], job["error"] = "error", _t("engine.gone_from_the_comfyui_queue_comfyui")
                         for jid in self._dependents(job["id"]):
-                            self.jobs[jid].update(status="error", error=_failed_dep(job))
+                            self.jobs[jid].update(status="error", error=_failed_dep(job), dep_of=job["id"])
                             if jid in self.order:
                                 self.order.remove(jid)
                         touched.add((job["project"], _branch(job)))
@@ -1533,11 +2260,15 @@ class Engine:
                     messages = status.get("messages") or []
                     err = next((m[1] for m in messages if m and m[0] == "execution_error"), None)
                     interrupted = any(m and m[0] == "execution_interrupted" for m in messages)
+                    if err:
+                        trace = err.get("traceback") or []
+                        job["error_detail"] = (f"ComfyUI node {err.get('node_id')} ({err.get('node_type')}): {err.get('exception_type', '')} "
+                                               f"{err.get('exception_message', '')}\n" + ("".join(trace) if isinstance(trace, list) else str(trace)))
                     job["status"] = "error"
                     job["error"] = _t("engine.interrupted") if interrupted and not err else (
                         f"{err.get('node_type', '')} : {err.get('exception_message', _t('engine.error'))}".strip() if err else _t("engine.error"))
                     for jid in self._dependents(job["id"]):
-                        self.jobs[jid].update(status="error", error=_failed_dep(job))
+                        self.jobs[jid].update(status="error", error=_failed_dep(job), dep_of=job["id"])
                         if jid in self.order:
                             self.order.remove(jid)
                     self._save_queue()
@@ -1546,7 +2277,12 @@ class Engine:
                     pending.append(job)
                 touched.add((job["project"], _branch(job)))
         for job in pending:
-            self._harvest(client, job)
+            if job.get("kind") == "vsr":
+                self._harvest_vsr(client, job)
+            elif job.get("kind") == "faces":
+                self._harvest_faces(client, job)
+            else:
+                self._harvest(client, job)
             touched.add((job["project"], _branch(job)))
         with self.lock:
             for name in {n for n, _b in touched}:
@@ -1579,15 +2315,18 @@ class Engine:
                       "height": studio.get("height"), "refs": studio.get("refs") or {}, "parent": job.get("parent"),
                       "notes": job.get("notes") or [],
                       "studio": dict(studio, prompt_id=job.get("prompt_id"))}
-            tmp = meta.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(record, indent=1, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, meta)
-            try:
-                # the new take is chosen (with its twig), unless the selection is in another branch
-                if takes.read_selection(path).get("branch") in (None, branch):
-                    takes.select_chain(path, None, job["clip"], take_id, branch=branch, fits=plans.fits_map(path))
-            except (ValueError, IndexError, KeyError, StudioError):
-                pass
+            # 0.53.5: the record and the selection are written under the project's lock (the page may change the
+            # selection at the same moment); the downloads above are not (they only make the take's own files)
+            with projects.project_lock(name):
+                tmp = meta.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(record, indent=1, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, meta)
+                try:
+                    # the new take is chosen (with its twig), unless the selection is in another branch
+                    if takes.read_selection(path).get("branch") in (None, branch):
+                        takes.select_chain(path, None, job["clip"], take_id, branch=branch, fits=plans.fits_map(path))
+                except (ValueError, IndexError, KeyError, StudioError):
+                    pass
             with self.lock:
                 job["status"], job["take"], job["ended"] = "done", take_id, time.time()
                 for other in self.jobs.values():               # planned assemblies waiting for this take
@@ -1601,6 +2340,7 @@ class Engine:
                 job["progress"] = None
                 self.previews.pop(job["id"], None)
         except (StudioError, comfy.ComfyError, OSError, ValueError) as exc:
+            log.error(f"take not collected (try {job.get('harvest_tries', 0) + 1} of 3): {exc}", exc=exc, **self._log_fields(job))
             with self.lock:
                 job["harvest_tries"] = job.get("harvest_tries", 0) + 1
                 if job["harvest_tries"] >= 3:
@@ -1624,7 +2364,7 @@ class Engine:
                 # takes whose copy into the project failed are kept (their files can still be fetched by hand)
                 keep = {j["take_id"] for j in mine if j.get("harvest_tries") and j.get("take_id")}
             folder = root / "output" / WORK_DIR / name
-            for kind in ("takes", "previews", "latents"):
+            for kind in ("takes", "previews", "latents", "upscaled"):
                 for file in (folder / kind).glob("*") if (folder / kind).is_dir() else []:
                     if file.is_file() and not any(file.name.startswith(t) for t in keep):
                         try:

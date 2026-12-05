@@ -51,22 +51,26 @@ Parcours d'un assemblage :
 
 | Fichier | Rôle |
 |---|---|
-| `server.py` | Serveur web et API JSON : routes, configuration (`config.json`), surveillance de ComfyUI (`ComfyWatch`). Ne contient pas de logique métier : il appelle les autres modules. |
+| `server.py` | Serveur web et API JSON : routes, configuration (`config.json`), surveillance de ComfyUI (`ComfyWatch`). Ne contient pas de logique métier : il appelle les autres modules. 0.53.5 : une requête qui modifie un projet tient le verrou de ce projet (`projects.project_lock`, les autres modifications celui de l'application ; un envoi de fichier et l'extraction d'images n'en prennent pas) ; les enregistrements différés portent `X-Encore-Page` et `X-Encore-Seq`, un plus ancien qu'un déjà appliqué est ignoré (`_stale`). |
 | `engine.py` | Le moteur : file d'attente des générations et assemblages, envoi à ComfyUI, suivi, récupération des prises. Seul fichier avec un état en mémoire et des threads (détail plus bas). |
 | `workflows.py` | Fonctions pures : workflow ComfyUI (format API) d'un clip, avec les nœuds natifs, MultiRef et VHS (`clip_workflow` : latent préparé selon le cas, continuité, chanson, vidéo de départ ou éditée) ; noms des entrées multiples de `MiniMaxH3ReferenceToVideo` (`ref_inputs`) ; upscale latent en deux passes ; ce qu'un clip demande au projet (`clip_needs`) ; nœuds ComfyUI manquants. |
 | `prepare.py` | Les fichiers qu'une génération envoie, préparés avec ffmpeg et gardés dans `cache/comfy/` du projet : voix coupées aux limites de H3, chanson décalée sur la frise du plan, morceau de vidéo (fin de la vidéo de départ, tranche d'un clip édité). |
+| `notify.py` | 0.51 : notifications sur le téléphone par ntfy (publication JSON dans un fil, sans image) ; l'engine les envoie (`_notify_sweep`, `_notify`) au démarrage, à la fin des générations (groupée avec le début de la suivante), des assemblages et des erreurs. 0.52 : bouton « 📊 État » (action ntfy) et `Listener`, qui écoute le sujet des commandes (`<sujet>-cmd`) et fait répondre `engine.notify_state`. |
 | `latents.py` | Le fichier de latent d'une prise (`.safetensors` de MultiRef) ; conversion une fois des anciens `.pt` du plugin (lecture restreinte de l'archive torch, sans torch). |
 | `exports.py` | Fonctions pures : nom d'une nouvelle vidéo assemblée, fiches `.infos.json` / `.infos.md` (le ≡ d'une vidéo), liste des vidéos du volet latéral. |
 | `diagnostic.py` | Journal de diagnostic des aperçus (`"diagnostic_preview": true` dans config.json). |
 | `assembler.py` | Assemblage de la vidéo finale par Encore avec ffmpeg, à partir des aperçus des prises. |
 | `plan_core.py` | Lecture, validation et minutage du plan (version 7 : `files`, `subjects`) ; **composition du prompt H3** d'un clip (`compose_clip` : numéros des sujets, images et voix, définitions, rétention, ancres, préfixe de tâche, locuteurs `mark_speakers`) ; `snapshot_defs` (sujets et fichiers figés d'un clip généré), `preview` (le prompt composé pour la page). Depuis la 0.50, c'est le format d'Encore (il ne suit plus `core.py` du plugin). |
-| `projects.py` | Projets sur disque : dossier, `project.json`, essence du projet (mode, vidéo, chanson, contexte : `set_essence`, `fit_essence`), branches (création vide / depuis un fichier / par duplication : `new_branch` ; clips repris `base` ; réglages figés), suppression d'une branche, suppression définitive d'un projet (`project_summary`, `delete_project`), import de plan, `video_file`, `STUDIO_VERSION`. |
-| `trash.py` | Supprimer une prise (avec les prises faites après elle) ou une branche (sans les prises reprises par une autre) ; la corbeille `trash/` : lister, restaurer, effacer. |
-| `plans.py` | `plans.json` : plan maître de chaque branche, suite de plan de chaque prise, ligne du plan maître (`line_of`) et plan maître figé (`frozen_of`, `freeze`, `master_frozen_problems`, qui laisse remplir un fichier sans chemin) ; composition du plan d'une brindille (`plan_of`, qui suit la sélection aux coupes ✂ et les clips repris d'une branche dupliquée ; 0.49 : portions reprises `kept_of`, clips laissés libres `holes_of`, `chain(branch=…)` qui fait suivre à un clip repris après un clip libre la prise de la branche), prises ✂ compatibles (`cut_fits`, `fits_map`), portion figée d'une prise, en-tête figé (`frozen_problems`). |
-| `takes.py` | Prises d'un projet : fichiers, prédécesseur de chaque prise, sélection (une brindille). |
+| `projects.py` | Projets sur disque : dossier, `project.json`, essence du projet (mode, vidéo, chanson, contexte : `set_essence`, `fit_essence`), branches (création vide / depuis un fichier / par duplication : `new_branch`, qui copie les prises gardées via `create_branch(copy=…)` (0.60) ; réglages figés), suppression d'une branche, suppression définitive d'un projet (`project_summary`, `delete_project`), import de plan, `video_file`, `STUDIO_VERSION`. |
+| `trash.py` | Supprimer une prise (avec les prises faites après elle) ou une branche (toutes ses prises ; ses copies ailleurs restent), une vidéo assemblée (0.53.1, `delete_export`, route `DELETE …/exports?file=`) ; la corbeille `trash/` : lister, restaurer, effacer. |
+| `plans.py` | `plans.json` : plan maître de chaque branche, suite de plan de chaque prise, ligne du plan maître (`line_of`) et plan maître figé (`frozen_of`, `freeze`, `master_frozen_problems`, qui laisse remplir un fichier sans chemin) ; composition du plan d'une brindille (`plan_of`, qui suit la sélection aux coupes ✂ ; 0.60 : `copy_suites` copie les suites de plan des prises copiées), prises ✂ compatibles (`cut_fits`, `fits_map`), portion figée d'une prise, en-tête figé (`frozen_problems`). |
+| `faces.py` | Visages lointains affinés (0.61) : disponibilité, passes (ajout / tout refaire), prompt de la prise recomposé, workflow FaceRefine + V2V MultiRef, fichiers `faces/`. |
+| `takes.py` | Prises d'un projet : fichiers, prédécesseur de chaque prise, sélection (une brindille), copie d'une prise dans une autre branche (`copy_take`, 0.60). |
 | `takeplan.py` | Le ≡ d'une prise ou d'un job (portion figée, consigne, génération). |
 | `resources.py` | Fichiers importés (image, voix, chanson, vidéo) : état de chacun (`usages` : utilisé, seulement des prises, inutilisé), suppression d'un fichier, des inutilisés (`delete_unused`). |
-| `previews.py` | Copies lisibles par le navigateur des vidéos importées (H.264). |
+| `previews.py` | Copies lisibles par le navigateur des vidéos importées (H.264) ; 0.53.3 : durée d'une vidéo du projet (`video_duration`, `duration_of`, route `GET …/resources/duration`) et segment gardé dans la vidéo (`fit_segment`, appliqué par `projects.fit_video_segment(s)` à l'enregistrement du plan, au choix de la vidéo et au changement de réglages du projet). |
+| `log.py` | 0.53.1, journal d'erreurs `logs/encore.log` à côté de `config.json` (5 × 1 Mo) : `error` (avec trace), `warning`, `info`, `read` (route `GET /api/log`). Le moteur y écrit chaque job en erreur une fois (`_log_sweep`, avec `error_detail` : l'erreur complète de ComfyUI ou la trace Python), les prises non récupérées, la connexion d'événements (`_socket_state`), les jobs repris au démarrage, retirés ou annulés ; le serveur, ses erreurs internes. |
+| `retouch.py` | 0.53, « Images à retoucher » : les images exactes de la vidéo d'origine qu'un clip édité commence, finit ou traverse, à la taille de la branche et cadrées comme `prepare.video_piece`, dans `retouche/<branche>_<date>/` et un zip (`export`, route `POST …/retouch/export`). Les noms (`clipNN_debut`, `clipNN_fin`, `clipNN_4.500s`) disent où chacune ira. |
 | `comfy.py` | Client HTTP et websocket de ComfyUI. |
 | `comfy_setup.py` | Installation des nœuds dont ComfyUI a besoin (git clone + pip). |
 | `downloads.py` | Téléchargement des modèles par défaut (Hugging Face). |
@@ -88,7 +92,7 @@ par des lignes `# ------ <titre>` :
 | *public API* | `list_jobs`, `_public`, `preview`, `remove`, `cancel` | Ce que la page lit des jobs |
 | *time estimates* | `_timings*`, `_record_timing`, `_median`, `_total_estimate`, `_count_foreign`, `_remaining`, `_estimates` | Durées restantes affichées dans la file |
 | *"tout générer" for a branch* | `generate`, `fill_twig`, `job_plan`, `_pending_takes`, `files_waiting`, `project_busy`, `forget_project` | Lancer une prise ; ▶▶ « compléter » une brindille ; le ≡ d'un job |
-| *assemblies* | `assemble`, `_assemble_twig`, `_make_assembly`, `active_in_branch`, `active` | Créer un job d'assemblage d'une brindille |
+| *assemblies* | `assemble`, `_assemble_twig`, `_make_assembly`, `active_in_branch`, `active` | Créer un job d'assemblage d'une brindille (0.53.9 : après un trou, la portion `first`..`clips` ; `assembler.build` et `exports.build_infos` lisent `job["first"]`) |
 | *launching* | `_generate` | Créer un job de génération : plan de la brindille, portion figée avec ses `defs`, graine, upscale, suite du plan |
 | *sending a job to ComfyUI* | `_dispatch_next`, `_dispatch_clip`, `_dispatch_assembly`, `_resolve_assembly`, `_ready`, `_sweep_orphans`, `_fail`, `_send_*`, `_put`, `_copy_into`, `_local_assemblies`, `_run_local_assembly`, `_write_export` | Choisir le prochain job ; envoyer plan, fichiers et prises continuées ; lancer les assemblages ffmpeg |
 | *following the generations* | `_on_event`, `_on_binary`, `_poll_loop`, `_poll`, `_follow`, `_harvest`, `_harvest_assembly`, `_purge_*` | Progression, fin d'un job, récupération de la prise ou de la vidéo, ménage côté ComfyUI |
@@ -97,6 +101,128 @@ par des lignes `# ------ <titre>` :
 `loaded`, `mirror`, `mirror_url`, `comfy_down_at`, `uploaded`, `previews`, `local_procs`, `info`. Les
 lancements (`generate`, `assemble`, `fill_twig`) passent aussi par `launch_lock`. Un thread
 (`_poll_loop`) fait avancer la file ; le websocket appelle `_on_event` depuis son propre thread.
+
+**Comparaison d'une prise éditée** (0.55.1) : `compareView` (`plan_takes_ui.js`) ; passage d'origine par
+`previews.compare_start` (route `resources/compare`, `fps=24`, cadrage « cover » à la taille de la prise, CRF 18,
+dans `previews/compare/`).
+
+**Visages affinés** (0.61) : `faces.py` (disponibilité d'après `/object_info` : nœuds FaceRefine et MultiRef, nom
+du détecteur `face_yolov8m.pt` dans la liste de `H3FaceTrackCrop`; `clean_faces`, `plan_passes` : « add » = les
+visages nouveaux sur la version affinée, « redo » = tous depuis la prise ; `take_prompt` recompose le prompt de la
+prise depuis sa portion de plan (`plans.plan_of` → `normalize` → `resolve_prompt`, sans les voix) ; `sound_ready` :
+la prise en .mkv avec 0,1 s de silence après son son (la grille audio de H3 peut finir après) ; `workflow` : par
+visage `H3FaceTrackCrop (closest_to_xy, toile 512) → MiniMaxH3ReferenceToVideo → H3V2VGranularFractionalDenoise
+(son à force 0) → BasicScheduler 4 pas, denoise = force → SamplerCustomAdvanced → VAEDecode → H3FaceStitch`, passes
+chaînées, détection de chaque passe enregistrée, dernière vidéo en `OUT_NODE` ; 0.61.1 : masque du collage en
+`MASK_NODE` — le même `H3FaceStitch` collant des `EmptyImage` blancs sur un `EmptyImage` noir de la taille de la vidéo
+(`video_size`, clics mis à l'échelle par `scaled`), `colour_match` 0 ; `compose` : ffmpeg `extractplanes=y` → `lut`
+(plage TV → plein) → `alphamerge` → `overlay` en yuv420 sur la prise (ou la version affinée quand on ajoute des visages),
+son exact de la prise, étiquettes de couleur gardées (`_colours`) ; `mask_union` fusionne les masques). 0.62 : deux générations par affinage (`phase` du job) : `analysis_workflow` (suivi, fenêtre collée en blanc
+`full_crop` sur du noir, `area_nodes`, détection `detect_nodes`) → `_harvest_faces` mesure la fenêtre (`sizes_from`),
+`curves` (force de H3 selon l'agrandissement 512 / côté, poids du recollage), remet le job en tête de file ; puis
+`workflow` : V2V MultiRef en mode `spatial`, `source_mask` = `strength_video` (vidéo grise 64², une valeur par image,
+lue par `VHS_LoadVideo` → `ImageToMask`), denoise 1,0 ; masque de collage par visage (`mask_nodes`) pondéré par
+`weighted_mask` puis réuni (`mask_union`) avant `compose`. 0.62.1 : `assembler._faces_blends` (raccords « continue »
+dont une prise a un masque de visages) ; `build` raccourcit la pièce d'avant de n images et insère `t<k>` : la fin de A
+et les mêmes instants de B (son contexte), mélangés par `overlay` dans le masque réuni (`blend=lighten`) pondéré par
+`geq` (rampe sur n images) ; réglage `faces_blend` (config, `assembler.faces_blend`). 0.62.2 : `mask_dilation` des recollages
+`face_only` (image et masque) = réglage `faces_margin` (`faces.margin_of`, 80 px de toile par défaut). 0.62.3 :
+`analysis_workflow` reçoit les modèles de la prise et contient les chargeurs (`_model_nodes`, partagé avec `workflow`)
+reliés à rien : ComfyUI ne garde en cache que les nœuds de la génération en cours, sans eux le raffinage relisait les
+modèles sur le disque ; vidéos d'analyse réduites (`ImageScaleBy` : zone ×0,25, détection ×0,5) ; `strength_video`
+avec un son muet (le cache de ComfyUI y cherche un son) ; masques Encore en `ultrafast -qp 0` ; « faces timing » au
+journal. Force « de près » par visage (`near`, `clean_faces`, `MIN_NEAR`–`MAX_NEAR`, défaut `LOW_STRENGTH`) passée à
+`curves(sizes, strength, near)` ; la fiche garde aussi `sizes` (côté de la fenêtre par image) : Avant / après
+(`openFacesCompare`) affiche force, poids et agrandissement (512 / côté) de l'image montrée.
+
+0.62.4 — voix par clip : `plan_core.compose_clip` ne joint la voix d'un sujet que si `wants_voice(voice_use, parle,
+prompt à la main)` : `speakers_of(raw, names)` (qui dit une réplique `<d>…</d>` de la description ou du résumé, par
+`mark_speakers`, les `@nom (S)` des textes, plus les orateurs de `dialogue`) ; `voice_use` (`VOICE_USES` : `auto` par défaut, `always`, `never`)
+dans les réglages de sujet du clip (`_USE_KEYS`, validé) ; un `prompt_override` garde toutes ses voix en `auto`. La
+page fait le même calcul (`H3.speakersOf`, `clipFiles`) pour ses compteurs et sa validation ; `parity_test` compare
+les voix des deux côtés. Sélecteur `sx-voiceuse` dans `plan_sections.js`.
+
+0.62.5 — import qui garde les médias : `projects.keep_media(plan, ancien)` (sujets de même nom : `pictures` et `voice`
+de l'ancien, avec leurs entrées `files` ; autres fichiers de même étiquette et même `kind` : l'entrée de l'ancien,
+avec son `file`) → `{"subjects", "files"}` comptés. `import_plan(…, keep=True)` (ancien = `plans.master` de la branche,
+route `import-plan?keep=0|1`) ; `new_branch("file", keep_from=branche)` (route `branches?how=file&keep_from=`). Page :
+case de la confirmation (`H3Dialog.confirm` avec `check`) dans `importPlan`, case `br-keep-media` dans « + nouvelle
+branche » ; le message dit ce qui a été repris (`studio.media_kept`).
+
+0.62.6 — page mobile, ⓘ Infos : route `GET /api/info/<job>` (mobile.py, lecture seule) →
+`takeplan.generation_info(engine, root, job, ffmpeg)` : la tâche vivante (`engine.jobs`) ou finie (`engine.finished`) ;
+prise faite (clip, ou `source_take` d'un VSR / affinage) : `plans.plan_of` de la prise + `studio.files` de son
+enregistrement ; génération en attente ou en cours sans prise : `spec.raw` et `studio` de la tâche. `_compose` refait
+`normalize` → `resolve_prompt` (voix en mode libre, décalage `<Audio>` si la vidéo éditée a du son, sondé) : prompt,
+légende `<Picture N>` / `<Audio N>`, modèles ; VSR : facteur ; visages : la liste de la tâche ou de la fiche.
+Page : bouton `.ibtn` par ligne, `#vinfo` et `#vpanel` dans le lecteur (`fillInfo`, `openInfo`). Fichiers : `faces/<prise>.mp4`, `.json` (visages, courbes), `_mask.mp4`, `_detect<n>.mp4` ; `video_of` (la version affinée
+si elle existe) sert à `assembler.previews_of` et `_dispatch_vsr`. Moteur : jobs `kind: "faces"` (`faces_state`,
+`faces_take`, `_dispatch_faces`, `_harvest_faces` → `trash.upscaled_stale`). Corbeille : `delete_faces` (entrée
+`kind: "faces"`), `_move_faces` avec la prise. `takes.copy_take` copie les fichiers. Page : `facesBits`,
+`facesDialog`, `openFacesCompare` (`compareView` avec `src`), `plan_takes_ui.js`.
+
+**RelayVSR** (0.55) : `vsr.py` (modèles, disponibilité d'après `/object_info`, workflow natif
+`VHS_LoadVideo → RelayVSRConditioning → KSampler 1 pas → VSRDecode → VHS_VideoCombine`, `upscaled/<prise>_x<f>.mp4`,
+`assembly_of` : ce dont une vidéo assemblée est faite, gardé dans sa fiche `assembly` ou relu dans son `.infos.json`).
+Moteur : jobs `kind: "vsr"` (`vsr_take`, `_dispatch_vsr`, `_harvest_vsr`), et `vsr_export` qui ajoute un job
+d'assemblage `vsr: f` attendant ces jobs (`waitFor`) ; `assembler.previews_of` lit alors les prises agrandies.
+Corbeille : `_move_upscaled` / `_restore_upscaled`, entrée `kind: "upscaled"`. Page : `vsrBits`, `vsrDialog`,
+`nestUpscaled` (`plan_takes_ui.js`).
+
+**Fin du débruitage adoucie** (0.54) : `sigmas.py` reproduit le planning « simple » de ComfyUI (table de
+`ModelSamplingDiscreteFlow` avec le SigmaShift vidéo) et remonte la fin (formule de H3 Sigmas Tail) ; réglage de
+branche `sigma_tail` (`projects.sigma_tail_of`), appliqué dans `engine._generate` (`sigmas.why_off`), envoyé par
+`workflows.clip_workflow` en `ManualSigmas` (nœud 24) ; la prise le garde dans `studio.models.sigma_tail`.
+
+**Terminées et page mobile** (0.57) : `engine.finished` (en mémoire, `FINISHED_MAX = 200`, la plus récente en tête)
+reçoit chaque job fini par `_sweep_finished` (drapeau `listed` ; appelé par la boucle, `queue_state`, `list_jobs`) et
+les annulés par `cancel` ; `_finished_entry` garde de quoi le montrer (fichier : prise, export, prise agrandie ;
+`record` réduit : images prévues, contexte, tampon). `queue_state()["finished"]`, `POST /api/queue/clear-finished`.
+Page : `openQueue` (`plan_studio.js`) garde miniatures et aperçus d'un dessin à l'autre (`media`), `H3Takes.openTake`
+/ `openFile` / `recordSpan`. `mobile.py` : second `ThreadingHTTPServer` sur `0.0.0.0:mobile_port`, démarré et arrêté
+par `MobilePage.apply` (réglages `mobile_page`, `mobile_port`) ; sa classe de requêtes hérite de celle d'Encore mais
+ne répond qu'aux GET de la page (`data/mobile.html`, textes `mobile.*` injectés), de `/api/queue` (vue réduite), de
+`/preview/<projet>/<job>` et de `/files/<projet>/` limité aux vidéos de prises, d'exports et de prises agrandies.
+
+**Clip suivant ajouté au plan maître** (0.59) : `plan_launch.js` marque `L.addToMaster` quand ni le plan de la
+sélection ni le plan maître n'ont le clip ; `POST generate` avec `add_to_master` : après la mise en file,
+`projects.add_master_clip` l'ajoute au plan maître si celui-ci a exactement `index - 1` clips (nom propre, sans
+graine, `save_plan`) ; réponse `master_added` + `master_plan`, la page met à jour `P.lines` / `P.twig` / l'éditeur
+(`H3Studio … masterGrew`).
+
+**Tampon de fin / Geiru drop** (0.56) : réglage de branche `geiru` (`projects.geiru_of`, `GEIRU_FRAMES = 17`).
+`engine._generate` fige `spec.tail` (0 pour un clip qui édite une vidéo ou trop long, avec une note) ; le workflow
+reçoit `length = frames + tail`, la chanson est complétée de silence (`prepare.shifted_song(pad_frames)`). La prise
+garde `frames` (prévues), `studio.tail` et `studio.context` (images de contexte au début du fichier). `_send_latent`
+envoie, pour une prise avec `tail`, une copie coupée par `latents.cut_end` (pas de temps vidéo `video_steps(frames)`,
+audio `audio_steps(frames)` ; découpe d'octets, sans torch ; cache `cache/comfy`, nom `<prise>_cut.safetensors`).
+Le fichier mp4 reste entier ; l'assemblage s'arrête déjà à `frames`. Page : `spanOf` (contexte, prévues, tampon,
+fondu ; prises d'avant la 0.56 : contexte du plan), `keepInSpan` / `restSpan` (vignettes), `spanPlayer` (contrôles de
+la grande fenêtre, version courte / longue, zones), `H3Takes.restThumb` (vignettes de `plan_branch.js`,
+`plan_launch.js`).
+Tampon silencieux (0.58, mode libre) : `prepare.silent_tail` (wav de silence de la longueur totale, vidéo-masque
+une image par frame d'après `_audio_mask` : contexte figé + relâchement en demi-cosinus de MultiRef, partie prévue,
+fondu `SILENT_FADE_FRAMES`, tampon figé ; cache `cache/comfy`), envoyés comme la chanson ; `workflows.clip_workflow`
+(`job.silent_tail`) : 80 LoadAudio → 81 VAEEncodeAudio → 82/83 LTXVSeparate/ConcatAVLatent (son du latent cible
+remplacé) → contexte (18/19) → 84 VHS_LoadVideo → 85 ImageToMask → 86 MiniMaxH3SetAVNoiseMask (masque du son
+seul) → 25. Pas de tampon en mode libre avec l'upscale latent (note).
+
+**Trous d'une sélection** (0.53.9) : des clips sans prise avant une nouvelle scène générée seule. `plans.chain(...,
+partial=True)` saute le trou par la sélection (`prefer`) ;
+`plans.gaps_of` les liste ; `plan_of` prend leurs clips dans le plan maître (`chain` : `None`, `gaps`).
+`takes.save_selection`, `takes.select_chain` et `trash._clean_selection` gardent la partie après un trou quand elle
+repart d'une prise sans prédécesseur. Côté page : `twigResolve`, `firstTwig`, `portionStart`, `chainLabel`
+(`plan_takes_ui.js`) et la fenêtre « dupliquer » (`plan_branch.js`).
+
+**Duplication par copie** (0.60) : `projects.new_branch` (« clips ») passe à `create_branch` les prises gardées
+(`copy={index: prise}`) ; `takes.copy_take` donne à chacune un nouvel id (`new_take_id`), copie ses fichiers
+(.mp4, .safetensors, `upscaled/<id>_x<f>.mp4`) et réécrit sa fiche : `studio.branch` = la nouvelle branche,
+`studio.line=True`, `predecessor`/`parent` = la copie de la prise d'avant (rien si elle n'a pas été copiée),
+`studio.copy_of = {take, branch}` (affichage seulement) ; `plans.copy_suites` copie leurs suites de plan. Plus
+aucune référence entre branches : sélection, génération, corbeille et ▶▶ ne connaissent que les prises de la
+branche. `plans.used_subjects` ignore les copies (les sujets du plan maître restent modifiables jusqu'à la
+première prise propre). Côté page : `copyBadge` (`plan_takes_ui.js`), badge ⧉ `.tk-copy-tag`, original allumé
+`.tk-origin`, clic → `centreOnTake` + `tk-flash`.
 
 Les sections s'appellent beaucoup entre elles. Avant de modifier une méthode de persistance ou de file
 (`_save`, `_fail`, `_requeue`, `_dependents`…), chercher ses appels dans tout le fichier : le suivi, l'envoi
@@ -114,9 +240,10 @@ correspond pas à celui du serveur, un bandeau « versions différentes » s'aff
 | `plan_core.js` | Validation et minutage du plan, portage JS de `plan_core.py` (parité du minutage vérifiée par `tests/unit/parity_test.py`) ; sujets et fichiers d'un clip. La composition du prompt H3 reste côté serveur (`POST …/plan/compose`). |
 | `plan_ui.js` | Écran de plan (plan maître ou plan d'une sélection) : liste des clips, clips figés 🔒, éditeur de clip, frise. |
 | `plan_sections.js` | Éditeur d'un clip : onglets « Champs » (ancres, résumé, plans, son, musique, sujets du clip) et « Prompt H3 » (prompt composé, modifiable à la main) ; listes `@` et `/` (caméra) ; bibliothèque (sujets du plan, fichiers du projet, images à fournir) et fenêtre d'un sujet ; choix d'image (`pickImage`) et import par dépôt de fichiers de l'ordinateur (`dropFile`, `importDropped`). |
-| `plan_takes_ui.js` | Écran principal des prises : branches (nom éditable, repliement), graphe des brindilles (arbre), barre de sélection, vue d'ensemble, ◎ génération en cours, vidéos assemblées. |
+| `plan_takes_ui.js` | Écran principal des prises : branches (nom éditable, repliement), graphe des brindilles (arbre), barre de sélection, vue d'ensemble, ◎ génération en cours, vidéos assemblées ; extrait de vidéo éditée d'une case, découpé avec les durées du plan maître de sa branche (0.53 : `lines` de `projects.read_project`, `branchPlan`) ; un `<video>` par carte (0.53.1 : `thumbVideo` en donne un second quand une prise est montrée deux fois). |
 | `plan_launch.js` | Panneau de lancement « ↻ nouvelle prise » / « + clip suivant » : « Plan des clips suivants » (un choix par plan distinct, `drawTwigs`), graine, réglages, éditeur du clip. |
 | `plan_trash.js` | 🗑 d'une prise (confirmation qui liste ce qui part avec) et fenêtre Corbeille. |
+| `plan_retouch.js` | 0.53, fenêtre « Images à retoucher » : clips et instants à extraire (`picksFor`), images retouchées redonnées et placées comme ancres d'après leur nom (`parseName`, `placements` avec les refus et leur raison, `place`). |
 | `plan_branch.js` | Fenêtres « Nouvelle branche » (vide, fichier, duplication avec ses vignettes de portions par scène) et « Réglages de la branche » ; bloc « Le projet » des réglages du projet. Ce qui est figé y est grisé avec sa raison. |
 | `plan_studio.js` | Barres du haut (application, projet, et ligne propre à l'écran de plan), projets (et leur suppression), imports, fenêtre Ressources, réglages, ouverture/fermeture de l'écran de plan (actif quand la page est servie par Encore). |
 | `plan_dialog.js`, `plan_pick.js`, `plan_i18n.js` | Fenêtres de dialogue, listes filtrables, traductions. |
@@ -134,6 +261,7 @@ correspond pas à celui du serveur, un bandeau « versions différentes » s'aff
 | Le choix des prises d'un assemblage | `engine.py`, section *assemblies* ; `takes.select_chain` |
 | Le plan maître, les suites de plan, ce qui est figé | `plans.py` ; écran : `plan_ui.js`, `plan_studio.js` |
 | La ligne du plan maître (cases, ▶▶) | `plans.line_of`, `engine._generate` (`line`), `engine.fill_twig` ; écran : `plan_takes_ui.js` (`buildBands`, `cellCard`, `fillButton`) |
+| Affiner les visages d'une prise (☺) | `faces.py`, `engine.faces_take` / `_dispatch_faces` / `_harvest_faces`, `trash.delete_faces` ; écran : `plan_takes_ui.js` (`facesBits`, `facesDialog`, `openFacesCompare`) |
 | Le panneau de lancement d'une prise | `plan_launch.js`, `plan_takes_ui.js` (`openLaunch`) |
 | Supprimer, la corbeille | `trash.py`, `plan_trash.js` |
 | « Utiliser ce plan… » ; sélectionner une génération en cours | `projects.use_twig_plan`, `trash.replace_master` ; `plans.PENDING` ; `plan_studio.js` (`useThisPlan`), `plan_takes_ui.js` (`twigResolve`, `ghostCard`) |
@@ -167,6 +295,8 @@ Tests à lancer en priorité quand on touche un fichier :
 |---|---|
 | `workflows.py`, `prepare.py` | `upscale_test`, `b1_api_test`, `v28`, `v30`, `v37`, `v38` |
 | `latents.py` | `latents_test` (unitaire), `a1_api_test` |
+| `notify.py`, en-tête de branche collé (`stickPanes`) | `g2_notify_test` |
+| `mobile.py`, `data/mobile.html`, terminées de la file | `w1_queue_test` |
 | `comfy_setup.py`, `data/node_packs.json` | `g1_setup_test`, `v21b`, `v25` |
 | `exports.py` | `leaf_test`, `infos_test`, `v40` |
 | `assembler.py` | `v40`, `v30`, `v37`, `v38` |
@@ -179,11 +309,18 @@ Tests à lancer en priorité quand on touche un fichier :
 | `takes.py`, `plan_core.py`, `plan_core.js` | `parity_test` (unitaire), `b1_api_test`, `a1_api_test`, `v30`, `v37`, `v38` |
 | `resources.py` | `b1_api_test`, `v31` |
 | `previews.py` | `v34`, `v36` |
+| `retouch.py`, `plan_retouch.js` | `retouch_test.js`, `i1_retouch_test` |
+| `log.py`, `trash.delete_export`, lecteurs des vignettes (`thumbVideo`) | `j1_log_test` |
+| `previews.fit_segment`, `projects.fit_video_segment(s)`, `engine._inside_video`, `H3.fitSegment` | `k1_short_video_test` |
+| `projects.project_lock`, `projects.stale_save`, `delayedSave`/`putInOrder`/`flushSaves`, `api` (réponses d'un autre projet) | `l1_consistency_test` |
+| `engine._starts_scene`, `plans.chain` (nouvelle scène sans prise avant), `plans.frozen_of` (clips lancés), `buildBands` (cases actives) | `m1_scene_test` |
+| `plans.used_subjects` (sujets figés : ceux qu'une génération a utilisés) | `n1_subjects_test` |
 | `comfy.py` | `v23`, `v25`, `v34` |
 | `i18n.py`, `locales/` | `v21`, `v21b` |
 | `theme.py` | `v22` |
 | `plan_sections.js` | `sections_test` (unitaire), `b2_ui_test`, `e1_ui_test`, `v20` |
-| `plan_branch.js` (dupliquer, portions) | `f1_ui_test`, `d2_ui_test`, `a2_ui_test` |
+| `plan_branch.js` (dupliquer, portions) ; copies et badge ⧉ | `f1_ui_test`, `d2_ui_test`, `a2_ui_test`, `y1_copies_test` |
+| `faces.py`, visages affinés (fenêtre ☺, avant / après) | `y2_faces_test` |
 | `plan_ui.js` | `a1_ui_test`, `v20`, `v20b`, `v28`, `v30`, `v37`, `v38` |
 | `plan_branch.js` | `a2_ui_test`, `v21b` |
 | `trash.py`, `plan_trash.js` | `a3_api_test`, `a3_ui_test`, `a2_api_test` |

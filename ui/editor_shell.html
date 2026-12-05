@@ -276,6 +276,19 @@ section.box { margin-bottom: 18px; }
 .studio-q-group summary { cursor: pointer; }
 .studio-q-line { display: flex; align-items: center; gap: 6px; font-size: 12.5px; padding: 2px 0 2px 22px; }
 .studio-q-job .studio-q-line { padding-left: 0; }
+/* 0.57: the finished generations, the thumbnails and the sampling preview */
+.studio-q-media { width: 96px; height: 54px; object-fit: cover; background: #000; border-radius: 4px; flex: none; cursor: zoom-in; margin-right: 4px; }
+.studio-q-media.none { display: inline-flex; align-items: center; justify-content: center; color: var(--muted); cursor: default; font-size: 18px; }
+.studio-q-fhead { display: flex; align-items: center; gap: 8px; }
+.studio-q-done { opacity: .95; }
+.studio-q-done.error { border-color: #8a4f4f; }
+.studio-q-done.cancelled { opacity: .7; }
+.studio-q-icon { font-weight: bold; width: 1.2em; text-align: center; }
+.studio-q-icon.done { color: #5cb85c; } .studio-q-icon.error { color: #e06666; } .studio-q-icon.cancelled { color: var(--muted); }
+.studio-q-err { color: #e06666; padding-left: 104px; white-space: pre-wrap; }
+.studio-q-live-box { text-align: center; }
+.mobile-url { color: #7aa7ff; font-family: ui-monospace, monospace; }
+.studio-q-live-big { max-width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
 .tk-up-badge.inline { position: static; margin-left: 4px; }
 .tk-badges { position: absolute; top: 4px; left: 16px; z-index: 3; display: flex; gap: 3px; }
 .tk-badges .tk-up-badge { position: static; }
@@ -316,6 +329,8 @@ button.tk-lora-on { color: #d9c8ff; border-color: #7d63c9; }
 body.studio #viewTabs { display: none; }
 .studio-plan-row { display: none; align-items: center; gap: 8px; padding: 6px 12px; background: #1a2233; border-bottom: 1px solid var(--line); }
 body.studio.planscreen .studio-plan-row { display: flex; }
+/* 0.54.1: nothing of the plan screen before the first screen is chosen (the takes screen, at a project's opening) */
+body.booting #planView, body.booting #timeline { visibility: hidden; }
 .studio-plan-row .spacer { flex: 1; }
 #studioPlanTitle { font-size: 14px; margin: 0 6px; }
 #studioPlanTitle.dirty::after { content: " ●"; color: var(--warn); }
@@ -360,9 +375,11 @@ body.launching #takesView .tk-card:not(.tk-hl):not(.tk-placeholder) { opacity: .
 .tk-viewbar .tabs { display: flex; gap: 2px; }
 .tk-viewbar .tabs button.on { background: #2c4f86; border-color: #3d68ad; }
 .tk-link.reused { stroke: #6aa7ff; stroke-width: 1.5; stroke-dasharray: 4 3; opacity: .7; }
-.tk-card.tk-reused { opacity: .6; border-style: dashed; }
-.tk-card.tk-reused.chosen { opacity: .85; }
-.tk-reused-tag { position: absolute; top: 3px; left: 3px; z-index: 2; background: #1d2027ee; color: #9fb7e0; font-size: 10px; padding: 0 4px; border-radius: 3px; }
+/* 0.60: a take copied into a duplicated branch; the take it comes from, lit while the badge is hovered */
+.tk-copy-tag { position: absolute; top: 3px; left: 3px; z-index: 3; background: #1d2027ee; color: #9fb7e0; font-size: 12px; line-height: 16px; padding: 0 5px; border-radius: 3px; cursor: pointer; }
+.tk-copy-tag:hover { background: #2b3445; color: #fff; }
+.tk-copy-tag.gone { color: var(--muted); cursor: default; }
+.tk-card.tk-origin { outline: 3px solid #ffd166; outline-offset: 2px; box-shadow: 0 0 18px #ffd16688; }
 .tk-link.cut { stroke: #8a90a0; stroke-width: 1.5; stroke-dasharray: 2 5; }
 .tk-svg { position: absolute; left: 0; top: 0; pointer-events: none; }
 .tk-link { fill: none; stroke: #59607080; stroke-width: 2; }
@@ -378,9 +395,12 @@ body.launching #takesView .tk-card:not(.tk-hl):not(.tk-placeholder) { opacity: .
 .tk-pane-top { z-index: 8; border-bottom: 1px solid #2a2e37; }
 .tk-pane-corner { z-index: 10; }
 .tk-toplayer { position: sticky; top: 0; height: 0; z-index: 20; }
+.tk-pinlayer { position: sticky; top: 0; height: 0; z-index: 8; }
+.tk-pincanvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; width: 0; height: 0; }
+.tk-band-head.tk-pinned { box-shadow: 0 4px 12px #0008; }
 .tk-topcanvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .tk-col-head { z-index: 9; }
-.tk-band-head.tk-stick-x, .tk-newbranch.tk-stick-x { z-index: 7; }
+.tk-band-head.tk-stick-x { z-index: 7; }
 .tk-card { position: absolute; border: 1px solid #454b58; border-radius: 8px; background: var(--panel2); overflow: hidden; cursor: pointer; display: flex; flex-direction: column; transition: opacity .15s, border-color .15s; }
 .tk-card:hover { border-color: #8fb8ff; }
 .tk-card.chosen { border: 2px solid var(--accent); background: #26324a; box-shadow: 0 0 0 3px #6aa7ff22; }
@@ -429,7 +449,7 @@ body.launching #takesView .tk-card:not(.tk-hl):not(.tk-placeholder) { opacity: .
 .tk-plan-refcell { width: 150px; font-size: 11.5px; }
 .tk-plan-refcell.changed { outline: 1px solid #a07a35; border-radius: 6px; padding: 3px; }
 .tk-plan-refpair { display: flex; align-items: center; gap: 4px; }
-.tk-plan-ref { width: 100%; max-width: 140px; height: 84px; object-fit: cover; border-radius: 4px; background: #000; display: block; }
+.tk-plan-ref { width: 100%; max-width: 140px; height: 84px; object-fit: contain; border-radius: 4px; background: #000; display: block; }
 .tk-plan-refpair .tk-plan-ref { width: 66px; height: 66px; }
 .tk-plan-ref.empty { display: flex; align-items: center; justify-content: center; color: var(--muted, #9aa1ad); font-size: 10.5px; background: #1a1d22; text-align: center; }
 .tk-plan-arrow { color: #d6a346; }
@@ -447,12 +467,12 @@ body.launching #takesView .tk-card:not(.tk-hl):not(.tk-placeholder) { opacity: .
 .tk-diff-del { background: #5a1f24; color: #ffb3b8; text-decoration: line-through; }
 .tk-diff-ins { background: #1f4a2a; color: #b9f0c6; text-decoration: none; }
 .tk-band-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
-.tk-band-ref { width: 40px; height: 40px; object-fit: cover; border-radius: 4px; border: 1px solid #454b58; cursor: zoom-in; }
-.tk-zoom { position: fixed; z-index: 1000; visibility: hidden; pointer-events: none; background: #0f1115; border: 1px solid #5a6170; border-radius: 8px; padding: 6px; box-shadow: 0 8px 28px #000a; }
+.tk-band-ref { width: 40px; height: 40px; object-fit: contain; background: #000; border-radius: 4px; border: 1px solid #454b58; cursor: zoom-in; }
+.tk-zoom { position: fixed; z-index: 10010; visibility: hidden; pointer-events: none; background: #0f1115; border: 1px solid #5a6170; border-radius: 8px; padding: 6px; box-shadow: 0 8px 28px #000a; }
 .tk-zoom img { display: block; width: 300px; height: 300px; object-fit: contain; border-radius: 4px; }
 .tk-zoom-label { text-align: center; font-size: 12px; color: #cfd5e0; margin-top: 4px; }
 .tk-band-warn { color: #f2cc4d; font-size: 11px; margin-top: 2px; }
-.tk-newbranch { position: absolute; z-index: 2; border-style: dashed; }
+.tk-newbranch { border-style: dashed; }
 .tk-newbranch-big { font-size: 16px; padding: 12px 22px; margin-bottom: 10px; }
 .tk-branch-mark { position: absolute; left: 0; top: 0; width: 100%; height: 3px; pointer-events: none; }
 .tk-card.invalid .tk-thumb { position: relative; }
@@ -477,6 +497,10 @@ button.warn { border-color: #e0b400; color: #f2cc4d; }
 .tk-ghost.error { border-color: var(--err); }
 .tk-ghost .tk-thumb { background: #10131a; }
 .tk-ghost-icon { font-size: 30px; opacity: .8; }
+/* 0.52.4: a generation waiting over the slice of the video it edits: the hourglass in a corner */
+.tk-ghost.has-src .tk-thumb { background: transparent; position: relative; }
+.tk-ghost-icon.small { position: absolute; top: 4px; right: 6px; font-size: 16px; opacity: .95; text-shadow: 0 0 4px #000; }
+.tk-ghost.has-src .tk-ghost-label, .tk-ghost.has-src .tk-actions { position: relative; }
 .tk-ghost-label { padding: 4px 8px 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tk-ghost.error .tk-ghost-label { color: #ff9b9b; white-space: normal; max-height: 30px; }
 .tk-progress { margin: 5px 8px 0; height: 6px; background: #2a2f3a; border-radius: 3px; overflow: hidden; }
@@ -511,6 +535,87 @@ button.warn { border-color: #e0b400; color: #f2cc4d; }
 .trash-kind { width: 20px; text-align: center; color: var(--muted); }
 .tk-card .tk-del { position: absolute; bottom: 30px; right: 4px; z-index: 3; display: none; }
 .tk-card:hover .tk-del { display: inline-block; }
+/* 0.55: RelayVSR — ⤢ on hover, and a badge while a version made larger exists */
+.tk-card .tk-vsr-btn { position: absolute; bottom: 30px; right: 36px; z-index: 3; display: none; }
+.tk-card:hover .tk-vsr-btn { display: inline-block; }
+.tk-vsr-badge { position: absolute; top: 30px; right: 4px; z-index: 3; background: #2b3f63ee; border: 1px solid #5a7fc0; color: #dbe7ff;
+  border-radius: 4px; font-size: 10.5px; font-weight: 700; padding: 0 5px; cursor: pointer; }
+.tk-vsr-badge.busy { background: #3a3a44ee; border-color: #6a6a7a; color: #c8c8d4; font-weight: 400; }
+.tk-vsr-badge.inline { position: static; display: inline-block; margin-right: 6px; cursor: default; }
+.tk-pane-item.tk-pane-sub, .studio-export.studio-export-sub { margin-left: 18px; border-left: 2px solid #5a7fc0; padding-left: 6px; }
+.tk-vsr-box { max-width: 560px; }
+/* 0.61: faces refined — ☺ on hover, a badge once refined, the window where the faces are clicked */
+.tk-card .tk-faces-btn { position: absolute; bottom: 30px; right: 68px; z-index: 3; display: none; }
+.tk-card:hover .tk-faces-btn { display: inline-block; }
+.tk-faces-badge { position: absolute; top: 52px; right: 4px; z-index: 3; background: #3b5236ee; border: 1px solid #77a86b; color: #e3f6dc;
+  border-radius: 4px; font-size: 11px; font-weight: 700; padding: 0 5px; cursor: pointer; }
+.tk-faces-badge.busy { background: #3a3a44ee; border-color: #6a6a7a; color: #c8c8d4; font-weight: 400; }
+.tk-faces-box { width: min(1100px, 94vw); max-width: 94vw; }
+.tk-faces-stage { position: relative; width: min(100%, calc(62vh * var(--ar, 1.7778))); max-height: 62vh; margin: 8px auto 4px; background: #000;
+  border-radius: 6px; overflow: hidden; cursor: crosshair; }
+.tk-faces-stage video { width: 100%; height: 100%; display: block; object-fit: fill; }
+.tk-faces-dots { position: absolute; inset: 0; pointer-events: none; }
+.tk-faces-dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: #ffd166cc; color: #222;
+  border: 2px solid #fff; font: 700 12px/18px sans-serif; text-align: center; pointer-events: auto; cursor: pointer; opacity: .45; box-shadow: 0 0 4px #000; }
+.tk-faces-dot.here { opacity: 1; }
+.tk-faces-controls { gap: 8px; }
+.tk-faces-seek { flex: 1; }
+.tk-faces-list { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.tk-faces-row { gap: 8px; }
+.tk-faces-strength { width: 160px; }
+.tk-faces-near { width: 120px; }
+.tk-faces-values { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.tk-faces-note { min-height: 1.2em; }
+/* 0.55.1: an edit take beside its original passage */
+.tk-box.tk-cmp-box { width: min(1700px, 96vw); max-width: 96vw; }
+.tk-cmp-modes { display: inline-flex; gap: 2px; margin-right: 8px; }
+.tk-cmp-modes button.active { background: var(--accent, #4f8cff); color: #fff; border-color: transparent; }
+.tk-cmp-stage { position: relative; width: 100%; max-height: 70vh; margin: 0 auto; background: #000; border-radius: 6px; overflow: hidden; }
+.tk-cmp-pane { position: absolute; inset: 0; }
+.tk-cmp-pane video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+.tk-cmp-tag { position: absolute; top: 6px; padding: 1px 7px; border-radius: 4px; background: #000a; color: #ddd; font-size: 11px; pointer-events: none; }
+.tk-cmp-left .tk-cmp-tag { left: 6px; } .tk-cmp-right .tk-cmp-tag { right: 6px; }
+.tk-cmp-wait { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #bbb; }
+.tk-cmp-bar { position: absolute; top: 0; bottom: 0; left: var(--split, 50%); width: 16px; margin-left: -8px; cursor: ew-resize; display: none; z-index: 5; touch-action: none; }
+.tk-cmp-bar i { position: absolute; top: 0; bottom: 0; left: 7px; width: 2px; background: #fff; box-shadow: 0 0 4px #000; }
+.tk-cmp-bar::after { content: "⇔"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #fff; color: #000;
+  border-radius: 50%; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; font-size: 13px; }
+.tk-cmp-controls { gap: 8px; margin-top: 6px; }
+/* 0.56: the viewer's own controls (short version: what goes into the assembly; long version: the whole file) */
+.tk-span-controls { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.tk-span-track { position: relative; flex: 1; height: 20px; }
+.tk-span-zones { position: absolute; left: 0; right: 0; top: 7px; height: 6px; border-radius: 3px; overflow: hidden; background: #8884; pointer-events: none; }
+.tk-span-zones i { position: absolute; top: 0; bottom: 0; }
+.tk-zone-edit { background: var(--accent, #4f8cff); }
+.tk-zone-context, .tk-zone-tail { background: repeating-linear-gradient(135deg, #999 0 4px, #555 4px 8px); }
+.tk-zone-crossfade { background: repeating-linear-gradient(135deg, #8ab4ff 0 4px, #556b99 4px 8px); }
+.tk-zone-context + .tk-zone-crossfade, .tk-zone-crossfade + .tk-zone-edit, .tk-zone-context + .tk-zone-edit, .tk-zone-edit + .tk-zone-tail { box-shadow: inset 2px 0 0 #fff; }
+.tk-span-seek { position: absolute; inset: 0; width: 100%; margin: 0; background: transparent; -webkit-appearance: none; appearance: none; }
+.tk-span-seek::-webkit-slider-runnable-track { background: transparent; height: 20px; }
+.tk-span-seek::-moz-range-track { background: transparent; }
+.tk-span-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: 4px; border-radius: 50%; background: #fff; box-shadow: 0 0 3px #000; }
+.tk-span-seek::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: none; box-shadow: 0 0 3px #000; }
+.tk-span-time { flex: 0 0 17em; width: 17em; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tk-span-seek:focus, .tk-span-seek:focus-visible { outline: none; }
+.tk-span-long.active { background: var(--accent, #4f8cff); color: #fff; border-color: transparent; }
+.tk-span-view:fullscreen { background: #000; display: flex; flex-direction: column; justify-content: center; }
+.tk-span-view:fullscreen video { max-height: calc(100vh - 40px) !important; }
+.tk-cmp-seek { flex: 1; }
+/* edited: the edited video alone */
+.tk-cmp[data-mode="edited"] .tk-cmp-left { display: none; }
+.tk-cmp[data-mode="edited"] .tk-cmp-tag { display: none; }
+/* side by side: original left, edited right (the stage is twice as wide) */
+.tk-cmp[data-mode="side"] .tk-cmp-left { right: 50%; }
+.tk-cmp[data-mode="side"] .tk-cmp-right { left: 50%; }
+/* curtain: both full size, the original over the edited one up to the bar */
+.tk-cmp[data-mode="curtain"] .tk-cmp-left { z-index: 2; clip-path: inset(0 calc(100% - var(--split, 50%)) 0 0); }
+.tk-cmp[data-mode="curtain"] .tk-cmp-bar, .tk-cmp[data-mode="curtain"] .tk-cmp-controls { display: flex; }
+.tk-vsr-scales { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.tk-vsr-have { margin: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+.tk-vsr-row { gap: 8px; }
+a.tk-vsr-dl { display: inline-block; text-decoration: none; color: inherit; border: 1px solid var(--line, #3a3f4b); border-radius: 5px;
+  padding: 1px 8px; font-size: 12px; background: var(--btn, #2a2f3a); }
+a.tk-vsr-dl:hover { background: var(--btn-hover, #343a47); }
 .br-opt { display: block; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; cursor: pointer; }
 .br-opt.on { border-color: var(--accent); }
 .br-sub { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
@@ -525,6 +630,7 @@ button.warn { border-color: #e0b400; color: #f2cc4d; }
 .br-clip.on { border: 2px solid var(--accent); opacity: 1; }
 .br-clip.on .br-state { color: var(--accent); font-weight: 600; }
 .br-cut { color: var(--warn, #d08a2c); font-weight: 700; padding: 0 3px; }
+.br-gap { color: var(--muted, #888); font-weight: 700; padding: 0 4px; cursor: help; }
 .br-link { color: var(--muted, #888); }
 .br-free { color: var(--warn, #d08a2c); }
 .br-refs { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0; }
@@ -677,7 +783,7 @@ button.danger-fill:hover { background: #cc4b47; }
 .sx-pal h2 { margin-bottom: 6px; }
 .sx-refrow { display: grid; grid-template-columns: 16px 44px minmax(0, 1fr) auto; gap: 6px; align-items: center; margin: 6px 0; }
 .sx-num { color: var(--muted); font-size: 11px; text-align: right; }
-.sx-thumb { width: 44px; height: 44px; border-radius: 4px; object-fit: cover; border: 1px solid var(--line); background: var(--field); }
+.sx-thumb { width: 44px; height: 44px; border-radius: 4px; object-fit: contain; border: 1px solid var(--line); background: var(--field); }
 .sx-thumb-empty { display: flex; align-items: center; justify-content: center; color: var(--muted); }
 .sx-refmain { display: flex; flex-direction: column; gap: 2px; min-width: 0; align-items: flex-start; }
 .sx-desc { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
@@ -735,7 +841,31 @@ button.danger-fill:hover { background: #cc4b47; }
 .sx-pic { display: flex; flex-direction: column; gap: 3px; align-items: center; width: 130px; }
 .sx-pic .sx-thumb { width: 120px; height: 90px; }
 .sx-pic .sx-role { width: 124px; }
-.sx-pic-add { justify-content: center; }
+.sx-pic-add { justify-content: flex-start; }
+.sx-edit-instr { border-left: 3px solid #c9a04a; }
+/* 0.53: « Images à retoucher » */
+.rt-row { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; margin: 8px 0; }
+.rt-clips { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow: auto; min-width: 280px; margin-top: 4px; }
+.rt-clip { display: flex; gap: 8px; align-items: center; padding: 2px 4px; border-radius: 4px; cursor: pointer; }
+.rt-clip:hover { background: var(--panel2, rgba(127,127,127,.12)); }
+.rt-opts { display: flex; flex-direction: column; gap: 6px; }
+.rt-opt { display: flex; gap: 6px; align-items: center; }
+.rt-every { width: 56px; }
+.rt-result { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.rt-folder { font-size: 12px; padding: 2px 6px; border-radius: 4px; background: rgba(127,127,127,.15); word-break: break-all; }
+.rt-err { color: #e06c6c; }
+.log-view { max-height: 60vh; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.rt-zip { color: inherit; text-decoration: none; border: 1px solid rgba(127,127,127,.45); border-radius: 5px; padding: 2px 8px; font-size: 12px; }
+.rt-zip:hover { border-color: #c9a04a; }
+.rt-drop { border: 2px dashed rgba(127,127,127,.45); border-radius: 8px; padding: 18px; text-align: center; display: flex; flex-direction: column; gap: 8px; align-items: center; margin: 8px 0; }
+.rt-drop.over { border-color: #c9a04a; background: rgba(201,160,74,.08); }
+.rt-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 8px; }
+.rt-table td { padding: 3px 6px; border-bottom: 1px solid rgba(127,127,127,.2); }
+.rt-table tr.no td { opacity: .65; }
+.rt-table tr.no .rt-state { color: #e06c6c; opacity: 1; }
+.rt-table tr.ok .rt-state { color: #6cbf7a; }
+.sx-edit-instr-text { white-space: pre-wrap; color: var(--text); font-size: 13px; padding: 2px 0; }
+.sx-pic-add .sx-addpic { width: 124px; max-width: 124px; text-overflow: ellipsis; }   /* 0.52.1: never wider than its column */
 .sx-sdesc { min-height: 50px; width: 100%; }
 .res-state { display: inline-block; margin-left: 6px; font-size: 10.5px; padding: 0 5px; border-radius: 8px; border: 1px solid; }
 .res-used { color: #9fd6a8; border-color: #3f8a5e; }
@@ -774,7 +904,7 @@ button.danger-fill:hover { background: #cc4b47; }
 /*__LIGHT_CSS__*/
 </style>
 </head>
-<body>
+<body class="booting">
 <div class="app">
     <header>
         <span class="title" data-t="shell.h3_plan_editor">Éditeur de plan H3</span>
@@ -840,6 +970,9 @@ button.danger-fill:hover { background: #cc4b47; }
 </script>
 <script>
 /*__BRANCH__*/
+</script>
+<script>
+/*__RETOUCH__*/
 </script>
 <script>
 /*__TRASH__*/

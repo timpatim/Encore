@@ -73,16 +73,22 @@ try:
 
     # ---- the master plan is frozen
     m = call(S, P + "/plan?branch=b1")
-    check("master plan frozen: its clips read-only", m["locked"] == n and m["frozen"]["clips"] == n, (m["locked"], m.get("frozen")))
+    # 0.53.6: only the clips launched on the line are frozen (here clip 1), not the whole plan
+    check("master plan frozen: its launched clip read-only", m["locked"] == 1 and m["frozen"]["clips"] == 1 and m["frozen"]["launched"] == [1],
+          (m["locked"], m.get("frozen")))
     check("… the take of the line for clip 1", m["takes"].get("1") == l1 or m["takes"].get(1) == l1, m["takes"])
     plan = m["plan"]
-    bad = json.loads(json.dumps(plan)); bad["clips"][1]["summary"] = "changed"
+    bad = json.loads(json.dumps(plan)); bad["clips"][0]["summary"] = "changed"
     r = call(S, P + "/plan", {"branch": "b1", "plan": bad}, "PUT")
     check("a frozen clip cannot change", r.get("HTTP") == 400 and "clips 1" in r.get("error", ""), r)
+    free = json.loads(json.dumps(plan)); free["clips"][1]["summary"] = "changed"
+    r = call(S, P + "/plan", {"branch": "b1", "plan": free}, "PUT")
+    check("0.53.6: a clip not launched can change", "HTTP" not in r, r)
+    plan = call(S, P + "/plan?branch=b1")["plan"]
     bad = json.loads(json.dumps(plan)); first = sorted(bad["subjects"])[0]; bad["subjects"][first]["description"] = "another"
     r = call(S, P + "/plan", {"branch": "b1", "plan": bad}, "PUT")
     check("a frozen subject cannot change", r.get("HTTP") == 400 and "@" + first in r.get("error", ""), r)
-    bad = json.loads(json.dumps(plan)); bad["clips"] = bad["clips"][:-1]
+    bad = json.loads(json.dumps(plan)); bad["clips"] = bad["clips"][1:]
     r = call(S, P + "/plan", {"branch": "b1", "plan": bad}, "PUT")
     check("a frozen clip cannot be removed", r.get("HTTP") == 400, r)
     good = json.loads(json.dumps(plan))
@@ -92,7 +98,7 @@ try:
     r = call(S, P + "/plan", {"branch": "b1", "plan": good}, "PUT")
     check("clips can be added at the end, and new subjects", "HTTP" not in r, r)
     m = call(S, P + "/plan?branch=b1")
-    check("the added clip stays free", m["locked"] == n and len(m["plan"]["clips"]) == n + 1, (m["locked"], len(m["plan"]["clips"])))
+    check("the added clip stays free", m["locked"] == 1 and len(m["plan"]["clips"]) == n + 1, (m["locked"], len(m["plan"]["clips"])))
     good = json.loads(json.dumps(m["plan"])); good["clips"][-1]["summary"] = "the added clip, changed"
     good["subjects"]["chien"]["description"] = "a big dog"
     r = call(S, P + "/plan", {"branch": "b1", "plan": good}, "PUT")
@@ -100,7 +106,7 @@ try:
 
     # ---- the takes listing knows the masters
     listing = call(S, P + "/takes")
-    check("listing: master line of each branch", listing["masters"]["b1"]["frozen"] == n and len(listing["masters"]["b1"]["clips"]) == n + 1,
+    check("listing: master line of each branch", listing["masters"]["b1"]["frozen"] == 1 and len(listing["masters"]["b1"]["clips"]) == n + 1,
           listing.get("masters"))
 
     # ---- a fork of the line: a take of clip 2 from the launch panel (not on the line)
@@ -140,10 +146,11 @@ try:
     dry = call(S, P + f"/branches/{did}/fill", {"dry_run": True, "assemble": False})
     check("a duplicated branch: its line goes on after the clips it takes over", dry["line"] and dry["items"][0]["clip"] == 3, dry)
     m = call(S, P + f"/plan?branch={did}")
-    check("… its master plan stays free after them", m["locked"] == 2 and not m.get("frozen"), (m["locked"], m.get("frozen")))
+    check("… its master plan: the clips copied locked, its subjects still free (0.60)", m["locked"] == 2 and (m.get("frozen") or {}).get("launched") == [1, 2]
+          and (m.get("frozen") or {}).get("subjects") == [], (m["locked"], m.get("frozen")))
     j = call(S, P + "/generate", {"clip": 3, "branch": did, "line": True})
     t3 = take_of(j)
-    check("… clip 3 of its line follows clip 2 taken over", records()[t3]["studio"]["predecessor"] == line[1])
+    check("… clip 3 of its line follows the copy of clip 2", records()[t3]["studio"]["predecessor"] == (dup.get("copies") or {}).get("2"))
     m = call(S, P + f"/plan?branch={did}")
     check("… then its master plan is frozen", m["locked"] >= 3 and m.get("frozen"), (m["locked"], m.get("frozen")))
 finally:

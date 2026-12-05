@@ -47,13 +47,16 @@ KEEP_MARKERS = {"identical": "fully_preserved", "partial": "partially_preserved"
                 "attribute": "attribute_transfer", "loose": "weak_reference"}
 VOICE_MARKERS = {"exact": "fully_copy", "partial": "partially_copy", "timbre": "reference", "loose": "weak_reference"}
 DEFAULT_KEEP, DEFAULT_VOICE_KEEP = "identical", "timbre"
+# 0.62.4: when a subject's voice goes with a clip: « auto » only if it speaks there (a line <d>…</d> or a dialogue line
+# of its own; a prompt written by hand keeps all its voices), « always », « never »
+VOICE_USES, DEFAULT_VOICE_USE = ("auto", "always", "never"), "auto"
 KEEP_REASONS = {"identical": "keep it exactly as defined while pose, expression and movement follow the scene",
                 "partial": "keep its main traits; details may change",
                 "attribute": "take only what its definition names from the reference",
                 "loose": "a loose inspiration only"}
 _FILE_KEYS = {"kind", "file", "note"}
 _SUBJECT_KEYS = {"kind", "description", "pictures", "voice", "note"}
-_USE_KEYS = {"name", "keep", "voice_keep", "note"}
+_USE_KEYS = {"name", "keep", "voice_keep", "voice_use", "note"}
 _ANCHOR_KEYS = {"first", "last", "keyframes"}
 _TEXT_KEYS = ("summary", "description", "soundscape", "music")
 _START_VIDEO_KEYS = {"ref", "start", "end", "in_assembly", "song"}
@@ -483,6 +486,8 @@ def _check_clip_fields(clip, label, plan_files, plan_subjects, errors, warnings)
             errors.append(f"{label}: subject '{use['name']}': 'keep' must be one of {', '.join(KEEP_MARKERS)}")
         if use.get("voice_keep", DEFAULT_VOICE_KEEP) not in VOICE_MARKERS:
             errors.append(f"{label}: subject '{use['name']}': 'voice_keep' must be one of {', '.join(VOICE_MARKERS)}")
+        if use.get("voice_use", DEFAULT_VOICE_USE) not in VOICE_USES:
+            errors.append(f"{label}: subject '{use['name']}': 'voice_use' must be one of {', '.join(VOICE_USES)}")
         if not isinstance(use.get("note", ""), str):
             errors.append(f"{label}: subject '{use['name']}': 'note' must be a text")
     anchors = clip.get("anchors", {})
@@ -770,6 +775,33 @@ def mark_speakers(text, number, dialogue, ids):
     return text
 
 
+def speakers_of(raw, names):
+    """0.62.4: the subjects that speak in a raw clip (``names``: its subjects): who says a line <d>…</d> of its summary
+    or description (mark_speakers), who is written @name (S) in its texts, and the speakers of its dialogue."""
+    number = {name: k for k, name in enumerate(names, start=1)}
+    ids = {}
+    dialogue = raw.get("dialogue") or []
+    for key in ("description", "summary"):
+        mark_speakers(raw.get(key) or "", number, dialogue, ids)
+    talking = set(ids)
+    for key in _TEXT_KEYS:
+        for m in SPEAKER_RE.finditer(str(raw.get(key) or "")):
+            if m.group(2) and m.group(1) in number:
+                talking.add(m.group(1))
+    for line in dialogue:
+        who = line.get("speaker") if isinstance(line, dict) else None
+        if who in number:
+            talking.add(who)
+    return talking
+
+
+def wants_voice(use, talks, by_hand):
+    """0.62.4: whether a subject's voice goes with the clip (``use``: its voice_use there)."""
+    if use == "never":
+        return False
+    return use == "always" or talks or bool(by_hand)
+
+
 def mention_text(text, number, ids=None):
     """@name -> <Subject N> for the subjects of the clip (``number``: name -> N); @name (Sk) -> <Subject N> (Sk),
     the speaker mark of a line (see mark_speakers; a bare (S) takes the speaker's number, or the next one). Any other
@@ -842,11 +874,14 @@ def compose_clip(plan, raw, index):
     for file in [first] + [k.get("file") for k in keyframes] + [last]:
         if file and file not in pictures:
             pictures.append(file)
+    override = raw.get("prompt_override")
+    talking = speakers_of(raw, names)
     for name in names:
         voice = subjects[name].get("voice")
+        use = (uses.get(name) or {}).get("voice_use", DEFAULT_VOICE_USE)
         if voice and not free:
             warnings.append(f"the voice of @{name} is ignored in music_video mode")
-        elif voice and voice not in voices:
+        elif voice and voice not in voices and wants_voice(use, name in talking, isinstance(override, str) and override.strip()):
             voices.append(voice)
     audio = (["<video sound>"] if edit else []) + voices
     if len(pictures) > MAX_REFS:
@@ -958,7 +993,6 @@ def compose_clip(plan, raw, index):
     parts = ["\n".join(defs), summary, "\n".join(retention), description,
              mention(raw.get("soundscape") or "").strip(), mention(raw.get("music") or "").strip() or ("None." if free else "")]
     prompt = "\n\n".join(f"{section}\n{text}".rstrip() for section, text in zip(_PROMPT_SECTIONS, parts))
-    override = raw.get("prompt_override")
     if isinstance(override, str) and override.strip():
         ids = {}
         prompt = _from_override(mark_speakers(override, number, dialogue, ids), number, legend, errors, warnings, ids)

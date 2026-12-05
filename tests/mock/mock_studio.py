@@ -5,7 +5,7 @@ Each node of a workflow is checked like ComfyUI would (class known, files presen
 the nodes received is kept for the tests (POST /test/cap).
 Test hooks: POST /test/run (finish the job running), /test/start, /test/foreign, /test/interrupts.
 """
-import random, json, os, sys, shutil, subprocess, threading, uuid, glob, time, base64, hashlib, struct, tempfile
+import random, json, os, re, sys, shutil, subprocess, threading, uuid, glob, time, base64, hashlib, struct, tempfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from email.parser import BytesParser
 from email.policy import default as email_default
@@ -44,9 +44,12 @@ STATE = {"down": False, "max_upload": 0}
 def object_info():
     info = {}
     simple = {
-        "UNETLoader": {"unet_name": combo(["minimax_h3_ref2va_pruned_int8_convrot.safetensors", "other.safetensors"]), "weight_dtype": combo(["default", "fp8_e4m3fn"])},
+        "UNETLoader": {"unet_name": combo([m for m in ["minimax_h3_ref2va_pruned_int8_convrot.safetensors", "other.safetensors",
+                                                         "relayvsr_x2_lightx2v_int8_convrot.safetensors", "relayvsr_x4_int8_convrot.safetensors"] if m not in HIDDEN]),
+                       "weight_dtype": combo(["default", "fp8_e4m3fn"])},
         "CLIPLoader": {"clip_name": combo(["qwen3vl_32b_minimax_h3_int8_convrot.safetensors"]), "type": combo(["minimax", "flux"]), "device": combo(["default", "cpu"])},
-        "VAELoader": {"vae_name": combo(["minimax_h3_video_vae_int8_convrot.safetensors", "minimax_h3_audio_vae_fp32.safetensors"])},
+        "VAELoader": {"vae_name": combo([m for m in ["minimax_h3_video_vae_int8_convrot.safetensors", "minimax_h3_audio_vae_fp32.safetensors",
+                                                     "relayvsr_flash_vae_x2_fp32.safetensors", "relayvsr_flash_vae_x4_fp32.safetensors"] if m not in HIDDEN])},
         "LoraLoaderModelOnly": {"model": ["MODEL"], "lora_name": combo(["minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", "feu.safetensors", "style_pastel.safetensors"] + [f"perso/style_{k:02d}.safetensors" for k in range(1, 25)]), "strength_model": ["FLOAT", {}]},
         "ModelAttentionBackend": {"model": ["MODEL"], "attention": ["COMBO", {"options": ["pytorch attention", "comfy kitchen attention"]}]},
         "KSamplerSelect": {"sampler_name": combo(["euler", "res_multistep"])},
@@ -72,8 +75,15 @@ def object_info():
               "ManualSigmas", "MiniMaxH3LatentUpscaleWithModel", "MiniMaxH3SigmaShift", "MiniMaxH3AudioVAECompatibility", "RandomNoise",
               "BasicGuider", "SamplerCustomAdvanced", "VAEDecode", "VAEDecodeAudio", "VHS_VideoCombine", "VHS_LoadVideo",
               "MiniMaxH3SongMaskedAVContext", "MiniMaxH3GeneratedAVMaskedContext", "MiniMaxH3ExistingVideoMaskedContext",
-              "MiniMaxH3MotionContextSaveLatent", "MiniMaxH3MotionContextLoadLatent", "MiniMaxH3StreamLiveMusicVideoToVHS"]:
+              "MiniMaxH3MotionContextSaveLatent", "MiniMaxH3MotionContextLoadLatent", "MiniMaxH3StreamLiveMusicVideoToVHS",
+              "RelayVSRConditioning", "VSRDecode", "KSampler", "VAEEncodeAudio", "ImageToMask", "MiniMaxH3SetAVNoiseMask", "ImageScaleBy"]:
         info[k] = {"input": {"required": {}}}
+    # 0.61: ComfyUI-H3-FaceRefine (its detector list: the files of models/ultralytics/bbox) and MultiRef's V2V node
+    info["H3FaceTrackCrop"] = {"input": {"required": {"images": ["IMAGE"], "detector": combo([d for d in ["face_yolov8m.pt"] if d not in HIDDEN] or ["none"])},
+                                         "optional": {"identity_reference": ["IMAGE"]}}}
+    info["H3FaceStitch"] = {"input": {"required": {}}}
+    info.setdefault("EmptyImage", {"input": {"required": {}}})
+    info["H3V2VGranularFractionalDenoise"] = {"input": {"required": {}}}
     for k in list(info):
         if k in HIDDEN: del info[k]
     return info
@@ -171,6 +181,9 @@ def n_song_ctx(i):
 def n_load_latent(i):
     p = i["latent_path"]; path = p if os.path.isabs(p) else os.path.join(outp, p)
     if not os.path.isfile(path): raise NodeError("MiniMaxH3MotionContextLoadLatent", f"no saved latent at {p}")
+    with open(path, "rb") as f:   # 0.56: the shapes of the latent loaded (Geiru drop: a take's latent cut back)
+        size = struct.unpack("<Q", f.read(8))[0]; head = json.loads(f.read(size))
+    CAP["loaded"] = {k: head[k]["shape"] for k in ("video", "audio") if k in head}
     return [{"loaded": True, "file": os.path.relpath(path, outp)}]
 def n_sampler(i):
     lat = i["latent_image"]
@@ -183,7 +196,49 @@ def n_save_latent(i):
     return [path]
 def n_decode(i):
     return [{"frames": (i["samples"] or {}).get("frames", 0) if isinstance(i["samples"], dict) else 0}]
-NODES = {"LoadImage": n_load_image, "LoadAudio": n_load_audio, "VHS_LoadVideo": n_load_video, "MiniMaxH3ReferenceToVideo": n_r2v,
+# 0.58: the silent end buffer (free mode): the silence encoded in place of the target's sound, the mask on the sound
+def n_separate(i):
+    lat = i["av_latent"]; return [lat, {"audio_of": lat}]
+def n_concat(i):
+    v = i["video_latent"]; a = i["audio_latent"]
+    return [dict(v, audio=a) if isinstance(v, dict) else v]
+def n_encode_audio(i):
+    return [{"encoded": (i["audio"] or {}).get("audio")}]
+def n_image_to_mask(i):
+    return [{"mask_of": i["image"]}]
+def n_set_mask(i):
+    lat = i["latent"]; m = (i.get("audio_mask") or {}).get("mask_of") or {}
+    CAP["silent_tail"] = {"silence": ((lat or {}).get("audio") or {}).get("encoded") if isinstance(lat, dict) else None,
+                          "mask": m.get("video"), "mask_frames": (m.get("shape") or [0])[0],
+                          "after_context": isinstance(lat, dict) and "context" in lat}
+    return [dict(lat) if isinstance(lat, dict) else lat]
+# 0.61: faces refined (FaceRefine): what each pass asked is noted (the test reads it back)
+def n_face_track(i):
+    img = i["images"] if isinstance(i["images"], dict) else {}
+    CAP.setdefault("faces_passes", []).append({"X": i["X"], "Y": i["Y"], "frame": i["frame_index"], "select": i["select"], "detector": i["detector"],
+                                               "canvas": [i["canvas_width"], i["canvas_height"], i["canvas_mode"]], "on": img.get("pass", 0),
+                                               "identity_reference": "identity_reference" in i})
+    frames = (img.get("shape") or [0])[0]
+    return [{"crops": True, "frames": frames}, "XFORM", {"preview": True}, "report", int(i["canvas_width"]), int(i["canvas_height"]), frames]
+def n_face_stitch(i):
+    CAP.setdefault("faces_stitch", []).append({"colour_match": i["colour_match"], "on_black": (i["base_images"] or {}).get("color") == 0
+                                               if isinstance(i["base_images"], dict) else False})
+    base = i["base_images"] if isinstance(i["base_images"], dict) else {}
+    return [dict(base, **{"pass": base.get("pass", 0) + 1})]
+def n_v2v(i):
+    CAP.setdefault("faces_v2v", []).append({"mode": i["mode"], "has_mask": i.get("source_mask") is not None,
+                                            "audio_strength": i["audio_strength"], "global_strength": i["global_strength"],
+                                            "has_audio": bool(i.get("source_audio")), "latent_frames": (i["latent"] or {}).get("frames")})
+    return [dict(i["latent"]) if isinstance(i["latent"], dict) else i["latent"], "MODEL", "diag"]
+def n_empty_image(i):
+    CAP.setdefault("empty_images", []).append({k: i[k] for k in ("width", "height", "color")})
+    return [{"shape": [0, int(i["height"]), int(i["width"]), 3], "color": i["color"]}]
+def n_scale_by(i):
+    return [i["image"]]
+NODES = {"ImageScaleBy": n_scale_by, "H3FaceTrackCrop": n_face_track, "H3FaceStitch": n_face_stitch, "H3V2VGranularFractionalDenoise": n_v2v, "EmptyImage": n_empty_image,
+         "LoadImage": n_load_image, "LoadAudio": n_load_audio, "VHS_LoadVideo": n_load_video, "MiniMaxH3ReferenceToVideo": n_r2v,
+         "LTXVSeparateAVLatent": n_separate, "LTXVConcatAVLatent": n_concat, "VAEEncodeAudio": n_encode_audio,
+         "ImageToMask": n_image_to_mask, "MiniMaxH3SetAVNoiseMask": n_set_mask,
          "MiniMaxH3GeneratedAVMaskedContext": n_free_ctx, "MiniMaxH3ExistingVideoMaskedContext": n_video_ctx,
          "MiniMaxH3SongMaskedAVContext": n_song_ctx, "MiniMaxH3MotionContextLoadLatent": n_load_latent,
          "SamplerCustomAdvanced": n_sampler, "MiniMaxH3MotionContextSaveLatent": n_save_latent, "VAEDecode": n_decode}
@@ -197,17 +252,60 @@ def clip_of(pid):
         return 1
 def execute(pid, prompt):
     nodes = prompt
+    CAP.pop("loaded", None); CAP.pop("silent_tail", None)
     try:
         done = run_graph(nodes)
-        CAP["clip_info"] = {"r2v": CAP.get("r2v"), "ctx": CAP.get("ctx"), "song_ctx": CAP.get("song_ctx")}
+        CAP["clip_info"] = {"r2v": CAP.get("r2v"), "ctx": CAP.get("ctx"), "song_ctx": CAP.get("song_ctx"), "loaded": CAP.get("loaded"),
+                            "silent_tail": CAP.get("silent_tail")}
         combine = next((k for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"), None)
         outputs = {}
+        if any(n["class_type"] == "H3FaceTrackCrop" for n in nodes.values()):
+            # 0.61: faces refined (FaceRefine): every VHS_VideoCombine gets the loaded video back, without sound (Encore
+            # puts the take's own sound back); a click on frame 3 fails, to test an error
+            src = next(n for n in nodes.values() if n["class_type"] == "VHS_LoadVideo")["inputs"]["video"]
+            if any(int(n["inputs"].get("frame_index") or 0) == 3 for n in nodes.values() if n["class_type"] == "H3FaceTrackCrop"):
+                raise NodeError("H3FaceTrackCrop", "no face near the point given")
+            # 0.62: two runs per refinement, the analysis (no H3: the crop window pasted white, *_area<n>) then the
+            # refinement (MultiRef's V2V with a strength mask video per face, *_mask<n> its paste mask)
+            loads = [n["inputs"] for n in nodes.values() if n["class_type"] == "VHS_LoadVideo"]
+            CAP.setdefault("faces_runs", []).append("analyse" if any(n["class_type"] == "H3FaceStitch" and n["inputs"].get("paste_region") == "full_crop"
+                                                                     for n in nodes.values()) and not any(n["class_type"] == "SamplerCustomAdvanced" for n in nodes.values())
+                                                    else "refine")
+            CAP["faces_run"] = {"video": src, "kind": CAP["faces_runs"][-1], "passes": CAP.pop("faces_passes", []), "v2v": CAP.pop("faces_v2v", []),
+                                "strength_videos": [l["video"] for l in loads[1:]], "strength_caps": [l.get("frame_load_cap") for l in loads[1:]],
+                                "empty": CAP.pop("empty_images", []), "stitch": CAP.pop("faces_stitch", []),
+                                "r2v": CAP.get("r2v"), "save": {k: n["inputs"]["filename_prefix"] for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"},
+                                "audio_out": {k: "audio" in n["inputs"] for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"}}
+            for k, n in nodes.items():
+                if n["class_type"] != "VHS_VideoCombine": continue
+                prefix = n["inputs"]["filename_prefix"]
+                dst = os.path.join(outp, prefix + "_00001.mp4"); os.makedirs(os.path.dirname(dst), exist_ok=True)
+                # 0.61.1: the mask of the faces pasted: the left half of the picture white (the faces), the rest black
+                # 0.62: the crop window of the analysis: a white square growing from 20 to about 130 px
+                look = ("format=gray,geq=lum='if(lt(X\\,W/2)\\,255\\,0)',format=yuv420p" if re.search(r"_mask\d*$", prefix)
+                        else "format=gray,geq=lum='if(between(X\\,40\\,60+N/2)*between(Y\\,30\\,50+N/2)\\,255\\,0)',format=yuv420p"
+                        if re.search(r"_area\d+$", prefix) else "hue=s=0")
+                CAP.setdefault("faces_saved", []).append(prefix)
+                if subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", os.path.join(inp, src), "-vf", look, "-an", "-c:v", "libx264",
+                                   "-preset", "ultrafast", "-pix_fmt", "yuv420p", dst]).returncode != 0:
+                    raise NodeError("H3FaceStitch", "stitch failed")
+                outputs[k] = {"gifs": [{"filename": os.path.basename(dst), "subfolder": os.path.dirname(prefix), "type": "output", "format": "video/h264-mp4"}]}
+            combine = None
         if combine:
             prefix = nodes[combine]["inputs"]["filename_prefix"]
             frames = int((done.get("20") or [None, {}])[1].get("frames") or 0)
             dst = os.path.join(outp, prefix + "_00001.mp4"); os.makedirs(os.path.dirname(dst), exist_ok=True)
             shot = screenshot_video(nodes)
-            if shot: shutil.copy(shot, dst)
+            vsr = next((n for n in nodes.values() if n["class_type"] == "RelayVSRConditioning"), None)
+            if vsr:          # RelayVSR (0.55): the loaded video ×2 / ×4 (the factor is in the model's name), its sound kept
+                src = next(n for n in nodes.values() if n["class_type"] == "VHS_LoadVideo")["inputs"]["video"]
+                unet = next(n for n in nodes.values() if n["class_type"] == "UNETLoader")["inputs"]["unet_name"]
+                f = 4 if "_x4_" in unet else 2
+                CAP["vsr"] = {"video": src, "unet": unet, "scale": f}
+                if subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", os.path.join(inp, src), "-vf", f"scale=iw*{f}:ih*{f}",
+                                   "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", dst]).returncode != 0:
+                    raise NodeError("VSRDecode", "upscale failed")
+            elif shot: shutil.copy(shot, dst)
             else:      # a preview as long as the take (an edit clip that continues it reads its last frames)
                 made = frames and subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24", "-f", "lavfi", "-i",
                                                   f"sine=frequency={200 + 100 * clip_of(pid)}:sample_rate=48000",
@@ -334,7 +432,9 @@ class H(BaseHTTPRequestHandler):
             return self.send({"prompt_id": pid})
         if u.path == "/test/fail":  # test hook: the oldest queued prompt fails
             pid = RUNNING.pop(0) if RUNNING else QUEUE.pop(0)
-            HISTORY[pid] = {"status": {"status_str": "error", "completed": False, "messages": [["execution_error", {"node_type": "MiniMaxH3ReferenceToVideo", "exception_message": "panne simulée"}]]}, "outputs": {}}
+            HISTORY[pid] = {"status": {"status_str": "error", "completed": False, "messages": [["execution_error", {
+                "node_id": "25", "node_type": "MiniMaxH3ReferenceToVideo", "exception_type": "RuntimeError", "exception_message": "panne simulée",
+                "traceback": ["  File \"execution.py\", line 1, in execute\n", "RuntimeError: panne simulée\n"]}]]}, "outputs": {}}
             ws_send({"type": "execution_error", "data": {"prompt_id": pid, "node_type": "MiniMaxH3ReferenceToVideo", "exception_message": "panne simulée"}})
             return self.send({"prompt_id": pid})
         if u.path == "/test/foreign":   # test hook: a prompt queued by someone else (running if asked)
@@ -350,9 +450,10 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/test/cap":   # test hook: what the plugin gave the fake nodes (video encodes, contexts, last assembly)
             return self.send({"video_encoded": CAP.get("video_encoded", []), "song_ctx": CAP.get("song_ctx") or [],
                               "ctx": CAP.get("ctx"), "assembly": LAST_ASSEMBLY, "clip_info": CAP.get("clip_info"), "saved": CAP.get("saved"),
+                              "faces_run": CAP.get("faces_run"), "faces_runs": CAP.get("faces_runs"),
                               "r2v": CAP.get("r2v") or {"prompt": None, "videos": [], "video_audios": 0, "images": [], "audios": []}})
         if u.path == "/test/cap_reset":
-            for k in ("video_encoded", "song_ctx", "ctx", "r2v", "saved"): CAP.pop(k, None)
+            for k in ("video_encoded", "song_ctx", "ctx", "r2v", "saved", "loaded"): CAP.pop(k, None)
             return self.send({})
         if u.path == "/test/run":   # test hook: execute the oldest queued prompt
             if RUNNING: ws_send({"type": "executing", "data": {"prompt_id": RUNNING[0], "node": "26"}}); time.sleep(0.3)

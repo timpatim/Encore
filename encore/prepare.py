@@ -90,19 +90,90 @@ def voices(ffmpeg, project: Path, items):
     return out, notes
 
 
-def shifted_song(ffmpeg, project: Path, song: Path, sha, offset_frames: int):
-    """The song as heard on the timeline of the plan: offset_frames of silence first."""
-    if offset_frames <= 0:
+def shifted_song(ffmpeg, project: Path, song: Path, sha, offset_frames: int, pad_frames: int = 0):
+    """The song as heard on the timeline of the plan: offset_frames of silence first; 0.56: with pad_frames (the tail
+    of Geiru drop), a second of silence after its end too (a last clip made longer goes past it)."""
+    if offset_frames <= 0 and pad_frames <= 0:
         return song
     need_ffmpeg(ffmpeg, _t("prepare.what_song"))
-    target = _cache(project, ("song", sha, int(offset_frames)), ".wav")
+    target = _cache(project, ("song", sha, int(offset_frames)) + (("pad", 1),) * bool(pad_frames > 0), ".wav")
     if not target.is_file():
-        ms = int(round(offset_frames / FPS * 1000))
+        filters = []
+        if offset_frames > 0:
+            filters.append(f"adelay={int(round(offset_frames / FPS * 1000))}:all=1")
+        if pad_frames > 0:
+            filters.append(f"apad=pad_dur={max(1.0, pad_frames / FPS + 0.25):.3f}")
         tmp = target.with_suffix(".part.wav")
-        _run([ffmpeg, "-v", "error", "-y", "-i", str(song), "-vn", "-ac", "2", "-af", f"adelay={ms}:all=1", "-c:a", "pcm_s16le",
+        _run([ffmpeg, "-v", "error", "-y", "-i", str(song), "-vn", "-ac", "2", "-af", ",".join(filters), "-c:a", "pcm_s16le",
               str(tmp)], _t("prepare.what_song"))
         tmp.replace(target)
     return target
+
+
+# --------------------------------------------------------------------------- 0.58: the silent end buffer (free mode)
+SILENT_FADE_FRAMES = 2      # the sound of the planned part fades into the silence of the buffer over these frames
+AUDIO_HZ = 40               # H3's audio latent: time steps per second
+
+
+def _audio_mask(frames, context, tail, feather, fade):
+    """The sound's denoise mask, one value per audio step of the whole clip (0 = keep, 1 = generate): the context
+    (MultiRef's own mask: kept, the last ``feather`` steps released along a half-cosine), the planned part generated,
+    a short fade, the buffer kept (its silence)."""
+    import math
+    total = int(round((frames + tail) / FPS * AUDIO_HZ))
+    ctx = int(round(context / FPS * AUDIO_HZ)) if context else 0
+    end = int(round(frames / FPS * AUDIO_HZ))
+    ramp = max(1, int(round(fade / FPS * AUDIO_HZ)))
+    feather = max(0, min(int(feather), ctx))
+    out = []
+    for t in range(total):
+        if t < ctx - feather:
+            v = 0.0
+        elif t < ctx:
+            i = t - (ctx - feather) + 1
+            v = 0.5 - 0.5 * math.cos(math.pi * i / feather)
+        elif t >= end:
+            v = 0.0
+        elif t >= end - ramp:
+            v = (end - t) / (ramp + 1)
+        else:
+            v = 1.0
+        out.append(v)
+    return out
+
+
+def silent_tail(ffmpeg, project: Path, frames: int, context: int, tail: int, feather: int = 8, fade: int = SILENT_FADE_FRAMES):
+    """0.58: what makes the end buffer of a free clip silent (frames: the planned part, context included; tail: the
+    frames after it): a silent wav of the whole length (the target's sound is replaced by it, encoded by H3's audio
+    VAE) and a mask video, one picture per frame (white = generate the sound, black = keep it), which
+    MiniMaxH3SetAVNoiseMask resamples to the audio steps."""
+    import wave
+    total = int(frames) + int(tail)
+    steps = int(round(total / FPS * AUDIO_HZ))
+    silence = _cache(project, ("silence", steps), ".wav")
+    if not silence.is_file():
+        tmp = silence.with_suffix(".part.wav")
+        with wave.open(str(tmp), "wb") as out:
+            out.setnchannels(2); out.setsampwidth(2); out.setframerate(32000)
+            out.writeframes(b"\0" * (steps * 800 * 4))       # 800 samples per audio step at 32 kHz
+        tmp.replace(silence)
+    mask = _cache(project, ("silent_tail_mask", int(frames), int(context), int(tail), int(feather), int(fade)), ".mp4")
+    if not mask.is_file():
+        need_ffmpeg(ffmpeg, _t("prepare.what_mask"))
+        values = _audio_mask(int(frames), int(context), int(tail), int(feather), int(fade))
+        pictures = bytearray()
+        side = 16
+        for f in range(total):       # the audio step under the middle of the frame (what a linear resampling reads)
+            t = min(len(values) - 1, max(0, int(round((f + 0.5) * len(values) / total - 0.5))))
+            pictures += bytes([int(round(255 * values[t]))]) * (side * side * 3)
+        tmp = mask.with_suffix(".part.mp4")
+        proc = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{side}x{side}", "-r", "24",
+                               "-i", "-", "-c:v", "libx264rgb", "-crf", "0", "-pix_fmt", "rgb24", str(tmp)],
+                              input=bytes(pictures), capture_output=True)
+        if proc.returncode != 0 or not tmp.is_file():
+            raise StudioError(_t("prepare.ffmpeg_failed", what=_t("prepare.what_mask"), error=proc.stderr.decode("utf-8", "replace")[-400:]))
+        tmp.replace(mask)
+    return silence, mask
 
 
 def video_piece(ffmpeg, project: Path, video: Path, sha, start_frame: int, frames: int, width: int, height: int,

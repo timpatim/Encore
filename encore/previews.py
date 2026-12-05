@@ -10,6 +10,7 @@ plugin uses), else ffmpeg on the PATH."""
 from __future__ import annotations
 
 from .i18n import t as _t
+import math
 import os
 import re
 import shutil
@@ -131,6 +132,36 @@ def thumb_start(root, name, rel, start_frame, end_frame, config):
     return _start(path, file, out, out, config, cut, f"scale=-2:'min({THUMB_HEIGHT},ih)':flags=bilinear", 28)
 
 
+# ---- 0.55.1: the original passage of an edit take, at the take's size (the large viewer compares them)
+def compare_rel(rel, start_frame, end_frame, width, height):
+    return f"{PREVIEW_DIR}/compare/{rel}_{int(start_frame)}_{int(end_frame)}_{int(width)}x{int(height)}.mp4"
+
+
+def _compare_args(start_frame, end_frame, width, height):
+    start_frame, end_frame = _thumb_args(start_frame, end_frame)
+    width, height = int(width), int(height)
+    if not (16 <= width <= 8192 and 16 <= height <= 8192):
+        raise StudioError(_t("previews.bad_segment"))
+    return start_frame, end_frame, width - width % 2, height - height % 2
+
+
+def compare_status(root, name, rel, start_frame, end_frame, width, height):
+    args = _compare_args(start_frame, end_frame, width, height)
+    path, file = _video(root, name, rel)
+    out = compare_rel(rel, *args)
+    return _status(path, file, out, out)
+
+
+def compare_start(root, name, rel, start_frame, end_frame, width, height, config):
+    """The passage at 24 fps, framed like the take (cover, centred), lightly compressed; kept (made once)."""
+    start_frame, end_frame, width, height = _compare_args(start_frame, end_frame, width, height)
+    path, file = _video(root, name, rel)
+    out = compare_rel(rel, start_frame, end_frame, width, height)
+    cut = ["-ss", f"{start_frame / 24:.4f}", "-t", f"{(end_frame - start_frame) / 24:.4f}"]
+    scale = f"fps=24,scale={width}:{height}:force_original_aspect_ratio=increase:flags=bicubic,crop={width}:{height}"
+    return _start(path, file, out, out, config, cut, scale, 18)
+
+
 # ---- changes of shot in a segment (edited video: one new scene per shot)
 SCENE_THRESHOLD = 0.35
 
@@ -184,6 +215,43 @@ def remove(path: Path, rel):
                 item.unlink()
     except (OSError, StudioError):
         pass
+
+
+_durations = {}
+
+
+def video_duration(root, name, rel, config):
+    """0.53.3: the length in seconds of a video of the project (ffmpeg), or None; cached by file and date."""
+    _path, file = _video(root, name, rel)
+    return duration_of(file, config)
+
+
+def duration_of(file, config):
+    key = (str(file), file.stat().st_mtime_ns)
+    if key not in _durations:
+        ffmpeg = find_ffmpeg(config)
+        if not ffmpeg:
+            raise StudioError(_t("previews.no_ffmpeg"), code="no_ffmpeg")
+        _durations[key] = _duration(ffmpeg, file) or None
+    return _durations[key]
+
+
+def fit_segment(plan, duration):
+    """0.53.3: the start or edited segment of a plan kept inside a video of `duration` seconds: an end after the
+    video is brought back to its last frame, a start at or after that end back to 0. Returns what changed, or None."""
+    sv = (plan or {}).get("start_video") or (plan or {}).get("edit_video")
+    if not isinstance(sv, dict) or not duration:
+        return None
+    last = math.floor(float(duration) * 24 + 1e-6) / 24
+    before = (sv.get("start"), sv.get("end"))
+    end = sv.get("end")
+    if end is None or float(end) > last + 1e-6:
+        sv["end"] = round(last, 6)
+    if float(sv.get("start") or 0) >= float(sv["end"]) - 1e-6:
+        sv["start"] = 0
+    if (sv.get("start"), sv.get("end")) == before:
+        return None
+    return {"start": sv.get("start"), "end": sv["end"], "duration": round(float(duration), 3)}
 
 
 def _duration(ffmpeg, file):

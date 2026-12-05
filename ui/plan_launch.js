@@ -122,6 +122,7 @@
             try { fromMaster = ((await L.studio.twigPlan(L.opts.branch, null)).plan.clips || [])[k - 1] || null; } catch (_) { /* no master plan */ }
             plan.clips.push(fromMaster ? JSON.parse(JSON.stringify(fromMaster)) : copyOfPrevious(plan, k));
             L.msg.textContent = fromMaster ? _t("launch.clip_from_master") : _t("launch.clip_new");
+            L.addToMaster = !fromMaster;          // 0.59: launched, it becomes the master plan's next clip
         }
         L.original = plan.clips[k - 1] ? JSON.stringify(plan.clips[k - 1]) : null;
         if (!plan.clips[k - 1]) {
@@ -240,7 +241,7 @@
                 if (!url || !L) return;
                 const v = h("video", { muted: true, preload: "metadata", playsinline: true });
                 v.muted = true;
-                v.addEventListener("loadeddata", () => { v.currentTime = Math.min(0.5, (v.duration || 1) / 3); }, { once: true });
+                v.addEventListener("loadeddata", () => { if (tk().restThumb) tk().restThumb(v, id); else v.currentTime = Math.min(0.5, (v.duration || 1) / 3); }, { once: true });
                 v.src = url;
                 cell.replaceChildren(v);
             });
@@ -320,7 +321,7 @@
         L.go.disabled = true;
         const job = o.mode === "line"
             ? await tk().generate(k, { branch: o.branch, line: true, seed, loras: gen.loras, upscaleSettings: gen.upscale_settings })
-            : await tk().generate(k, { after: o.after || null, planFrom: L.planFrom, entry, seed, branch: o.branch,
+            : await tk().generate(k, { after: o.after || null, planFrom: L.planFrom, entry, seed, branch: o.branch, addToMaster: !!L.addToMaster,
                 loras: gen.loras, upscaleSettings: gen.upscale_settings, editInstruction: plan.edit_video ? plan.edit_video.instruction ?? null : null });
         if (job) close(); else if (L) L.go.disabled = false;
     }

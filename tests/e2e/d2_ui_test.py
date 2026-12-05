@@ -56,9 +56,10 @@ try:
             # ---- the empty master line
             cells = page.locator(".tk-cell")
             check("one empty cell per clip of the master plan", await cells.count() == N, await cells.count())
-            check("only the first one can be generated", await page.locator(".tk-cell.active").count() == 1
-                  and await page.locator(".tk-cell.active").get_attribute("data-cell") == "b1:1")
-            await page.locator(".tk-cell.active").click(); await page.wait_for_selector("#launchPanel")
+            # 0.53.6: the first one, and those that start a scene (clip 5); not those that continue
+            act = await page.eval_on_selector_all(".tk-cell.active", "e => e.map(x => x.dataset.cell)")
+            check("the first one and the new scenes can be generated", act == ["b1:1", "b1:5"], act)
+            await page.locator(".tk-cell[data-cell='b1:1']").click(); await page.wait_for_selector("#launchPanel")
             check("the cell opens the launch panel, its clip read-only", await page.locator("#launchPanel .locked-banner").count() == 1)
             await launch_go(page); await page.wait_for_timeout(800)
             jobs = call(S, P + "/jobs")["jobs"]
@@ -68,9 +69,9 @@ try:
             check("the take is on the master line", len(line) == 1)
             card = page.locator(f".tk-card[data-take='{line[0]['id']}']")
             check("… tagged « master plan »", await card.locator(".tk-line-tag").count() == 1)
-            check("the next cell can be generated now", await page.locator(".tk-cell.active").get_attribute("data-cell") == "b1:2"
-                  and await page.locator(".tk-cell").count() == N - 1)
-            cy = (await card.bounding_box())["y"]; ny = (await page.locator(".tk-cell.active").bounding_box())["y"]
+            act = await page.eval_on_selector_all(".tk-cell.active", "e => e.map(x => x.dataset.cell)")
+            check("the next cell can be generated now", act == ["b1:2", "b1:5"] and await page.locator(".tk-cell").count() == N - 1, act)
+            cy = (await card.bounding_box())["y"]; ny = (await page.locator(".tk-cell[data-cell='b1:2']").bounding_box())["y"]
             check("the line is a row", abs(cy - ny) < 2, (cy, ny))
             # ---- ▶▶ of the branch fills the master line
             fill = page.locator(".tk-band-head .tk-fill").first
@@ -99,7 +100,7 @@ try:
             check("after saving, the plan shown is still version 7, without error (0.48.1)", await page.evaluate("H3Editor.state.plan.version") == 7
                   and "version" not in (await page.text_content("#side") or ""))
             await takes_screen(page); await page.wait_for_timeout(1500)
-            check("the added clip is a new cell of the master line", await page.locator(".tk-cell.active").get_attribute("data-cell") == f"b1:{N + 1}")
+            check("the added clip is a new cell of the master line", await page.locator(f".tk-cell.active[data-cell='b1:{N + 1}']").count() == 1)
             # ---- « duplicate » and « + new branch »
             await page.locator(".tk-band-head .tk-dup").first.click(); await page.wait_for_timeout(800)
             dlg = page.locator(".tk-modal").last

@@ -114,7 +114,7 @@ Encore itself only uses Python's standard library: nothing to `pip install`.
 7. On the takes screen: the top row of the branch is its **master line**, one box per clip of the master
    plan; click the first one to generate it, or **▶▶ complete** to queue the whole line. **↻ new take…**
    and **+ next clip…** make variants of it. Click a take to choose it.
-8. Hover the last take: **▶ assemble 1–k** makes the video; it shows up in the **▶ Videos** pane.
+8. Hover the last take: **▶ assemble 1–k** makes the video (after a gap, a portion: « 5–6 », 0.53.9); it shows up in the **▶ Videos** pane.
 
 The rest of this page is the full user guide.
 
@@ -181,6 +181,12 @@ The console window must stay open while you use it; Ctrl+C stops it.
 at the first start, Encore takes over `config.json`, `defaults.json` and the queue (`queue.json`).
 Projects do not move.
 
+**Error log (0.53.1).** Encore writes in `logs\encore.log`, beside `config.json`, what is needed to find an error
+afterwards: the generations and assemblies that fail (project, branch, clip, take, and the whole error ComfyUI
+sent: node, message, trace), the takes that could not be collected, the server's internal errors, the
+connection to ComfyUI (opened, lost, generations taken over at start), the generations removed or cancelled.
+Five files of 1 MB at most. **Installation… → See the log…** shows its end, with Download and Copy.
+
 ## First start: the « Welcome to Encore » screen
 
 Encore goes no further until ComfyUI has everything it needs. The screen can be opened again
@@ -238,6 +244,45 @@ A permanent pill in the top bar: green « ComfyUI connected », orange « reconn
 during an outage wait in the queue. When ComfyUI comes back (after a restart), Encore reads the
 node and model lists again.
 
+## Queue on the phone (local network, 0.57)
+
+Home screen, « Queue on the phone »: **Mobile page on the local network**. Encore then also listens on another port
+(8263 by default) on the local network, for one page only: the queue (running with the live preview, waiting,
+finished with their thumbnails), updated every 2 seconds; a tap on a finished take plays it full screen (the short
+version, **Long version** on demand), a tap on the preview enlarges it. 0.62.6: **ⓘ** on every line (and in the
+viewer) shows the generation's info: clip, take, seed, size, length, date and time taken, the **prompt sent to H3**
+(or about to be, for a generation running or waiting; with a Copy button), which picture is `<Picture N>` and which
+voice `<Audio N>`, the model, LoRAs, steps and upscale; for a VSR or a refinement of faces, those of the take it starts
+from plus its own settings (scale; each face's strengths). The home screen gives the address to type on
+the phone (same wifi). Read only: the page changes nothing, and Encore's own API stays on this PC. No code: any device
+of the local network can see the queue and the finished videos. Windows may ask to allow Encore through its firewall
+the first time. Off by default.
+
+## Notifications on the phone
+
+Encore can send a notification to the phone at the end of every generation and every assembly, and on
+every error, through [ntfy](https://ntfy.sh) (free, no account). On the **☰ Projects** screen,
+section « Notifications on the phone »: check the box, give the server (ntfy.sh by default, or a server
+of your own, with its token if it is protected) and a topic, then « Send a test ». In the ntfy app
+(Android, iOS), subscribe to the same topic on the same server.
+
+- **What is told**: « ▶ Clip 3 started » when a generation starts while nothing ran; « ✓ Clip 3 done »
+  (project, branch, take, time taken), in the same notification as the start of the next generation
+  (« ✓ Clip 3 done · ▶ Clip 4 started ») when one follows; « Assembly done » (name, number of clips, time
+  taken); « Error: clip 3 » (the message, high priority; the generations that waited for it and are
+  cancelled are counted in it, without a notification of their own).
+- **« 📊 State »**: the button of a notification that tells a start. One tap asks Encore for its state:
+  it answers with the generation running (project, branch, clip, step, %, time left) and the queue (how
+  many wait, the next three). The button sends « etat » to the commands topic (your topic + `-cmd`,
+  shown in the settings), which Encore listens to through an outgoing connection: nothing is opened on
+  the PC, it works away from home. Sending « etat » by hand to that topic does the same.
+- **Every notification gives the state of the queue**: « Queue: 2 waiting, 1 running » or « Queue:
+  empty ».
+- **Never a picture.** On ntfy.sh, anyone who knows the topic can read the notifications: choose a name
+  hard to guess (🎲 draws one).
+- The PC must reach the server. When it cannot, the generation goes on all the same; the settings show
+  the last error.
+
 ## A project
 
 ```text
@@ -248,10 +293,11 @@ node and model lists again.
   refs\voices\      imported voices
   refs\songs\       imported songs
   refs\videos\      imported videos (start or edited video)
-  takes\clip_NNN\   takes: latent (.pt), signature (.json), preview (.mp4)
+  takes\clip_NNN\   takes: latent (.safetensors), signature (.json), preview (.mp4)
   selection.json    the selected twig (chosen take of clips 1 to k, each continuing the one before)
   jobs.json         waiting generations (only there while there are some)
   exports\          assembled videos (.mp4) and their sheet (.json)
+  retouche\         frames to retouch of an edited video (a folder and a zip per cut)
   trash\            what was deleted, until restored or erased (Trash…)
   store\            (reserved)
 ```
@@ -263,7 +309,10 @@ node and model lists again.
 - **Import a plan…** (on the master plan screen of a branch): the file replaces the master plan of a
   branch that has no take yet; greyed once the branch has takes (make a new branch « from a plan file »).
   The seeds of the file are ignored. While the project has no take, the plan's mode, video and context
-  become the project's.
+  become the project's. 0.62.5: the box « Keep the pictures and voices of the subjects of the same name »
+  (ticked by default) keeps the old plan's media: a subject of the same name takes its pictures and voice (with
+  their files), any other file of the same label and kind (set, anchor) its real file; descriptions and clips are
+  the new plan's. Unticked, the file as it is.
 - **Resources…**: imports pictures, voices, songs and videos (copied into `refs\`), with its buttons or
   by dropping files from the computer (an audio file goes to the section it is dropped on, otherwise Encore
   asks voices or songs); files can also be dropped on « Files of the project » in the library. A big file shows a
@@ -296,11 +345,15 @@ plan**, which act on the plan shown. The project's buttons (Resources, Trash, As
 settings) stay in the row above:
 
 - **master plan…** (branch header): the starting pattern of the branch; its master line follows it.
-  **Once the branch has a take** (or a generation waiting), **it is frozen**: its clips are read only
-  (🔒, with the take of the master line that made them) and so are its subjects (🔒 in the library: their
-  window shows them without « Save »), with the files they use. Clips can still be added at the end
-  (they stay free until the master line generates them) and new subjects for them. To change the rest,
-  duplicate the branch (without its clips: the copy's master plan is free).
+  **The clips launched on the line** (a take, or a generation waiting or running) **are frozen**: read
+  only (🔒, with the take that made them). The others stay editable (0.53.6); before the last clip
+  launched nothing is inserted, removed or moved, and in a music video or an edited video their length and
+  link stay (the launched clips keep their moment). **A subject freezes once a generation of the
+  branch uses it** (0.53.8; 🔒 in the library: its window shows it without « Save »), with the files it
+  uses; the others stay editable, and new ones can be added. To change the rest, duplicate the branch (without its clips: the copy's
+  master plan is free). A clip that starts a scene (✂) is generated at any time, before the clips ahead
+  of it: its box on the line is active from the start. A clip that continues (↪) waits for the take of
+  the clip right before.
 - **Plan of the selection…** (selection bar, above the graph): the plan of the selected twig. The
   clips already generated in it show 🔒 and are read only (their prompt is the one the take was made
   with); clips can be added, changed or removed after them. The changes stay in this twig: the
@@ -353,8 +406,10 @@ are kept, so the clips that use it stay right.
   Speakers are numbered S1, S2… in the order they speak; write `@name (S)` only to choose another speaker.
 - **Subjects of the clip**: the subjects its texts name, each with how closely the clip keeps its
   pictures (identical, partial, the attribute only, loose inspiration), how closely it keeps its voice,
-  and a note for this clip only (« wears a cap »). A counter shows the pictures, voices and files used
-  against H3's limits (9 pictures, 3 voices, 12 files).
+  when its voice goes with the clip (0.62.4: « voice if speaking » by default — only if it says a line there —,
+  « voice always », « no voice »), and a note for this clip only (« wears a cap »). A counter shows the pictures,
+  voices and files used against H3's limits (9 pictures, 3 voices, 12 files): a silent character in a crowded
+  scene costs no voice.
 
 **The « H3 prompt » tab** shows what MiniMax H3 will get, composed by Encore from the fields: subjects
 numbered `<Subject N>` in the order they appear, pictures `<Picture N>`, voices `<Audio N>`, the
@@ -407,43 +462,50 @@ segment of its video are frozen**: greyed in the windows, with a tooltip saying 
 duplicate the branch. LoRA, upscale and reference size can always change. The takes keep the subjects
 and files they were made with.
 
-- A new project has « Branch 1 », with an empty master plan. **+ new branch** opens a window:
+- A new project has « Branch 1 », with an empty master plan. **+ new branch** (in the bar above the
+  graph, always in view) opens a window; once the branch is made, the view scrolls to it:
   - **Empty**: settings and master plan of the last branch made;
-  - **From a plan file…**: its master plan is the file.
+  - **From a plan file…**: its master plan is the file; 0.62.5: with the same box, ticked by default, it keeps
+    the media of the subjects and files of the same name of the selected branch.
 - **duplicate** (branch header): a new branch with its settings and master plan, **without clips** (its
   master plan can change again until its first take), or **with clips of the selection**: the dialog shows
   the selection as small thumbnails, scene by scene (✂ between them). The clips taken over form **portions**,
   each from the start of a scene: clicking a clip takes it over with its scene from its start, clicking a clip
   taken over leaves it free with the rest of its scene (a clip that continues another one is never taken over
   without it). For 1→2→3 | 4→5→6 | 7→8→9: 1→2→3 and 7→8→9, or 1→2, 4→5 and 7→8, or 1, 4→5 and 7.
-  They are taken over by
-  reference (no file is copied), shown dimmed in the new band (« ⇡ Branch 1 »), and its master line makes the
-  clips left free: an empty box for each, the clips taken over after it hang on it. The clips left free start
-  from the plan of the selection and stay editable in the master plan (until the master line freezes them);
-  their length and link are locked, in the master plan and in the launch panel, so the portions after them
-  stay at their moment of the song; a clip taken over after a clip left free waits
-  for it (its ↻ and + are greyed). Its master plan is the plan of that selection, with its subjects; the clips taken
-  over keep the subjects and files they were made with; ↻ new take… and + next clip… work on them, the new
-  take being a variant of the duplicated branch (the branch it comes from does not change). A branch whose
-  takes are taken over by another one cannot be deleted before it.
+  0.60: each clip taken over is **copied**: a new take of the new branch, on its master line, with its own
+  files (video, latent, upscaled versions) and its own links (a copy continues the copy of the clip before it;
+  a scene start continues nothing). The new branch is fully independent: deleting a take or the whole branch
+  it comes from does not touch it. A copy carries a **⧉** badge: hovering it lights the original take, clicking
+  it unfolds the original's branch, takes the view there and makes the take flash (tooltip « Copied from
+  « Branch 1 » — click to go there », or « Copied from a deleted take »). Its master line makes the clips left
+  free: an empty box for each. They start from the plan of the selection and stay editable in the master plan
+  (until the master line freezes them); in a music video or an edited video their length stays, so the
+  portions after them stay at their moment of the song. Its master plan is the plan of that selection, with
+  its subjects; the copies keep the subjects and files they were made with (the master plan's subjects stay
+  editable until the branch's own first take); ↻ new take… and + next clip… work on them like on any take.
   Making a branch starts no generation.
 - Each branch is a horizontal band (a tree), with on the left its color, its name (a field: type the
   new name, Enter or a click elsewhere saves it, Esc gives the old one back), its size and its song.
 - **delete** (branch header, not while the branch is generating): moves its takes, its plans and its
-  assembled videos to the trash, after a warning that counts them. The takes another branch takes over
-  stay (shown in that branch). A branch number is never used again.
-- **🗑** (on hover of a take): deletes it with every take made after it, in any branch; the confirmation
-  lists them by clip and says what a branch that took it over keeps. Refused while a generation queued or
-  running needs one of them.
+  assembled videos to the trash, after a warning that counts them (the copies in another branch stay). A
+  branch number is never used again.
+- **🗑** (on hover of a take): deletes it with every take that continues it; a new scene
+  made after it stays, alone (0.54.2). The confirmation lists them by clip. Its copies in another branch stay.
+  Refused while a generation queued or running continues one of them.
+- **🗑 on an assembled video** (videos pane on the right, and the « Assembled videos… » window): puts it in
+  the trash with its sheet, after a confirmation; the takes it is made of stay.
 - **Trash…** (project bar): what was deleted waits there. **Restore** puts an item back whole (a take
-  with what followed it, a branch with its takes, master plan and videos, the clips other branches took
-  over); **Erase** or **Empty the trash** deletes the files for good.
+  with what followed it, a branch with its takes, master plan and videos, an assembled video, the clips
+  other branches took over); **Erase** or **Empty the trash** deletes the files for good.
 - **The boxes of the master line**: the first empty one (▶) opens the launch panel for that clip of the
   master plan, shown read only (seed, LoRA and upscale can be set); the next ones wait for it.
 - **+ next clip…** (on a take that has no continuation yet, even a take still queued, and in the
   dotted box to its right, always there, even after the end of the plan): opens the launch panel for
   the next clip after this take, pre-filled with the next clip of the selection's plan, else of the
-  master plan, else a copy of the clip before (texts, length, subjects, lines), continuing it (↪).
+  master plan, else a copy of the clip before (texts, length, subjects, lines), continuing it (↪). In
+  that last case (0.59) the clip launched, with its changes, becomes the master plan's next clip, and
+  the master line shows its empty cell.
 - **↻ new take…** (orange arrow on a take, also on a generation still queued or running): opens the
   launch panel for a new take of the same clip, after the same take of the previous clip (on clip 1:
   from the master plan). It makes a fork: a new twig, with its own plan.
@@ -456,6 +518,10 @@ and files they were made with.
   them and the rest is queued after them.
 - **▶ assemble 1–k** also exists on hover of a take still queued: the assembly is planned and
   starts as soon as this generation (and those it depends on) are finished.
+- **Selection with gaps** (0.53.9): a new scene made before the clips ahead of it leaves a gap
+  (« 1 → 2 ⋯ 5 → 6 »). The selection, its plan (the clips of the gap come from the master plan), the copy of a
+  branch (the gap stays free) and ▶▶ (which generates the gap first) handle it. « assemble » on a clip after a gap
+  assembles its portion: « ▶ assemble 5–6 ».
 - **The selection** (click on a take) is a twig: the take clicked and the takes it continues, back
   to clip 1. Takes after it that still continue it stay selected. The selection bar above the graph
   names it and opens its plan. Choosing a take of another branch moves the selection there. A
@@ -486,6 +552,12 @@ and files they were made with.
 
 Typing another seed in the seed field of a take + Enter launches a new take of this clip at once,
 with this seed and the same settings.
+
+### The branch header stays in view
+
+When the view scrolls down a tall branch, its header stays at the top left of the view while the branch
+is there; the next branch's header pushes it up as it arrives. The header shown is always that of the
+branch whose takes are at the top of the view. A header never leaves its own band.
 
 ### Folding a branch
 
@@ -538,11 +610,37 @@ Video** of a branch's master plan:
    clips: a new scene at each change of shot, a shot longer than a clip cut in equal parts that
    continue each other (« clips of at most 10.1 s » by default). The cuts are on the grid where clips
    can end; move them afterwards like any clip. It asks before replacing the clips of the plan.
-4. Each clip gets texts that keep the framing, motion and timing of `<Video 1>`. Write the edit once
-   in **✎ Common instruction**, the first entry of the clip list (also reached from the settings): name
+4. Each clip gets starting texts: `[Shot 1] Everything the edit does not change stays as in <Video 1>.`
+   H3 takes the framing and motion of `<Video 1>` by itself; the texts need not ask to copy it (asking for
+   frame-by-frame faithfulness also pushes it to keep what should be replaced, a character for instance).
+   Write the edit once in **✎ Common instruction**, the first entry of the clip list (also reached from the settings): name
    the subjects with `@` (« the man is replaced by @hero »); it opens the summary of every edited clip,
    whose own summary can complete it (« the man also wears a red scarf »). The entry says which clips
-   use it and which subjects it names.
+   use it and which subjects it names. Each edited clip shows it at its top, read-only, with a button to
+   change it. In an edited clip: **Summary** = what this clip changes besides the common instruction
+   (often empty); **Shots** = what the edited video shows, shot by shot, the change already made (the
+   character replaced, the new style), without asking to copy the original.
+
+**The segment stays inside the video (0.53.3).** A segment end after the end of the video is brought back to its
+last frame (a 5 s video with the default segment of 0 to 10 s, for instance), with the note « Segment brought back
+inside the video »; « Cut on the shots » never cuts past it. After cutting, the segment ends where the last clip ends (H3's clip
+lengths do not always cover the whole segment; the settings say what is left), and the clips placed after the
+segment are only kept when « keep the clips after the segment » is checked.
+
+**Frames to retouch (0.53).** H3 holds a hard edit better (a character replaced, a style that drifts) when
+some frames of the result are fixed. The **Frames to retouch…** button, in the common instruction and at the
+top of each edited clip, opens a window in two steps:
+
+1. **Cut**: choose the clips and the moments (by default the last frame of each clip and the first one of
+   each scene; as an option one frame every N seconds in the long shots). Encore cuts with ffmpeg the exact
+   frames of the original video, at the branch size and framed as H3 receives them, into a folder of the
+   project (`retouche\<branch>_<date>\`, its path is shown) and a zip to download.
+2. **Give back**: retouch them in an image editor, keeping their names (text after them is allowed:
+   `clip03_fin_v2.png`), then drop them in the window. Each file becomes an anchor of its clip:
+   `clip03_debut` → first frame, `clip03_fin` → last frame, `clip03_04.500s` → keyframe at 4.500 s. A
+   summary says what will be placed, what replaces an anchor already there, and what is refused and why:
+   unknown name, clip already generated or frozen, first frame of a clip that continues the one before,
+   more than 9 pictures for the clip (each anchor takes one of H3's 9 pictures).
 
 **Going on after the segment.** The clips that end before the end of the segment edit the video (🎞 in
 the list and on the timeline, which shows the end of the segment); the next ones continue it like any
@@ -559,6 +657,13 @@ project, the segment of a branch by its first take. A start video and an edited 
 Encore keeps its own queue, shared by all projects, and sends ComfyUI one job at a time. Each
 generation or assembly is frozen at the time of the click (plan, settings, references, seed,
 upscale) and sent when its turn comes. The queue survives an Encore restart.
+
+- **Finished** (0.57): under « Running » and « Waiting », what ended since Encore started, newest first: done ✓,
+  error ✗ (with its message), cancelled ⊘; clips, assemblies and upscales. A thumbnail for a take (its part that goes
+  into the edit) and an assembled video; the sampling preview on the running clip. A double-click enlarges: a take of
+  the project open opens its window (short and long versions), another video its player, the preview follows the
+  generation. **Clear finished** empties the list (the takes and videos stay); it is empty again after a restart (at
+  most 200 lines).
 
 - Groups: a job and those that continue it (« + next clip… » or ↻ started on a waiting job).
   Their order is fixed; the whole group moves (drag its ≡ handle: a line shows where it lands and the list scrolls at its edges; or ⤒ ↑ ↓ ⤓).
@@ -590,6 +695,90 @@ upscale) and sent when its turn comes. The queue survives an Encore restart.
   waits behind n job(s) of its own »), and the start estimates become a minimum (« start in … or
   more »). Cancel and « Pause now » only touch Encore's jobs: the interruption names Encore's job
   (recent ComfyUI versions interrupt nothing else).
+
+## Comparing an edited take with the original (0.55.1)
+
+Double-click a take of a clip that edits a video: the large window offers **Edited**, **Side by side** (original on
+the left) and **Curtain** (a bar to drag, the original on its left). The original passage is the take's, lead-in
+included, made once at its size and framing; it follows the edited video, without sound.
+
+## Upscaling with RelayVSR (×2 / ×4, 0.55)
+
+**⤢** on hover of a take, or on an assembled video (videos pane, « Assembled videos… » window), opens a window
+offering ×2 (default) or ×4 — each only when its two files are in ComfyUI (Installation screen: « RelayVSR »).
+A take is upscaled whole (sound included) and keeps the result on its card (badge, play, download, trash); an
+assembled video gets its takes upscaled (those not done yet) and is assembled again identically at the new size,
+listed under the original. Upscaled takes live in the project's `upscaled/` folder and are reused. About 6 s of
+work per second of video in ×2, 23 s in ×4.
+
+## Refining distant faces (☺, optional, 0.61)
+
+MiniMax H3 renders a face badly when it takes a small part of the picture (far from the camera): it is the size of
+the head in the frame that counts, not the resolution, so no upscaler fixes it. **☺** on hover of a take opens a
+window showing it: pick a moment with the slider and **click each face to refine** (a numbered dot; at most 6), give
+each one a maximum strength (0.90 by default), then « Refine ». One job in the queue: a short analysis (each face
+followed, the size of its crop window measured on every frame, no H3), then one pass per face, chained:
+- the face nearest the click is found on that frame and followed through the whole take (its own identity keeps it,
+  even after a cut), and cropped on a 512 × 512 canvas where it is large;
+- H3 makes it again in 4 steps with the take's prompt, pictures and models (the references at the take's size
+  setting), the take's sound held so the lips still follow it; 0.62: the strength follows the face's size, frame by
+  frame, through MultiRef's fractional mask (nothing changed in ComfyUI): the strength chosen while the crop is
+  magnified twice or more on the canvas (a small face), down to 0.30 once it is not magnified any more;
+- it is stitched back into the take; only the faces change: Encore keeps the take's own pixels everywhere else
+  (0.61.1: ComfyUI gives the mask of what it pasted, Encore mixes in YUV, no colour shift at the cuts); 0.62: a face
+  larger than the canvas (its crop reduced, detail lost) is not pasted: it stays the original, which also keeps
+  close faces from drifting at the cuts with the next clip.
+- 0.62.1: in an assembly, at the cut with a clip that continues it, the faces are blended over the last frames
+  before the cut (the same moments: the next clip starts with a copy of this one's end); setting « Blend at the
+  cuts » (8 frames, 0 = none).
+- 0.62.2: the area pasted back is the face's box (forehead to chin) grown by a margin on every side, « Margin around
+  the face » in the settings (80 pixels of the canvas by default, in proportion to the face): raise it if original
+  hair or outlines show around the face made again.
+- 0.62.3: each face also has a « near » strength (0.30 by default, 0.10 to 0.99, never above its max strength), used
+  once the face is no longer magnified; Before / after shows, for the frame shown, each face's strength, paste weight
+  and magnification.
+
+The take itself does not change: the result is a version of it (`faces/<take>.mp4`, with the take's own sound, its
+list of faces and a detection video per face), with a ☺ badge on its card, **☺ Before / after** (refined alone, side
+by side, curtain) in its window and in the take's viewer, download, and the trash. **The assembly and the ×2 start
+from the refined version**; a ×2 made before goes to the trash. Opening the window again shows its faces: adding one
+is one pass more on the refined version, removing or changing one makes them all again from the take. A duplicated
+branch copies the refined versions with the takes.
+
+Needs the **ComfyUI-H3-FaceRefine** pack (Installation screen, optional; it installs ultralytics and insightface)
+and its face detector `face_yolov8m.pt` (Installation screen, models, in `models/ultralytics/bbox`); the regeneration
+uses MultiRef's V2V node. Without them the window says what is missing. About a minute for an 8 s take per face.
+
+## Soften the end of denoising (optional, per branch, 0.54)
+
+In the **settings…** window of the branch (Generation): Encore computes the noise levels itself (« simple »
+scheduler, the project's video SigmaShift) and lifts the last ones before zero (« levels lifted », 3, and
+« strength », 0.5), so each chained clip does not come out crisper than the one it continues (faces aging, detail
+building up). Sent with ComfyUI's ManualSigmas, nothing to install. No effect with the latent upscale or another
+scheduler (the window says so). Each take records it (its plan window, the video information). Formula of « H3
+Sigmas Tail » (ComfyUI-H3-Motion-Context).
+
+## End buffer — Geiru drop (optional, per branch, 0.56)
+
+In the **settings…** window of the branch (Generation), « End buffer (Geiru drop) »: each clip is generated 17
+frames longer than planned, the last one too (clips can be added after it later). The clip after it continues from
+the end of the planned part, not from the very last frames generated (often the least stable): Encore sends it a
+copy of the take's latent cut back to the planned frames (video and audio steps of that length, so the sound keeps
+its place). About 8 % more generation time; neither the timeline nor the plan change; a take made without it is never
+cut, even once the setting is on. Not applied to a clip that edits a video (it follows the source). Off by default; a
+new branch takes the setting of the one it comes from.
+
+In free mode (0.58) the buffer is **silent**: the model makes up the sound, and would spread its lines over the
+longer clip, their end then cut by the edit. Encore replaces the target's sound by a silence encoded by H3's audio
+VAE and keeps the buffer's sound so (a mask on the sound: the context kept as before, the planned part generated, a
+2-frame fade, the buffer kept): the lines end within the planned part. Free mode with the latent upscale: no buffer
+yet (a note says so). In a music video nothing changes (the song is the sound).
+
+The take's file keeps everything ComfyUI made: the **long version** (the context, the end of the clip it continues,
+made again; the planned part; the buffer). Thumbnails, the large viewer and the comparison show the **short
+version**, what goes into the assembled video. The viewer's **Long version** button shows the whole file, its parts
+marked on its bar (context and buffer hatched, the crossfade part when there is one). The assembly takes the planned
+part only, as before.
 
 ## Latent upscale (optional, per branch)
 

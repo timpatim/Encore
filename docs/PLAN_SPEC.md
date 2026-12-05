@@ -107,6 +107,7 @@ produces a warning.
 | `name` | | The subject. |
 | `keep` | `identical` | How closely the clip follows the subject's pictures: `identical` (H3: `fully_preserved`), `partial` (`partially_preserved`), `attribute` (`attribute_transfer`: only what the definition names), `loose` (`weak_reference`). |
 | `voice_keep` | `timbre` | How closely the voice follows its sample: `exact` (`fully_copy`), `partial` (`partially_copy`), `timbre` (`reference`), `loose` (`weak_reference`). |
+| `voice_use` | `auto` | Encore 0.62.4, optional: when the subject's voice goes with this clip. `auto`: only if it speaks there (it says a line `<d>…</d>` of the summary or description, is written `@name (S)` in the clip's texts, or a `dialogue` line is its own; a clip with `prompt_override` keeps all its voices); `always`: even without a line (a laugh, a shout); `never`: no sample, H3 picks a voice. H3 takes at most 3 voices per clip. An older Encore ignores the key (a warning). |
 | `note` | | This clip only: added to the subject's definition (`in this clip: wears a cap`) and given as the reason of its retention. |
 
 ### 3.3 Anchors

@@ -24,10 +24,12 @@ UNIT = [
     [sys.executable, "unit/parity_test.py"],
     [sys.executable, "unit/latents_test.py"],
     [sys.executable, "unit/cuts_test.py"],
+    ["node", "unit/retouch_test.js"],
+    [sys.executable, "unit/sigmas_test.py"],
 ]
 # order matters: v21*, v22 and v23 reuse the projects made by v20 and v20b; *_ui_test reuse the one of the test before
 E2E = ["v20_test", "v20b_test", "v21_test", "v21b_test", "v22_test", "v23_test", "leaf_test", "infos_test", "upscale_test",
-       "queue_ui_test", "a1_api_test", "a1_ui_test", "a2_api_test", "a2_ui_test", "a3_api_test", "a3_ui_test", "b1_api_test", "b2_ui_test", "c1_ui_test", "d1_api_test", "d2_ui_test", "e1_ui_test", "f1_api_test", "f1_ui_test", "g1_setup_test", "v25_test", "v25_ui_test", "v28_test", "v29_test", "v30_test", "v31_test", "v34_test", "v35_test", "v36_test", "v37_test", "v38_test", "v40_test"]
+       "queue_ui_test", "a1_api_test", "a1_ui_test", "a2_api_test", "a2_ui_test", "a3_api_test", "a3_ui_test", "b1_api_test", "b2_ui_test", "c1_ui_test", "d1_api_test", "d2_ui_test", "e1_ui_test", "f1_api_test", "f1_ui_test", "g1_setup_test", "g2_notify_test", "h1_ui_test", "i1_retouch_test", "j1_log_test", "k1_short_video_test", "l1_consistency_test", "m1_scene_test", "n1_subjects_test", "o1_gaps_test", "p1_sigma_tail_test", "q1_view_test", "r1_scene_links_test", "s1_vsr_test", "t1_compare_test", "u1_geiru_test", "w1_queue_test", "x1_master_next_test", "y1_copies_test", "y2_faces_test", "z1_keep_media_test", "v25_test", "v25_ui_test", "v28_test", "v29_test", "v30_test", "v31_test", "v34_test", "v35_test", "v36_test", "v37_test", "v38_test", "v40_test"]
 BAD = re.compile(r"^FAIL|Traceback \(most recent call last\)|ERRORS: \[[^\]]|^errors \[[^\]]|^\s*\d+/\d+ passed", re.M)
 
 

@@ -30,10 +30,9 @@
             const byClip = {};
             for (const [i, id] of plan.takes || []) if (id !== takeId) (byClip[i] = byClip[i] || []).push(short(id));
             const others = Object.entries(byClip).map(([i, ids]) => _t("trash.clip_takes", { index: i, takes: ids.join(", ") }));
-            const bases = Object.entries(plan.bases || {}).map(([name, k]) => k ? _t("trash.base_kept", { name, k }) : _t("trash.base_none", { name }));
             const msg = [_t("trash.delete_take", { index, take: short(takeId) }),
                 others.length ? _t("trash.with") + "\n• " + others.join("\n• ") : _t("trash.alone"),
-                bases.length ? bases.join("\n") : null, _t("trash.to_trash")].filter(Boolean).join("\n\n");
+                _t("trash.to_trash")].filter(Boolean).join("\n\n");
             if (!await H3Dialog.confirm(msg)) return;
             await K().saveIfDirty();
             after(await K().post(url, { take: takeId, confirm: true }));
@@ -52,7 +51,7 @@
             K().fill(body,
                 h("p", { class: "hint" }, _t("trash.hint")),
                 entries.length ? entries.map((e) => h("div", { class: "trash-row" },
-                    h("span", { class: "trash-kind" }, e.kind === "branch" ? "⎇" : "▭"),
+                    h("span", { class: "trash-kind" }, e.kind === "branch" ? "⎇" : e.kind === "export" ? "🎞" : e.kind === "upscaled" ? "⤢" : e.kind === "faces" ? "☺" : "▭"),
                     h("div", { class: "trash-what" }, h("b", {}, e.label), h("div", { class: "hint" }, when(e.when)
                         + (e.videos ? " · " + _t("trash.videos", { count: e.videos }) : ""))),
                     h("button", { class: "small primary", onclick: async () => {

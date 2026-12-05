@@ -25,6 +25,7 @@ const H3 = (() => {
     const FILE_KINDS = ["image", "voice", "video"];
     const SUBJECT_KINDS = ["person", "place", "object", "outfit", "style", "action", "pose"];
     const KEEPS = ["identical", "partial", "attribute", "loose"], VOICE_KEEPS = ["exact", "partial", "timbre", "loose"];
+    const VOICE_USES = ["auto", "always", "never"];       // 0.62.4 (core.VOICE_USES)
     const TEXT_KEYS = ["summary", "description", "soundscape", "music"];
     // @name in a text (core.MENTION_RE): letters of any alphabet, digits, '_' and '-', not ending with '-'
     const mentionRe = () => /(?<![\p{L}\p{N}_@])@([\p{L}\p{N}](?:[\p{L}\p{N}_-]*[\p{L}\p{N}_])?)/gu;
@@ -63,6 +64,38 @@ const H3 = (() => {
         for (const d of (clip || {}).dialogue || []) if (d && typeof d.speaker === "string" && d.speaker && !out.includes(d.speaker)) out.push(d.speaker);
         return out;
     }
+    // 0.62.4: the subjects that speak in a clip (core.speakers_of): who says a line <d>…</d> of its description or
+    // summary (core.mark_speakers), who is written @name (S) in its texts, and the speakers of its dialogue
+    const speakerRe = () => /(?<![\p{L}\p{N}_@])@([\p{L}\p{N}](?:[\p{L}\p{N}_-]*[\p{L}\p{N}_])?)(\s*\(S\d*\))?/gu;
+    function speakersOf(clip, names) {
+        const number = new Set(names), dialogue = (clip && clip.dialogue) || [], out = new Set();
+        for (const key of ["description", "summary"]) {
+            const text = String((clip || {})[key] || "");
+            let lastSpeaker = null, lastEnd = -1;
+            for (const m of text.matchAll(/<d>([\s\S]*?)<\/d>/g)) {
+                let cut = 0;
+                for (const b of text.slice(0, m.index).matchAll(/[.!?](?=\s)|\n|<\/d>|\]/g)) cut = b.index + b[0].length;
+                const found = [...text.slice(cut, m.index).matchAll(speakerRe())].filter((x) => number.has(x[1]));
+                const explicit = found.filter((x) => x[2]);
+                let speaker = explicit.length ? explicit[explicit.length - 1][1] : null;
+                if (speaker === null) {
+                    const said = squash(m[1]);
+                    for (const line of dialogue) {
+                        const who = (line || {}).speaker, words = squash(String((line || {}).text || ""));
+                        if (number.has(who) && words && said.includes(words)) { speaker = who; break; }
+                    }
+                }
+                if (speaker === null && found.length) speaker = found[0][1];
+                if (speaker === null && cut === lastEnd) speaker = lastSpeaker;
+                if (speaker) out.add(speaker);
+                lastSpeaker = speaker; lastEnd = m.index + m[0].length;
+            }
+        }
+        for (const key of TEXT_KEYS) for (const m of String((clip || {})[key] || "").matchAll(speakerRe())) if (m[2] && number.has(m[1])) out.add(m[1]);
+        for (const line of dialogue) if (line && number.has(line.speaker)) out.add(line.speaker);
+        return out;
+    }
+    const wantsVoice = (use, talks, byHand) => (use === "never" ? false : use === "always" || talks || !!byHand);
     // the pictures (then anchors) and voices of a clip, in the order the server numbers them (core.compose_clip)
     function clipFiles(plan, clip, index) {
         const { subjects } = definitions(plan, clip);
@@ -72,7 +105,16 @@ const H3 = (() => {
         const a = (clip && clip.anchors) || {};
         const keys = [...(a.keyframes || [])].filter((k) => k && k.file).sort((x, y) => (x.at || 0) - (y.at || 0));
         for (const f of [a.first, ...keys.map((k) => k.file), a.last]) if (f && !pictures.includes(f)) pictures.push(f);
-        if (mode(plan) === "free") for (const n of names) { const v = subjects[n].voice; if (v && !voices.includes(v)) voices.push(v); }
+        if (mode(plan) === "free") {
+            const uses = {};
+            for (const u of (clip && clip.subjects) || []) if (u && typeof u.name === "string") uses[u.name] = u;
+            const byHand = typeof (clip || {}).prompt_override === "string" && clip.prompt_override.trim();
+            const talking = speakersOf(clip || {}, names);
+            for (const n of names) {
+                const v = subjects[n].voice;
+                if (v && !voices.includes(v) && wantsVoice((uses[n] || {}).voice_use || "auto", talking.has(n), byHand)) voices.push(v);
+            }
+        }
         return { subjects: names, pictures, voices };
     }
 
@@ -158,6 +200,18 @@ const H3 = (() => {
             }
         }
         return out;
+    }
+    // 0.53.3: the start or edited segment kept inside a video of `duration` s (previews.fit_segment): an end after the
+    // video back to its last frame, a start at or after that end back to 0. What changed, or null.
+    function fitSegment(plan, duration) {
+        const sv = plan && (plan.start_video || plan.edit_video);
+        if (!sv || !(duration > 0)) return null;
+        const last = Math.floor(duration * FPS + 1e-6) / FPS;
+        const before = [sv.start, sv.end];
+        if (sv.end === undefined || sv.end === null || +sv.end > last + 1e-6) sv.end = Math.round(last * 1e6) / 1e6;
+        if (+(sv.start || 0) >= +sv.end - 1e-6) sv.start = 0;
+        if (sv.start === before[0] && sv.end === before[1]) return null;
+        return { start: sv.start, end: sv.end, duration };
     }
     function startRow(plan) {
         const sv = startVideo(plan);
@@ -256,6 +310,7 @@ const H3 = (() => {
             else if (!named.includes(u.name)) warn(_t("check.subject_not_mentioned", { name: u.name }), n);
             if (!KEEPS.includes(u.keep ?? "identical")) err(_t("check.subject_keep", { name: u.name }), n);
             if (!VOICE_KEEPS.includes(u.voice_keep ?? "timbre")) err(_t("check.subject_voice_keep", { name: u.name }), n);
+            if (!VOICE_USES.includes(u.voice_use ?? "auto")) err(_t("check.subject_voice_use", { name: u.name }), n);
         }
         const a = clip.anchors ?? {};
         const image = (f) => (files[f] || {}).kind === "image";
@@ -477,9 +532,9 @@ const H3 = (() => {
         FPS, MAX_CLIPS, SOFT_MAX_FRAMES, DEFAULT_CONTEXT, DEFAULT_FEATHER, SECTIONS, NAME_RE, MODES,
         CONTINUE_SENTENCE, FREE_CONTINUE_SUFFIX, HIDDEN_LEADIN_FREE, HIDDEN_LEADIN_MUSIC,
         isRun, largestRun, isAvBoundary, avContextValues, mode, timeline, framesLegal, validate,
-        PLAN_VERSION, startVideo, startRow, finalStart, songOffset, pyRound, editVideo, editSlice, editCuts, EDIT_MAX_FRAMES, editClipCount,
-        contextOf, squash, mentions, mentionRe, definitions, clipSubjects, clipFiles, instructionOf,
-        FILE_KINDS, SUBJECT_KINDS, KEEPS, VOICE_KEEPS, TEXT_KEYS, SUBJECT_NAME_RE, MAX_REFS, MAX_VOICES, MAX_REF_FILES,
+        PLAN_VERSION, startVideo, startRow, fitSegment, finalStart, songOffset, pyRound, editVideo, editSlice, editCuts, EDIT_MAX_FRAMES, editClipCount,
+        contextOf, squash, mentions, mentionRe, definitions, clipSubjects, clipFiles, speakersOf, instructionOf,
+        FILE_KINDS, SUBJECT_KINDS, KEEPS, VOICE_KEEPS, VOICE_USES, TEXT_KEYS, SUBJECT_NAME_RE, MAX_REFS, MAX_VOICES, MAX_REF_FILES,
         takeBranch, usablePrefix,
     };
 })();

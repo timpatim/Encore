@@ -118,7 +118,7 @@ Encore lui-même n'utilise que la bibliothèque standard de Python : rien à ins
    clip du plan maître ; cliquer la première pour la générer, ou **▶▶ compléter** pour mettre toute la
    ligne en file. **↻ nouvelle prise…** et **+ clip suivant…** en font des variantes. Cliquer une prise
    pour la choisir.
-8. Survoler la dernière prise : **▶ assembler 1–k** fait la vidéo ; elle apparaît dans le volet
+8. Survoler la dernière prise : **▶ assembler 1–k** fait la vidéo (après un trou, une portion : « 5–6 », 0.53.9) ; elle apparaît dans le volet
    **▶ Vidéos**.
 
 La suite de cette page est le guide complet.
@@ -188,6 +188,13 @@ La fenêtre de console doit rester ouverte pendant l'utilisation ; Ctrl+C l'arr�
 parent) : au premier lancement, Encore reprend `config.json`, `defaults.json` et la file
 (`queue.json`). Les projets ne bougent pas.
 
+**Journal d'erreurs (0.53.1).** Encore écrit dans `logs\encore.log`, à côté de `config.json`, ce qu'il faut pour
+retrouver une erreur après coup : les générations et assemblages qui échouent (projet, branche, clip, prise, et
+l'erreur complète renvoyée par ComfyUI : nœud, message, trace), les prises qui n'ont pas pu être récupérées, les
+erreurs internes du serveur, la connexion à ComfyUI (ouverte, perdue, générations reprises au démarrage), les
+générations retirées ou annulées. Cinq fichiers de 1 Mo au plus. **Installation… → Voir le journal…** en montre la
+fin, avec Télécharger et Copier.
+
 ## Premier lancement : l'écran « Bienvenue dans Encore »
 
 Encore ne va pas plus loin tant que ComfyUI n'a pas tout ce qu'il faut. L'écran se rouvre plus
@@ -247,6 +254,45 @@ rouge « ComfyUI injoignable ». Un clic : adresse, version, depuis quand, « R�
 générations lancées pendant une coupure attendent dans la file. Au retour de ComfyUI (après un
 redémarrage), Encore relit les listes de nœuds et de modèles.
 
+## File d'attente sur le téléphone (réseau local, 0.57)
+
+Écran d'accueil, « File d'attente sur le téléphone » : **Page mobile sur le réseau local**. Encore écoute alors aussi
+sur un autre port (8263 par défaut) du réseau local, pour une seule page : la file (en cours avec l'aperçu en direct,
+en attente, terminées avec leurs miniatures), à jour toutes les 2 secondes ; un tap sur une prise terminée la lit en
+plein écran (version courte, **Version longue** à la demande), un tap sur l'aperçu l'agrandit. 0.62.6 : **ⓘ** sur
+chaque ligne (et dans le lecteur) montre les infos de génération : clip, prise, graine, taille, durée, date et temps de
+génération, le **prompt envoyé à H3** (ou qui va l'être, pour une génération en cours ou en attente ; bouton Copier),
+quelle image est `<Picture N>` et quelle voix `<Audio N>`, le modèle, les LoRA, les étapes et l'upscale ; pour un VSR
+ou un affinage de visages, ceux de la prise d'origine plus ses propres réglages (facteur ; forces de chaque visage).
+L'écran d'accueil donne
+l'adresse à taper sur le téléphone (même wifi). Lecture seule : la page ne change rien, et l'API d'Encore reste sur
+ce PC. Sans code : tout appareil du réseau local peut voir la file et les vidéos terminées. Windows peut demander
+d'autoriser Encore dans son pare-feu la première fois. Désactivée par défaut.
+
+## Notifications sur le téléphone
+
+Encore peut envoyer une notification sur le téléphone à la fin de chaque génération et de chaque
+assemblage, et à chaque erreur, par [ntfy](https://ntfy.sh) (gratuit, sans compte). Sur l'écran **☰ Projets**,
+section « Notifications sur le téléphone » : cocher la case, indiquer le
+serveur (ntfy.sh par défaut, ou un serveur à soi, avec son jeton s'il est protégé) et un sujet, puis
+« Envoyer un test ». Dans l'application ntfy (Android, iOS), s'abonner au même sujet sur le même serveur.
+
+- **Ce qui est dit** : « ▶ Clip 3 démarré » quand une génération démarre alors que rien ne tournait ;
+  « ✓ Clip 3 terminé » (projet, branche, prise, durée), dans la même notification que le début de la
+  génération suivante (« ✓ Clip 3 terminé · ▶ Clip 4 démarré ») quand il y en a une ; « Assemblage
+  terminé » (nom, nombre de clips, durée) ; « Erreur : clip 3 » (le message, priorité haute ; les
+  générations qui l'attendaient et sont annulées y sont comptées, sans notification à elles).
+- **« 📊 État »** : le bouton d'une notification qui annonce un démarrage. Un appui demande son état à
+  Encore : il répond avec la génération en cours (projet, branche, clip, étape, %, temps restant) et la
+  file (combien attendent, les trois prochaines). Le bouton envoie « etat » sur le sujet des commandes
+  (votre sujet + `-cmd`, rappelé dans les réglages), qu'Encore écoute par une connexion sortante : rien
+  n'est ouvert sur le PC, ça marche hors de chez soi. Envoyer « etat » à la main sur ce sujet fait pareil.
+- **Chaque notification donne l'état de la file** : « File : 2 en attente, 1 en cours » ou « File : vide ».
+- **Jamais d'image.** Sur ntfy.sh, qui connaît le sujet peut lire les notifications : choisissez un nom
+  difficile à deviner (🎲 en tire un).
+- Le PC doit pouvoir joindre le serveur. Sinon, la génération continue quand même ; les réglages
+  montrent la dernière erreur.
+
 ## Un projet
 
 ```text
@@ -257,10 +303,11 @@ redémarrage), Encore relit les listes de nœuds et de modèles.
   refs\voices\      voix importées
   refs\songs\       chansons importées
   refs\videos\      vidéos importées (vidéo de départ ou éditée)
-  takes\clip_NNN\  prises : latent (.pt), signature (.json), aperçu (.mp4)
+  takes\clip_NNN\  prises : latent (.safetensors), signature (.json), aperçu (.mp4)
   selection.json    la brindille sélectionnée (prise choisie des clips 1 à k, chacune continuant la précédente)
   jobs.json         générations en attente (présent seulement pendant qu'il y en a)
   exports\          vidéos assemblées (.mp4) et leur fiche (.json)
+  retouche\         images à retoucher d'une vidéo éditée (un dossier et un zip par extraction)
   trash\            ce qui a été supprimé, jusqu'à sa restauration ou son effacement (Corbeille…)
   store\            (réservé)
 ```
@@ -272,7 +319,11 @@ redémarrage), Encore relit les listes de nœuds et de modèles.
 - **Importer un plan…** (sur l'écran du plan maître d'une branche) : le fichier remplace le plan maître
   d'une branche qui n'a encore aucune prise ; grisé dès qu'elle en a (créer une nouvelle branche « à
   partir d'un fichier de plan »). Les graines du fichier sont ignorées. Tant que le projet n'a aucune
-  prise, le mode, la vidéo et le contexte du plan deviennent ceux du projet.
+  prise, le mode, la vidéo et le contexte du plan deviennent ceux du projet. 0.62.5 : la case « Garder les
+  images et voix des sujets de même nom » (cochée par défaut) garde les médias de l'ancien plan : un sujet du
+  même nom reprend ses images et sa voix (avec leurs fichiers), un autre fichier de même étiquette et de même
+  type (décor, ancre) son fichier réel ; descriptions et clips viennent du nouveau plan. Décochée, le fichier
+  tel quel.
 - **Ressources…** : importe des images, voix, chansons et vidéos (copiées dans `refs\`), par ses boutons
   ou en déposant des fichiers de l'ordinateur (un fichier audio va dans la section où on le dépose, sinon
   Encore demande voix ou chanson) ; on peut aussi déposer des fichiers sur « Fichiers du projet » dans la
@@ -309,12 +360,15 @@ Les boutons du projet (Ressources, Corbeille, Vidéos assemblées, Réglages du 
 du dessus :
 
 - **plan maître…** (en-tête de branche) : le patron de départ de la branche ; sa ligne du plan maître le
-  suit. **Dès que la branche a une prise** (ou une génération en attente), **il est figé** : ses clips
-  sont en lecture seule (🔒, avec la prise de la ligne du plan maître qui les a faits), comme ses sujets
-  (🔒 dans la bibliothèque : leur fenêtre les montre sans « Enregistrer »), avec les fichiers qu'ils
-  utilisent. On peut encore ajouter des clips à la fin (libres tant que la ligne ne les a pas générés) et
-  de nouveaux sujets pour eux. Pour changer le reste, dupliquer la branche (sans ses clips : le plan
-  maître de la copie est libre).
+  suit. **Les clips lancés sur la ligne** (une prise, ou une génération en file ou en cours) **sont figés** :
+  en lecture seule (🔒, avec la prise qui les a faits). Les autres restent modifiables (0.53.6) ; avant le
+  dernier clip lancé, rien ne s'insère, ne se supprime ni ne se déplace, et dans un clip musical ou une vidéo
+  éditée leur durée et leur lien restent (les clips lancés gardent leur moment). **Un sujet se fige dès
+  qu'une génération de la branche l'utilise** (0.53.8 ; 🔒 dans la bibliothèque : sa fenêtre le montre sans
+  « Enregistrer »), avec les fichiers qu'il utilise ; les autres restent modifiables, et on peut en ajouter. Pour changer
+  le reste, dupliquer la branche (sans ses clips : le plan maître de la copie est libre).
+  Un clip qui démarre une scène (✂) se génère à tout moment, avant les clips d'avant : sa case de la ligne
+  est active dès le début. Un clip qui continue (↪) attend la prise du clip juste avant.
 - **Plan de la sélection…** (barre de sélection, au-dessus du graphe) : le plan de la brindille
   sélectionnée. Les clips déjà générés y portent 🔒 et sont en lecture seule (leur prompt est celui
   avec lequel la prise a été faite) ; on peut ajouter, modifier ou retirer des clips après eux. Les
@@ -371,9 +425,11 @@ nom, sa note et son rôle sont gardés, et les clips qui l'utilisent restent jus
   correspond. Les locuteurs sont numérotés S1, S2… dans l'ordre où ils parlent ; n'écrire `@nom (S)` que
   pour choisir un autre locuteur.
 - **Sujets du clip** : les sujets que ses textes nomment, chacun avec la fidélité à ses images
-  (identique, partiel, seulement l'attribut, vague inspiration), la fidélité à sa voix, et une note pour
-  ce clip seulement (« porte une casquette »). Un compteur montre les images, voix et fichiers utilisés
-  par rapport aux limites de H3 (9 images, 3 voix, 12 fichiers).
+  (identique, partiel, seulement l'attribut, vague inspiration), la fidélité à sa voix, quand sa voix est
+  jointe au clip (0.62.4 : « voix s'il parle » par défaut — seulement s'il y dit une réplique —, « voix
+  toujours », « sans voix »), et une note pour ce clip seulement (« porte une casquette »). Un compteur montre
+  les images, voix et fichiers utilisés par rapport aux limites de H3 (9 images, 3 voix, 12 fichiers) : un
+  personnage muet dans une scène peuplée ne coûte pas de voix.
 
 **L'onglet « Prompt H3 »** montre ce que recevra MiniMax H3, composé par Encore à partir des champs :
 sujets numérotés `<Subject N>` dans l'ordre où ils apparaissent, images `<Picture N>`, voix
@@ -426,40 +482,47 @@ sont figés** : grisés dans les fenêtres, avec une infobulle qui dit pourquoi.
 dupliquer la branche. LoRA, upscale et taille des références restent toujours modifiables. Les prises
 gardent les sujets et fichiers avec lesquels elles ont été faites.
 
-- Un nouveau projet a « Branche 1 », avec un plan maître vide. **+ nouvelle branche** ouvre une
-  fenêtre :
+- Un nouveau projet a « Branche 1 », avec un plan maître vide. **+ nouvelle branche** (dans la barre
+  au-dessus du graphe, toujours visible) ouvre une fenêtre ; une fois la branche créée, la vue défile
+  jusqu'à elle :
   - **Vide** : réglages et plan maître de la dernière branche créée ;
-  - **À partir d'un fichier de plan…** : son plan maître est le fichier.
+  - **À partir d'un fichier de plan…** : son plan maître est le fichier ; 0.62.5 : avec la même case,
+    cochée par défaut, il garde les médias des sujets et fichiers de même nom de la branche sélectionnée.
 - **dupliquer** (en-tête de branche) : une nouvelle branche avec ses réglages et son plan maître, **sans
   clips** (son plan maître redevient modifiable jusqu'à sa première prise), ou **avec des clips de la
   sélection** : la fenêtre montre la sélection en petites vignettes, scène par scène (✂ entre elles). Les
   clips repris forment des **portions**, chacune depuis le début d'une scène : un clic sur un clip le reprend
   avec sa scène depuis son début, un clic sur un clip repris le laisse libre avec la suite de sa scène (un clip
   qui en continue un autre n'est jamais repris sans lui). Pour 1→2→3 | 4→5→6 | 7→8→9 : 1→2→3 et 7→8→9, ou
-  1→2, 4→5 et 7→8, ou 1, 4→5 et 7. Ils sont repris par référence (aucun fichier copié), estompés dans la
-  nouvelle bande (« ⇡ Branche 1 »), et sa ligne du plan maître fait les clips laissés libres : une case vide
-  pour chacun, les clips repris après elle s'y accrochent. Les clips laissés libres partent du plan de la
-  sélection et restent modifiables dans le plan maître (jusqu'à ce que la ligne du plan maître les fige) ; leur
-  durée et leur lien sont verrouillés, dans le plan maître et dans le panneau de lancement, pour que les
-  portions d'après restent à leur moment de la chanson ; un clip repris après un clip laissé libre attend
-  celui-ci (ses ↻ et + sont grisés). Son plan maître est le
-  plan de cette sélection, avec ses sujets ; les clips repris gardent les sujets et fichiers avec
-  lesquels ils ont été faits ; ↻ nouvelle prise… et + clip suivant… fonctionnent sur eux, la nouvelle prise
-  étant une variante de la branche dupliquée (la branche d'origine ne change pas). Une branche dont des
-  prises sont reprises par une autre ne se supprime pas avant elle.
+  1→2, 4→5 et 7→8, ou 1, 4→5 et 7. 0.60 : chaque clip repris est **copié** : une nouvelle prise de la
+  nouvelle branche, sur sa ligne du plan maître, avec ses propres fichiers (vidéo, latent, versions agrandies)
+  et ses propres liens (une copie continue la copie du clip d'avant ; un début de scène ne continue rien). La
+  nouvelle branche est entièrement indépendante : supprimer une prise ou toute la branche d'origine ne la
+  touche pas. Une copie porte un badge **⧉** : le survoler allume la prise d'origine, cliquer dessus déplie la
+  branche d'origine, y amène la vue et fait clignoter la prise (bulle « Copiée de « Branche 1 » — cliquer pour
+  y aller », ou « Copiée d'une prise supprimée »). Sa ligne du plan maître fait les clips laissés libres : une
+  case vide pour chacun. Ils partent du plan de la sélection et restent modifiables dans le plan maître
+  (jusqu'à ce que la ligne du plan maître les fige) ; dans un clip musical ou une vidéo retouchée leur durée
+  reste, pour que les portions d'après restent à leur moment de la chanson. Son plan maître est le plan de
+  cette sélection, avec ses sujets ; les copies gardent les sujets et fichiers avec lesquels elles ont été
+  faites (les sujets du plan maître restent modifiables jusqu'à la première prise propre de la branche) ;
+  ↻ nouvelle prise… et + clip suivant… fonctionnent sur elles comme sur toute prise.
   Créer une branche ne lance aucune génération.
 - Chaque branche est une bande horizontale (un arbre), avec à gauche sa couleur, son nom (un champ :
   taper le nouveau nom, Entrée ou un clic ailleurs l'enregistre, Échap remet l'ancien), sa taille et sa
   chanson.
 - **supprimer** (en-tête de la branche, impossible pendant une génération de la branche) : met ses prises,
-  ses plans et ses vidéos assemblées à la corbeille, après une alerte qui les compte. Les prises qu'une
-  autre branche reprend restent (montrées dans cette branche). Un numéro de branche ne resert jamais.
-- **🗑** (au survol d'une prise) : la supprime avec toutes les prises faites après elle, dans toutes les
-  branches ; la confirmation les liste par clip et dit ce que garde une branche qui la reprenait. Refusé
-  tant qu'une génération en file ou en cours a besoin de l'une d'elles.
+  ses plans et ses vidéos assemblées à la corbeille, après une alerte qui les compte (les copies dans
+  une autre branche restent). Un numéro de branche ne resert jamais.
+- **🗑** (au survol d'une prise) : la supprime avec toutes les prises qui la continuent ; une nouvelle
+  scène faite après elle reste, seule (0.54.2). La confirmation les liste par clip. Ses copies dans une autre
+  branche restent. Refusé tant qu'une génération en file ou
+  en cours continue l'une d'elles.
+- **🗑 sur une vidéo assemblée** (panneau des vidéos à droite, et fenêtre « Vidéos assemblées… ») : la met à
+  la corbeille avec sa fiche, après confirmation ; les prises qui la composent restent.
 - **Corbeille…** (barre du projet) : ce qui a été supprimé y attend. **Restaurer** remet un élément en
-  entier (une prise avec sa suite, une branche avec ses prises, son plan maître et ses vidéos, les clips
-  que d'autres branches reprenaient) ; **Effacer** ou **Vider la corbeille** supprime les fichiers pour de
+  entier (une prise avec sa suite, une branche avec ses prises, son plan maître et ses vidéos, une vidéo
+  assemblée, les clips que d'autres branches reprenaient) ; **Effacer** ou **Vider la corbeille** supprime les fichiers pour de
   bon.
 - **Les cases de la ligne du plan maître** : la première case vide (▶) ouvre le panneau de lancement de ce
   clip du plan maître, en lecture seule (graine, LoRA et upscale se règlent) ; les suivantes l'attendent.
@@ -467,7 +530,8 @@ gardent les sujets et fichiers avec lesquels elles ont été faites.
   dans la case en pointillés à sa droite, toujours présente, même après la fin du plan) : ouvre le
   panneau de lancement du clip suivant après cette prise, pré-rempli avec le clip suivant du plan de la
   sélection, sinon du plan maître, sinon une copie du clip précédent (textes, durée, sujets,
-  répliques), qui le continue (↪).
+  répliques), qui le continue (↪). Dans ce dernier cas (0.59), le clip lancé, avec ses retouches,
+  devient le clip suivant du plan maître, et la ligne du plan maître affiche sa case vide.
 - **↻ nouvelle prise…** (flèche orange sur une prise, aussi sur une génération encore en file ou en
   cours) : ouvre le panneau de lancement d'une nouvelle
   prise du même clip, après la même prise du clip précédent (sur le clip 1 : à partir du plan maître).
@@ -475,13 +539,17 @@ gardent les sujets et fichiers avec lesquels elles ont été faites.
 - **▶▶ compléter (en-tête de branche)** : remplit les cases vides de la ligne du plan maître de la
   branche, dans l'ordre. **▶▶ compléter la sélection** (barre de sélection) : génère la suite du plan de
   la brindille sélectionnée, après sa dernière prise (la sélection qui finit la ligne du plan maître,
-  c'est la ligne du plan maître). Leur infobulle dit ce qu'ils feront (« générer les clips 5 à 16 »,
+  c'est la ligne du plan maître ; 0.53.9 : les clips d'un trou d'abord, voir plus bas). Leur infobulle dit ce qu'ils feront (« générer les clips 5 à 16 »,
   « ligne du plan maître complète ») ; un récapitulatif
   (clips, durée estimée) demande confirmation, avec la case « assembler à la fin » (cochée par
   défaut). Graines aléatoires, réglages de la branche. Les générations de la branche déjà en file ou en
   cours ne le bloquent pas : la brindille passe par elles et la suite est mise en file après.
 - **▶ assembler 1–k** existe aussi au survol d'une prise encore en file : l'assemblage est planifié
   et partira dès que cette génération (et celles dont elle dépend) seront finies.
+- **Sélection à trous** (0.53.9) : une nouvelle scène générée avant les clips d'avant laisse un trou
+  (« 1 → 2 ⋯ 5 → 6 »). La sélection, son plan (les clips du trou viennent du plan maître), la copie d'une branche
+  (le trou reste libre) et ▶▶ (qui génère d'abord le trou) en tiennent compte. « assembler » sur un clip après un
+  trou assemble sa portion : « ▶ assembler 5–6 ».
 - **La sélection** (clic sur une prise) est une brindille : la prise cliquée et celles qu'elle
   continue, jusqu'au clip 1. Les prises d'après qui la continuent toujours restent sélectionnées. La
   barre de sélection au-dessus du graphe la nomme et ouvre son plan. Choisir une prise d'une autre
@@ -514,6 +582,12 @@ gardent les sujets et fichiers avec lesquels elles ont été faites.
 
 Taper une autre graine dans le champ graine d'une prise + Entrée lance tout de suite une nouvelle prise
 de ce clip, avec cette graine et les mêmes réglages.
+
+### L'en-tête de branche reste visible
+
+Quand la vue descend dans une branche haute, son en-tête reste en haut à gauche de la vue tant que la
+branche y est ; l'en-tête de la branche suivante le pousse vers le haut en arrivant. L'en-tête affiché est
+toujours celui de la branche dont les prises sont en haut de la vue. Un en-tête ne sort jamais de sa bande.
 
 ### Replier une branche
 
@@ -569,11 +643,39 @@ numérote). Dans **Réglages du projet**, choisir la vidéo « Éditer une vidé
    parts égales qui s'enchaînent (« clips d'au plus 10,1 s » par défaut). Les coupures tombent sur la
    grille où un clip peut finir ; on les déplace ensuite comme n'importe quel clip. Encore demande
    avant de remplacer les clips du plan.
-4. Chaque clip reçoit des textes qui gardent le cadrage, les mouvements et le rythme de `<Video 1>`.
-   On écrit l'édition une fois dans **✎ Consigne commune**, la première entrée de la liste des clips
+4. Chaque clip reçoit des textes de départ : `[Shot 1] Everything the edit does not change stays as in
+   <Video 1>.` H3 reprend de lui-même le cadrage et les mouvements de `<Video 1>` ; les textes n'ont pas à
+   demander de le recopier (une demande de fidélité image par image le pousse aussi à garder ce qu'on veut
+   remplacer, un personnage par exemple). On écrit l'édition une fois dans **✎ Consigne commune**, la première entrée de la liste des clips
    (aussi accessible depuis les réglages) : nommer les sujets avec `@` (« the man is replaced by
    @hero ») ; elle ouvre le résumé de chaque clip édité, que son propre résumé peut compléter (« the
    man also wears a red scarf »). L'entrée dit quels clips l'utilisent et quels sujets elle nomme.
+   Chaque clip édité la rappelle en tête, en lecture seule, avec un bouton pour la modifier. Dans un
+   clip édité : **Summary** = ce que ce clip change en plus de la consigne commune (souvent vide) ;
+   **Shots** = ce que montre la vidéo résultat, plan par plan, la transformation déjà faite
+   (le personnage remplacé, le nouveau style), sans demander de recopier l'original.
+
+**Le segment reste dans la vidéo (0.53.3).** Une fin de segment après la fin de la vidéo est ramenée à sa
+dernière image (une vidéo de 5 s avec le segment de 0 à 10 s proposé par défaut, par exemple), avec la mention
+« Segment ramené à la durée de la vidéo » ; « Découper sur les plans » ne découpe jamais au-delà. Après le découpage, le segment finit où finit le dernier
+clip (les longueurs de clip de H3 ne couvrent pas toujours tout le segment ; les réglages disent ce qui reste), et
+les clips placés après le segment ne sont gardés que si on coche « garder les clips après le segment ».
+
+**Images à retoucher (0.53).** H3 tient mieux une édition difficile (un personnage remplacé, un style qui
+dérive) quand certaines images du résultat sont fixées. Le bouton **Images à retoucher…**, dans la consigne
+commune et en tête de chaque clip édité, ouvre une fenêtre en deux temps :
+
+1. **Extraire** : on choisit les clips et les instants (par défaut la dernière image de chaque clip et la
+   première de chaque scène ; en option une image toutes les N secondes dans les plans longs). Encore
+   découpe avec ffmpeg les images exactes de la vidéo d'origine, à la taille de la branche et cadrées comme
+   H3 les reçoit, dans un dossier du projet (`retouche\<branche>_<date>\`, son chemin s'affiche) et dans un
+   zip à télécharger.
+2. **Redonner** : on les retouche dans un éditeur d'images, en gardant leurs noms (un texte après est
+   permis : `clip03_fin_v2.png`), puis on les dépose dans la fenêtre. Chaque fichier devient une ancre de son
+   clip : `clip03_debut` → première image, `clip03_fin` → dernière image, `clip03_04.500s` → image clé à
+   4,500 s. Un récapitulatif dit ce qui sera placé, ce qui remplace une ancre déjà là, et ce qui est refusé
+   avec la raison : nom non reconnu, clip déjà généré ou figé, première image d'un clip qui continue le
+   précédent, plus de 9 images pour le clip (chaque ancre prend une des 9 images de H3).
 
 **Continuer après le segment.** Les clips qui finissent avant la fin du segment éditent la vidéo (🎞 dans
 la liste et sur la frise, qui montre la fin du segment) ; les suivants la continuent comme n'importe quel
@@ -591,6 +693,13 @@ pas dans un même plan.
 Encore garde sa propre file, commune à tous les projets, et n'envoie à ComfyUI qu'un travail à la
 fois. Chaque génération ou assemblage est figé au moment du clic (plan, réglages, références, graine,
 upscale) et envoyé quand vient son tour. La file survit à un redémarrage d'Encore.
+
+- **Terminées** (0.57) : sous « En cours » et « En attente », ce qui s'est terminé depuis le démarrage d'Encore, la
+  plus récente en haut : terminée ✓, erreur ✗ (avec son message), annulée ⊘ ; clips, assemblages et agrandissements.
+  Une miniature pour une prise (sa partie qui va au montage) et une vidéo assemblée ; l'aperçu du sampling sur le clip
+  en cours. Un double-clic agrandit : une prise du projet ouvert ouvre sa fenêtre (versions courte et longue), une
+  autre vidéo son lecteur, l'aperçu suit la génération. **Vider les terminées** vide la liste (les prises et vidéos
+  restent) ; elle est vide aussi après un redémarrage (200 lignes au plus).
 
 - Groupes : un travail et ceux qui le continuent (« + clip suivant… » ou ↻ lancés sur un travail
   en attente). Leur ordre est fixe ; on déplace le groupe entier (glisser sa poignée ≡ : une ligne montre où il arrive et la liste défile à ses bords ; ou ⤒ ↑ ↓ ⤓).
@@ -623,6 +732,94 @@ upscale) et envoyé quand vient son tour. La file survit à un redémarrage d'En
   deviennent un minimum (« début dans … ou plus »). Annuler et « Pause maintenant » ne touchent que
   les travaux d'Encore : l'interruption désigne le travail d'Encore (les versions récentes de
   ComfyUI n'interrompent rien d'autre).
+
+## Comparer une prise éditée avec l'origine (0.55.1)
+
+Double-clic sur une prise d'un clip qui édite une vidéo : la grande fenêtre propose **Éditée**, **Côte à côte**
+(origine à gauche) et **Rideau** (une barre à glisser, l'origine à sa gauche). Le passage d'origine est celui de la
+prise, amorce comprise, préparé une fois à sa taille et à son cadrage ; il suit la vidéo éditée, sans son.
+
+## Agrandir avec RelayVSR (×2 / ×4, 0.55)
+
+**⤢** au survol d'une prise, ou sur une vidéo assemblée (panneau des vidéos, fenêtre « Vidéos assemblées… »),
+ouvre une fenêtre qui propose ×2 (le défaut) ou ×4 — chacun seulement si ses deux fichiers sont dans ComfyUI (écran
+Installation : « RelayVSR »). Une prise est agrandie entière (son compris) et garde le résultat sur sa carte (badge,
+lecture, téléchargement, corbeille) ; une vidéo assemblée voit ses prises agrandies (celles qui ne le sont pas
+encore) puis est refaite à l'identique à la nouvelle taille, rangée sous l'originale. Les prises agrandies sont
+dans le dossier `upscaled/` du projet et resservent. Environ 6 s de calcul par seconde de vidéo en ×2, 23 s en ×4.
+
+## Affiner les visages lointains (☺, facultatif, 0.61)
+
+MiniMax H3 rend mal un visage qui occupe une petite part de l'image (loin de la caméra) : c'est la taille de la tête
+dans le cadre qui compte, pas la résolution, donc aucun agrandisseur ne le corrige. **☺** au survol d'une prise ouvre
+une fenêtre qui la montre : choisir un moment avec le curseur et **cliquer sur chaque visage à affiner** (une pastille
+numérotée ; 6 au plus), donner à chacun une force maximale (0,90 par défaut), puis « Affiner ». Une tâche dans la
+file : une courte analyse (chaque visage suivi, la taille de sa fenêtre de recadrage mesurée sur chaque image, sans
+H3), puis une passe par visage, enchaînées :
+- le visage le plus proche du clic est trouvé sur cette image et suivi dans toute la prise (sa propre identité le
+  garde, même après une coupe), puis recadré sur une toile de 512 × 512 où il est grand ;
+- H3 le refait en 4 pas avec le prompt, les images et les modèles de la prise (les références à la taille du réglage
+  de la prise), le son de la prise gardé tel quel pour que les lèvres le suivent toujours ; 0.62 : la force suit la
+  taille du visage, image par image, par le masque fractionnaire de MultiRef (rien n'est modifié dans ComfyUI) : la
+  force choisie tant que la fenêtre est agrandie 2 fois ou plus sur la toile (un petit visage), jusqu'à 0,30 quand
+  elle n'est plus agrandie ;
+- il est recollé dans la prise ; seuls les visages changent : Encore garde partout ailleurs les pixels de la prise
+  (0.61.1 : ComfyUI rend le masque de ce qu'il a collé, Encore mélange en YUV, pas d'écart de couleur aux raccords) ;
+  0.62 : un visage plus grand que la toile (sa fenêtre réduite, du détail perdu) n'est pas recollé : il reste
+  l'original, ce qui évite aussi que les visages proches dérivent aux raccords avec le clip suivant.
+- 0.62.1 : à l'assemblage, au raccord avec un clip qui le continue, les visages sont fondus sur les dernières images
+  avant le raccord (les mêmes instants : le clip suivant commence par une copie de la fin de celui-ci) ; réglage
+  « Fondu aux raccords » (8 images, 0 = aucun).
+- 0.62.2 : la zone recollée est le cadre du visage (du front au menton) agrandi d'une marge de chaque côté, « Marge
+  autour du visage » dans les réglages (80 pixels de la toile par défaut, proportionnelle au visage) : à augmenter si
+  des cheveux ou contours d'origine dépassent du visage refait.
+- 0.62.3 : chaque visage a aussi une force « de près » (0,30 par défaut, 0,10 à 0,99, jamais au-dessus de sa force
+  max), appliquée quand le visage n'est plus agrandi ; Avant / après affiche, pour l'image montrée, la force, le poids
+  du recollage et l'agrandissement de chaque visage.
+
+La prise elle-même ne change pas : le résultat en est une version (`faces/<prise>.mp4`, avec le son exact de la
+prise, sa liste de visages et une vidéo de détection par visage), avec un badge ☺ sur sa carte, **☺ Avant / après**
+(affinée seule, côte à côte, rideau) dans sa fenêtre et dans le lecteur de la prise, le téléchargement et la
+corbeille. **L'assemblage et le ×2 partent de la version affinée** ; un ×2 fait avant part à la corbeille. En
+rouvrant la fenêtre on retrouve ses visages : en ajouter un fait une passe de plus sur la version affinée, en retirer
+ou en changer un les refait tous depuis la prise. Une branche dupliquée copie les versions affinées avec les prises.
+
+Demande le pack **ComfyUI-H3-FaceRefine** (écran Installation, facultatif ; il installe ultralytics et insightface)
+et son détecteur de visages `face_yolov8m.pt` (écran Installation, modèles, dans `models/ultralytics/bbox`) ; la
+régénération passe par le nœud V2V de MultiRef. Sans eux, la fenêtre dit ce qui manque. Environ une minute par
+visage pour une prise de 8 s.
+
+## Adoucir la fin du débruitage (optionnel, par branche, 0.54)
+
+Dans la fenêtre **réglages…** de la branche (Génération) : Encore calcule lui-même les niveaux de bruit
+(planificateur « simple », SigmaShift vidéo du projet) et remonte les derniers avant zéro (« niveaux remontés », 3,
+et « force », 0,5), pour que chaque clip enchaîné ne sorte pas plus accentué que celui qu'il continue (visages qui
+vieillissent, détail qui s'accumule). Envoyé avec le nœud ManualSigmas de ComfyUI, rien à installer. Sans effet
+avec l'upscale latent ou un autre planificateur (la fenêtre le dit). Chaque prise le garde (fenêtre de son plan,
+fiche des vidéos). Formule de « H3 Sigmas Tail » (ComfyUI-H3-Motion-Context).
+
+## Tampon de fin — Geiru drop (optionnel, par branche, 0.56)
+
+Dans la fenêtre **réglages…** de la branche (Génération), « Tampon de fin (Geiru drop) » : chaque clip est généré 17
+images plus long que prévu, le dernier aussi (on peut ajouter des clips après lui plus tard). Le clip suivant repart
+de la fin de la partie prévue, pas des toutes dernières images générées (souvent les moins stables) : Encore lui
+envoie une copie du latent de la prise coupée à ses images prévues (pas vidéo et audio de cette longueur, le son garde
+sa place). Environ 8 % de temps de génération en plus ; ni la timeline ni le plan ne changent ; une prise faite sans
+l'option n'est jamais coupée, même une fois l'option activée. Pas appliqué à un clip qui édite une vidéo (il en suit la
+source). Désactivé par défaut ; une nouvelle branche reprend le réglage de celle dont elle vient.
+
+En mode libre (0.58), le tampon est **silencieux** : le modèle invente le son et étalerait ses répliques sur le clip
+allongé, leur fin étant ensuite coupée au montage. Encore remplace le son du latent cible par un silence encodé par
+le VAE audio de H3 et fige ainsi le son du tampon (un masque sur le son : le contexte figé comme avant, la partie
+prévue générée, un fondu de 2 images, le tampon figé) : les répliques se terminent dans la partie prévue. Mode libre
+avec l'upscale latent : pas de tampon pour l'instant (une note le signale). En clip musical rien ne change (le son
+est la chanson).
+
+Le fichier de la prise garde tout ce que ComfyUI a fait : la **version longue** (le contexte, fin du clip qu'elle
+continue refaite ; la partie prévue ; le tampon). Les vignettes, la grande fenêtre et la comparaison montrent la
+**version courte**, ce qui va dans la vidéo assemblée. Le bouton **Version longue** de la grande fenêtre montre tout
+le fichier, ses parties marquées sur la barre (contexte et tampon hachurés, la partie en fondu enchaîné s'il y en
+a un). L'assemblage prend la partie prévue seulement, comme avant.
 
 ## Upscale latent (optionnel, par branche)
 

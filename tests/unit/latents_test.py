@@ -112,5 +112,30 @@ try:
 except latents.LatentError:
     check("an unexpected class in the .pt is refused", True)
 
+# 0.56 (Geiru drop): a latent made 17 frames longer, cut back to its planned frames (the first time steps kept)
+import array  # noqa: E402
+check("video steps of H3 lengths", [latents.video_steps(n) for n in (5, 22, 39, 209, 226)] == [2, 7, 12, 62, 67])
+check("audio steps at 40 per second", [latents.audio_steps(n) for n in (209, 226, 124)] == [348, 377, 207])
+for dtype, code, width in (("F32", "f", 4), ("F16", "h", 2)):
+    T, A = latents.video_steps(226), latents.audio_steps(226)
+    v = array.array(code, [t for c in range(3) for t in range(T) for _ in range(2 * 4)])
+    a = array.array(code, [t for c in range(2) for k in range(2) for t in range(A)])
+    src, dst = tmp / f"long_{dtype}.safetensors", tmp / f"cut_{dtype}.safetensors"
+    latents.write_safetensors(src, {"video": (dtype, [1, 3, T, 2, 4], v.tobytes()), "audio": (dtype, [1, 2, 2, A], a.tobytes())}, {"format": latents.FORMAT})
+    latents.cut_end(src, dst, 209)
+    hd = latents.check_av(dst)
+    raw = dst.read_bytes(); body = raw[8 + struct.unpack("<Q", raw[:8])[0]:]
+    vv = array.array(code); vv.frombytes(body[slice(*hd["video"]["data_offsets"])])
+    aa = array.array(code); aa.frombytes(body[slice(*hd["audio"]["data_offsets"])])
+    check(f"{dtype}: shapes of 209 frames", hd["video"]["shape"] == [1, 3, 62, 2, 4] and hd["audio"]["shape"] == [1, 2, 2, 348], (hd["video"]["shape"], hd["audio"]["shape"]))
+    check(f"{dtype}: the first steps of every channel kept", list(vv) == [t for c in range(3) for t in range(62) for _ in range(8)]
+          and list(aa) == [t for c in range(2) for k in range(2) for t in range(348)])
+    check(f"{dtype}: format kept, source untouched", hd["__metadata__"]["format"] == latents.FORMAT and latents.check_av(src)["video"]["shape"][2] == T)
+try:
+    latents.cut_end(tmp / "cut_F32.safetensors", tmp / "x.safetensors", 226)
+    check("a latent shorter than the frames asked is refused", False)
+except latents.LatentError:
+    check("a latent shorter than the frames asked is refused", True)
+
 print("FAILED" if FAILS else "ALL OK")
 sys.exit(1 if FAILS else 0)

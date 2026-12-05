@@ -98,9 +98,9 @@ async def main():
         await page.wait_for_timeout(300)
         check("the window says the clips taken over keep their subjects", await page.locator(".br-new .hint:has-text('sujets')").count() >= 1)
         await page.click(".tk-modal button.primary:has-text('Créer')"); await page.wait_for_timeout(2000)
-        reused = page.locator(".tk-card.tk-reused")
-        check("the new band shows the 3 clips taken over, dimmed", await reused.count() == 3, await reused.count())
-        check("0.48.2: ↻ on a clip taken over", await page.locator(".tk-card.tk-reused .tk-retake").count() > 0)
+        copies = page.locator(".tk-card:has(.tk-copy-tag)")
+        check("0.60: the new band shows the 3 clips copied, marked ⧉", await copies.count() == 3, await copies.count())
+        check("…↻ on a copy, like on any take", await page.locator(".tk-card:has(.tk-copy-tag) .tk-retake:not([disabled])").count() == 3)
         check("a « + clip suivant » box after the last clip taken over (its master line is complete)", await page.locator(".tk-slot").count() >= 2)
 
         # branch settings: size greyed with the reason; no references any more; generation settings free

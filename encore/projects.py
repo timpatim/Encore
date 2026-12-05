@@ -21,13 +21,14 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
 
 from . import plan_core, takes
 
-STUDIO_VERSION = "0.50"
+STUDIO_VERSION = "0.62.6"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESOURCE_KINDS = {
     "images": (".png", ".jpg", ".jpeg", ".webp", ".bmp"),
@@ -120,6 +121,21 @@ UPSCALE_KEYS = set(DEFAULT_UPSCALE)
 
 def upscale_of(branch):
     return clean_upscale(branch.get("upscale"))
+
+
+def sigma_tail_of(branch):
+    """0.54: « adoucir la fin du débruitage » of a branch (sigmas.clean_tail)."""
+    from . import sigmas
+    return sigmas.clean_tail(branch.get("sigma_tail"))
+
+
+def geiru_of(branch):
+    """0.56: « tampon de fin » (Geiru drop) of a branch: each clip is generated GEIRU_FRAMES longer, the clip after it
+    continues from the end of its planned part (the extra frames are dropped from the latent sent to it)."""
+    return bool(branch.get("geiru"))
+
+
+GEIRU_FRAMES = 17
 
 
 def clean_upscale(value):
@@ -246,6 +262,46 @@ def save_config(path: Path, config):
 
 
 # --------------------------------------------------------------------------- helpers
+# --------------------------------------------------------------------------- one writer at a time per project (0.53.5)
+# Every request that changes a project, and the engine when it writes into one (records of takes, selection), holds
+# the project's lock: two changes never cross (each one reads the files then writes them back whole). Two projects
+# never wait for each other. GET requests take no lock (the files are replaced in one go: a reader sees the old or
+# the new one).
+_LOCKS: dict = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def project_lock(name) -> threading.RLock:
+    key = str(name or "").casefold()
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = _LOCKS[key] = threading.RLock()
+        return lock
+
+
+# The saves the page delays (settings, defaults, branch upscale and LoRA) carry the page's id and a number that grows
+# with each save: one that arrives after a later one of the same page (threads do not keep the order) is ignored.
+_SEQ: dict = {}
+_SEQ_GUARD = threading.Lock()
+
+
+def stale_save(project, resource, page, seq) -> bool:
+    """True when the page already saved `resource` of `project` with a later number (this save is then ignored)."""
+    try:
+        seq = int(seq or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    if not page or seq <= 0:
+        return False
+    key = (str(project or "").casefold(), resource, str(page)[:64])
+    with _SEQ_GUARD:
+        if seq <= _SEQ.get(key, 0):
+            return True
+        _SEQ[key] = seq
+        return False
+
+
 def _write_json(path: Path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -517,6 +573,7 @@ def set_essence(root, name, changes):
     meta["song"] = song or ""
     if new != essence:
         _propagate_essence(path, meta, new)
+        fit_video_segments(path)
     else:
         meta["essence"] = new
         _write_json(path / "project.json", meta)
@@ -545,11 +602,18 @@ def read_project(root, name):
             "segments": {bid: (m or {}).get("start_video") or (m or {}).get("edit_video")
                          for bid, m in plans.load(path)["masters"].items()},
             "masters": {bid: len((m or {}).get("clips") or []) for bid, m in plans.load(path)["masters"].items()},
+            # 0.53: the lengths of each branch's master clips (the slice each cell of an edited video shows)
+            "lines": {bid: master_line(m) for bid, m in plans.load(path)["masters"].items()},
             "legacy_ref_image_size": meta.get("legacy_ref_image_size") or "match",
             "start_video_file": meta.get("start_video_file") or None,
             "resources": list_resources(root, name), "validation": {"errors": errors, "warnings": warnings},
             # 0.50: latents of takes still in the plugin's .pt format (converted once, latents.start_conversion)
             "old_latents": len(takes.old_latents(path))}
+
+
+def master_line(master):
+    """[{frames, continue}] of a master plan's clips: what the Takes tab needs to place them on the video."""
+    return [{"frames": c.get("frames"), "continue": bool(c.get("continue"))} for c in (master or {}).get("clips") or [] if isinstance(c, dict)]
 
 
 def selected_plan(path: Path, meta=None):
@@ -572,21 +636,8 @@ def selected_plan(path: Path, meta=None):
 
 
 def branches_with_takes(path: Path, meta=None):
-    """Branches having takes: their own, or clips taken over from another branch (duplication)."""
-    meta = meta or read_meta(path)
-    own = {takes.take_branch(r, None) for records in takes.list_takes(path).values() for r in records} - {None}
-    return own | {b["id"] for b in meta["branches"] if branch_kept(b)}
-
-
-def branch_base(branch):
-    """[take id of clip 1 or None, …, of clip k]: the clips a duplicated branch takes over from another one (by
-    reference); None for a clip left free (0.49: portions, each from the start of a scene)."""
-    return list(((branch or {}).get("base") or {}).get("takes") or [])
-
-
-def branch_kept(branch):
-    """{clip index: take id} of the clips a duplicated branch takes over."""
-    return {i: t for i, t in enumerate(branch_base(branch), start=1) if t}
+    """Branches having takes."""
+    return {takes.take_branch(r, None) for records in takes.list_takes(path).values() for r in records} - {None}
 
 
 def portions_ok(clips, keep):
@@ -601,12 +652,10 @@ def portions_ok(clips, keep):
 
 
 def branch_states(path: Path, meta=None):
-    """{branch id: {"has_takes", "base": [take ids]}}: what the branch settings grey out."""
+    """{branch id: {"has_takes"}}: what the branch settings grey out."""
     meta = meta or read_meta(path)
     with_takes = branches_with_takes(path, meta)
-    return {b["id"]: {"has_takes": b["id"] in with_takes,
-                      "base": branch_base(b), "base_from": (b.get("base") or {}).get("from")}
-            for b in meta["branches"]}
+    return {b["id"]: {"has_takes": b["id"] in with_takes} for b in meta["branches"]}
 
 
 # --------------------------------------------------------------------------- start video
@@ -625,6 +674,7 @@ def set_start_video_file(root, name, rel):
     else:
         meta.pop("start_video_file", None)
     _write_json(path / "project.json", meta)
+    fit_video_segments(path, meta)
     return {"start_video_file": meta.get("start_video_file")}
 
 
@@ -656,11 +706,11 @@ def next_branch_number(path: Path, meta):
     return max(used + [0]) + 1
 
 
-def create_branch(root, name, master=None, source=None, take_over=None, label=None):
+def create_branch(root, name, master=None, source=None, copy=None, label=None):
     """A new branch. Its settings and its master plan are copies of `source` (default: the last branch created);
-    master: its master plan instead (a plan file). take_over: [take ids of clips 1..k] of a twig of the source
-    branch the new branch takes over (duplication with clips: by reference, nothing is copied); its master plan is
-    then the plan of that twig (`master`, composed by the caller)."""
+    master: its master plan instead (a plan file). copy (0.60): {clip index: take id} of a twig of the source branch
+    copied into the new branch (duplication with clips: real copies, its master line; see takes.copy_take); its
+    master plan is then the plan of that twig (`master`, composed by the caller)."""
     from . import plans
     path = project_dir(root, name)
     meta = read_meta(path)
@@ -677,14 +727,11 @@ def create_branch(root, name, master=None, source=None, take_over=None, label=No
               "ref_image_size": (last.get("ref_image_size") if last else meta.get("first_branch_ref_size")) or DEFAULT_REF_SIZE,
               "upscale": json.loads(json.dumps(last.get("upscale") or DEFAULT_UPSCALE)) if last else json.loads(json.dumps(DEFAULT_UPSCALE)),
               "loras": clean_loras(last.get("loras")) if last else [],
+              "sigma_tail": sigma_tail_of(last) if last else sigma_tail_of({}),
+              "geiru": geiru_of(last) if last else False,
               "created": time.time()}
     if label and str(label).strip():
         branch["name"] = str(label).strip()[:60]
-    if take_over and any(take_over):
-        take_over = list(take_over)
-        while take_over and not take_over[-1]:
-            take_over.pop()
-        branch["base"] = {"from": last["id"], "takes": take_over}
     branches.append(branch)
     _write_json(path / "project.json", meta)
     if master is None:
@@ -692,7 +739,16 @@ def create_branch(root, name, master=None, source=None, take_over=None, label=No
     master = strip_seeds(master)
     master["project"] = path.name
     plans.set_master(path, branch["id"], master)
-    return {"branch": branch, "branches": branches, "copied_from": last["id"] if last else None}
+    copies = {}
+    if copy:
+        # 0.60: the takes kept become takes of the new branch (its master line), each after the copy before it
+        renamed = {}
+        for index in sorted(copy):
+            new_id = takes.copy_take(path, index, copy[index], branch["id"], renamed)
+            renamed[copy[index]] = new_id
+            copies[index] = new_id
+        plans.copy_suites(path, renamed)
+    return {"branch": branch, "branches": branches, "copied_from": last["id"] if last else None, "copies": copies}
 
 
 def update_branch(root, name, branch_id, changes):
@@ -721,6 +777,13 @@ def update_branch(root, name, branch_id, changes):
         branch["upscale"] = merged
     if "loras" in changes:                  # a generation setting too: no take becomes invalid
         branch["loras"] = clean_loras(changes["loras"])
+    if "sigma_tail" in changes:             # 0.54: a generation setting too (each take records what it used)
+        from . import sigmas
+        merged = sigma_tail_of(branch)
+        merged.update(changes["sigma_tail"] if isinstance(changes["sigma_tail"], dict) else {})
+        branch["sigma_tail"] = sigmas.clean_tail(merged)
+    if "geiru" in changes:                  # 0.56: a generation setting too (each take records its tail)
+        branch["geiru"] = bool(changes["geiru"])
     if "width" in changes or "height" in changes:
         width, height = int(changes.get("width", branch.get("width"))), int(changes.get("height", branch.get("height")))
         problem = plan_core.check_size(width, height)
@@ -729,6 +792,36 @@ def update_branch(root, name, branch_id, changes):
         branch["width"], branch["height"] = width, height
     _write_json(path / "project.json", meta)
     return {"branch": branch, "branches": meta["branches"]}
+
+
+CONFIG = {}          # 0.53.3: the server's config (ffmpeg's place), set by the server at start
+
+
+def fit_video_segment(path: Path, plan, meta=None):
+    """0.53.3: the segment of the project's video kept inside the video (previews.fit_segment); None when nothing
+    changed or the length is unknown (no file, no ffmpeg)."""
+    from . import previews
+    meta = meta or read_meta(path)
+    rel = meta.get("start_video_file")
+    if not rel or not plan_video(plan):
+        return None
+    try:
+        file = safe_join(path, rel)
+        duration = previews.duration_of(file, CONFIG) if file.is_file() else None
+    except (OSError, StudioError):
+        return None
+    return previews.fit_segment(plan, duration)
+
+
+def fit_video_segments(path: Path, meta=None):
+    """The segments of every master plan without takes kept inside the project's video (a new video chosen, or the
+    project now edits or continues a video)."""
+    from . import plans
+    meta = meta or read_meta(path)
+    frozen = branches_with_takes(path, meta)
+    for bid, master in plans.load(path)["masters"].items():
+        if master and bid not in frozen and fit_video_segment(path, master, meta):
+            plans.set_master(path, bid, master)
 
 
 def save_plan(root, name, plan, branch_id, leaf_id=None):
@@ -744,29 +837,40 @@ def save_plan(root, name, plan, branch_id, leaf_id=None):
     plan["version"] = plan_core.PLAN_VERSION
     plan.pop("ref_image_size", None)
     plan = fit_essence(path, plan, branch_id, meta)
+    # 0.53.3: a segment that goes past the end of the video is brought back inside it (no takes yet)
+    fitted = None if leaf_id or branch_id in branches_with_takes(path, meta) else fit_video_segment(path, plan, meta)
     problems = plans.frozen_problems(path, branch_id, plan, branch_id in branches_with_takes(path))
     if problems:
         raise StudioError(_t("projects.plan_frozen", what=", ".join(problems)))
-    if not leaf_id or leaf_id in branch_kept(find_branch(meta["branches"], branch_id)).values():
+    if not leaf_id:
         # 0.48: the master plan of a branch with takes keeps its first clips and its subjects
         problems = plans.master_frozen_problems(path, branch_id, plan)
         if problems:
             raise StudioError(_t("projects.master_frozen", what="; ".join(problems)))
-        # 0.49: the clips left free between portions are those of the same plan: their length stays (the portions
-        # after them keep their moment of the song)
-        holes = plans.holes_of(path, branch_id)
-        if holes:
-            old = plans.master(path, branch_id) or {}
-            oc, nc = old.get("clips") or [], plan.get("clips") or []
-            last = max(plans.kept_of(path, branch_id))
-            moved = [i for i in range(1, last + 1) if i not in plans.kept_of(path, branch_id)
-                     and (i > len(nc) or i > len(oc) or (nc[i - 1] or {}).get("frames") != (oc[i - 1] or {}).get("frames")
-                          or bool((nc[i - 1] or {}).get("continue")) != bool((oc[i - 1] or {}).get("continue")))]
-            if moved or len(nc) < last:
-                raise StudioError(_t("projects.portion_lengths_locked", clips=", ".join(map(str, moved or [last]))))
     plans.save_twig_plan(path, branch_id, leaf_id, plan)
     errors, warnings = plan_core.validate(json.loads(json.dumps(plan)))
-    return {"plan": plan, "validation": {"errors": errors, "warnings": warnings}}
+    return {"plan": plan, "validation": {"errors": errors, "warnings": warnings}, "segment_fitted": fitted}
+
+
+def add_master_clip(root, name, branch_id, index, entry):
+    """0.59: « clip suivant » past the end of the master plan: the clip launched becomes the master plan's next clip
+    (only when it is exactly the clip after its last one). Returns the master plan saved, or None."""
+    from . import plans
+    path = project_dir(root, name)
+    master = plans.master(path, branch_id)
+    if not master or not isinstance(entry, dict) or len(master.get("clips") or []) != int(index) - 1:
+        return None
+    clip = json.loads(json.dumps(entry))
+    clip.pop("seed", None)
+    names = {c.get("name") for c in master["clips"]}
+    if clip.get("name") in names or not clip.get("name"):
+        base = f"clip_{int(index):03d}"
+        new, n = base, 2
+        while new in names:
+            new, n = f"{base}_{n}", n + 1
+        clip["name"] = new
+    master["clips"].append(clip)
+    return save_plan(root, name, master, branch_id)["plan"]
 
 
 def save_settings(root, name, settings):
@@ -818,15 +922,21 @@ def read_plan_file(data: bytes, filename: str):
 
 
 def new_branch(root, name, how="empty", source=None, leaf=None, upto=None, data: bytes = None, filename="plan.json",
-               label=None, keep=None):
+               label=None, keep=None, keep_from=None):
     """« + nouvelle branche »: how = "empty" (settings and master plan of the last branch), "file" (data: a plan
     file as master plan), "copy" (settings and master plan of `source`, no clip), "clips" (the clips 1..upto of
-    the twig of `source` ending with `leaf` are taken over; master plan: the plan of that twig). keep (0.49): the
-    clip indices taken over instead of 1..upto, portions that each start a scene (the other clips are left free)."""
+    the twig of `source` ending with `leaf` are copied into the new branch, 0.60; master plan: the plan of that twig).
+    keep (0.49): the clip indices copied instead of 1..upto, portions that each start a scene (the others are left
+    free). keep_from (0.62.5, "file"): the branch whose master plan's media the file keeps (keep_media)."""
     from . import plans
     path = project_dir(root, name)
     if how == "file":
-        return create_branch(root, name, master=fit_essence(path, read_plan_file(data or b"", filename)), label=label)
+        plan, kept = read_plan_file(data or b"", filename), None
+        if keep_from:
+            plan, kept = keep_media(plan, plans.master(path, keep_from))
+        out = create_branch(root, name, master=fit_essence(path, plan), label=label)
+        out["kept"] = kept
+        return out
     if how == "copy":
         return create_branch(root, name, source=source, label=label)
     if how == "clips":
@@ -847,20 +957,63 @@ def new_branch(root, name, how="empty", source=None, leaf=None, upto=None, data:
             upto = int(upto or n)
             if not 1 <= upto <= n:
                 raise StudioError(_t("projects.duplicate_upto_invalid", n=n))
-            keep = list(range(1, upto + 1))
+            keep = [i for i in range(1, upto + 1) if twig["chain"][i - 1]]     # 0.53.9: gaps left free
         master = twig["plan"]
         master["clips"] = [dict(c) for c in master["clips"]]
         problem = portions_ok(master["clips"], keep)
         if problem:
             raise StudioError(problem)
-        take_over = [twig["chain"][i - 1] if i in keep else None for i in range(1, keep[-1] + 1)]
-        return create_branch(root, name, master=master, source=source, take_over=take_over, label=label)
+        without = [i for i in keep if not twig["chain"][i - 1]]
+        if without:            # 0.53.6: a clip before a new scene made first, without a take yet
+            raise StudioError(_t("plans.clip_before_missing", index=without[0]))
+        return create_branch(root, name, master=master, source=source, copy={i: twig["chain"][i - 1] for i in keep}, label=label)
     return create_branch(root, name, label=label)
 
 
-def import_plan(root, name, data: bytes, filename: str = "plan.json", branch_id=None):
+def keep_media(plan, old):
+    """0.62.5: an imported plan keeps the media of the plan it replaces (``old``: a master plan, or None): a subject of
+    the same name takes the old one's pictures and voice (when it had some) with their files; any other file of the same
+    label and kind takes the old one's (its real file). The rest (descriptions, clips…) is the new plan's.
+    Returns (plan, {"subjects": n, "files": n})."""
+    kept = {"subjects": 0, "files": 0}
+    if not isinstance(old, dict) or not isinstance(plan, dict):
+        return plan, kept
+    plan = json.loads(json.dumps(plan))
+    old_files = old.get("files") if isinstance(old.get("files"), dict) else {}
+    old_subjects = old.get("subjects") if isinstance(old.get("subjects"), dict) else {}
+    files = plan.get("files") if isinstance(plan.get("files"), dict) else {}
+    used = set()
+    for subject_name, subject in (plan.get("subjects") or {}).items():
+        before = old_subjects.get(subject_name)
+        if not isinstance(subject, dict) or not isinstance(before, dict):
+            continue
+        took = False
+        if before.get("pictures"):
+            subject["pictures"] = json.loads(json.dumps(before["pictures"]))
+            used.update(p.get("file") for p in subject["pictures"] if isinstance(p, dict))
+            took = True
+        if before.get("voice"):
+            subject["voice"] = before["voice"]
+            used.add(before["voice"])
+            took = True
+        kept["subjects"] += took
+    for label in used:
+        if label in old_files:
+            files[label] = json.loads(json.dumps(old_files[label]))
+    for label, entry in list(files.items()):
+        before = old_files.get(label)
+        if label not in used and isinstance(entry, dict) and isinstance(before, dict) and before.get("file") \
+                and before.get("kind") == entry.get("kind"):
+            files[label] = json.loads(json.dumps(before))
+            kept["files"] += 1
+    if files:
+        plan["files"] = files
+    return plan, kept
+
+
+def import_plan(root, name, data: bytes, filename: str = "plan.json", branch_id=None, keep=True):
     """A plan file becomes the master plan of a branch without takes (a branch with takes refuses it: a new branch is
-    made from the file instead, see new_branch)."""
+    made from the file instead, see new_branch). keep (0.62.5): the old master plan's media stay (keep_media)."""
     path = project_dir(root, name)
     plan = read_plan_file(data, filename)
     meta = read_meta(path)
@@ -871,9 +1024,13 @@ def import_plan(root, name, data: bytes, filename: str = "plan.json", branch_id=
         raise StudioError(_t("server.plan_branch_missing"))
     if branch_id in branches_with_takes(path):
         raise StudioError(_t("projects.import_branch_has_takes", branch=branch["name"]))
+    kept = None
+    if keep:
+        from . import plans
+        plan, kept = keep_media(plan, plans.master(path, branch_id))
     result = save_plan(root, name, plan, branch_id)
     takes.write_selection(path, {"branch": branch_id})
-    result.update(imported_from=filename, branch=branch_id)
+    result.update(imported_from=filename, branch=branch_id, kept=kept)
     return result
 
 

@@ -41,12 +41,23 @@
     }
 
     // the take before a take in time: the one it continues, or the one it was timed after (new scene)
-    function predOf(r) { return (r && ((r.studio && r.studio.predecessor) || r.parent)) || null; }
+    // 0.54.2: a take whose take before was deleted (a new scene: the takes that continue one go with it) has none
+    function predOf(r) {
+        const p = (r && ((r.studio && r.studio.predecessor) || r.parent)) || null;
+        return p && knownIds().has(p) ? p : null;
+    }
+    function knownIds() {
+        const jobs = T.jobs || [];
+        if (T.idsOf !== T.takes || T.idsJobs !== jobs || T.idsJobsLen !== jobs.length) {
+            const ids = new Set();
+            for (const list of Object.values(T.takes || {})) for (const r of list) ids.add(r.id);
+            for (const j of jobs) if (j.take_id) ids.add(j.take_id);
+            Object.assign(T, { ids, idsOf: T.takes, idsJobs: jobs, idsJobsLen: jobs.length });
+        }
+        return T.ids;
+    }
     // a take can come right after prevId: made after it, or a new scene (✂) that starts there at the same moment
     // (the server lists them: T.fits)
-    // the clips a duplicated branch takes over from another one (by reference): [take ids of clips 1..k], null for a
-    // clip left free between two portions (0.49)
-    function baseOf(branch) { return (((branchesList().find((b) => b.id === branch) || {}).base) || {}).takes || []; }
     // 0.49: the take of a branch's master line for a clip (generations waiting included), the oldest one
     function lineTakeOf(branch, index) {
         const own = (T.takes[index] || []).filter((x) => branchOfRecord(x) === branch && x.studio && x.studio.line)
@@ -56,22 +67,10 @@
             && x.record.studio && x.record.studio.line && ["queued", "running"].includes(x.status));
         return j ? j.take_id : null;
     }
-    // 0.49: a clip taken over right after a clip left free follows, in that branch, its own take of that clip (the
-    // selected one, otherwise the one of its master line)
-    function holePred(r, index, branch) {
-        if (!branch || !r || index < 2) return null;
-        const base = baseOf(branch);
-        if (base[index - 1] !== r.id || base[index - 2]) return null;
-        const sel = T.resolved && T.resolved.branch === branch && T.resolved[index - 1] && T.resolved[index - 1].chosen;
-        if (sel && branchOfRecord(recordOf(index - 1, sel)) === branch) return sel;
-        return lineTakeOf(branch, index - 1);
-    }
-    function inBranch(r, branch) { return !!r && (branchOfRecord(r) === branch || baseOf(branch).includes(r.id)); }
+    function inBranch(r, branch) { return !!r && branchOfRecord(r) === branch; }
     function linkOk(r, prevId) { return !!r && (predOf(r) === prevId || ((T.fits || {})[r.id] || []).includes(prevId)); }
     // the take before a take in the twig shown: a new scene hangs on the take selected before it when it fits there
-    function effPred(r, index, branch = null) {
-        const hole = holePred(r, index, branch);
-        if (hole) return hole;
+    function effPred(r, index) {
         const sel = T.resolved && T.resolved[index - 1] && T.resolved[index - 1].chosen;
         return sel && sel !== predOf(r) && linkOk(r, sel) ? sel : predOf(r);
     }
@@ -93,7 +92,7 @@
             const states = {};
             for (const r of [...(T.takes[i] || [])].sort(bySaved)) {
                 if (!inBranch(r, active)) states[r.id] = ["other", _t("takes.other_branch")];
-                else if (i > 1 && !linkOk(r, prev) && !holeOk(r, i, prev, active)) states[r.id] = ["other", _t("takes.built_on_another_take_of_the")];
+                else if (i > 1 && !linkOk(r, prev)) states[r.id] = ["other", _t("takes.built_on_another_take_of_the")];
                 else states[r.id] = ["ok", ""];
             }
             // a generation still waiting can be in the selection too (its take id is known at launch)
@@ -102,19 +101,14 @@
                 states[j.take_id] = inBranch(j.record, active) && (i === 1 || linkOk(j.record, prev)) ? ["ok", ""] : ["other", ""];
             }
             const want = sel && sel[i];
-            const chosen = !broken && want && states[want] && states[want][0] === "ok" ? want : null;
-            if (!chosen) broken = true;
+            // 0.53.9: after a gap (a clip without a take chosen), the selection goes on at a new scene made alone
+            const resumes = broken && i > 1 && !!want && !predOf(recordOf(i, want));
+            const chosen = (!broken || resumes) && want && states[want] && states[want][0] === "ok" ? want : null;
+            broken = !chosen;
             out[i] = { chosen, takes: states };
             prev = chosen;
         }
         return out;
-    }
-    // 0.49: a clip taken over after a clip left free fits after any take of that clip made in the branch
-    function holeOk(r, i, prev, branch) {
-        const base = baseOf(branch);
-        if (!prev || i < 2 || base[i - 1] !== r.id || base[i - 2]) return false;
-        const p = recordOf(i - 1, prev);
-        return !!p && branchOfRecord(p) === branch;
     }
     function resolveWith(pick) {
         const resolve = (sel, branch) => twigResolve(sel, branch);
@@ -129,16 +123,15 @@
         if (T.fileSelection) setTimeout(studioSaveSelection, 0);   // once T.resolved holds the new result
         return resolve(first, target);
     }
-    // the first twig of a branch: the top line of its tree (the clips taken over, then the oldest take that follows)
+    // the first twig of a branch: the top line of its tree (its master line, then the oldest take that follows)
     function firstTwig(branch) {
         const pick = {};
-        const base = baseOf(branch);
         const last = Math.max(0, (plan()?.clips || []).length, ...Object.keys(T.takes || {}).map(Number));
         for (let i = 1; i <= last; i++) {
             const states = twigResolve(pick, branch)[i]?.takes || {};
             const ok = Object.keys(states).filter((id) => states[id][0] === "ok");
-            if (!ok.length) break;
-            const rank = (id) => { const r = recordOf(i, id); return base.includes(id) ? -1 : r && r.saved_at ? r.saved_at : Infinity; };
+            if (!ok.length) continue;          // 0.53.9: a gap; the twig goes on at a new scene made alone
+            const rank = (id) => { const r = recordOf(i, id); return r && r.studio && r.studio.line ? -1 : r && r.saved_at ? r.saved_at : Infinity; };
             pick[i] = ok.sort((a, b) => rank(a) - rank(b))[0];
         }
         return pick;
@@ -193,44 +186,276 @@
     }
     // thumbnails survive a redraw of the tab (choosing a take, switching branch…): the same <video>
     // element is moved into the new card instead of loading the file again (no flicker)
+    // 0.53.1: one <video> per card: a take (or a segment) shown twice in a drawing (a branch and the copy that takes it
+    // over) gets a second one; a <video> can only be at one place, the first card was left black
     function thumbVideo(key, make) {
         if (!T.thumbs) T.thumbs = new Map();
-        let v = T.thumbs.get(key);
-        if (!v) { v = make(); T.thumbs.set(key, v); }
+        if (!T.thumbRound) T.thumbRound = new Set();
+        let k = key, n = 2;
+        while (T.thumbRound.has(k)) k = `${key}#${n++}`;
+        T.thumbRound.add(k);
+        let v = T.thumbs.get(k);
+        if (!v) { v = make(k); T.thumbs.set(k, v); }
         return v;
     }
     async function attachThumb(video, id) {
         const url = await previewUrl(id);
         if (!url) return;
+        const record = recordAny(id);
+        if (record) keepInSpan(video, spanOf(record.clip, record));
         video.src = url;
-        video.addEventListener("loadeddata", () => { if (video.paused) video.currentTime = Math.min(0.5, (video.duration || 1) / 3); }, { once: true });
+        video.addEventListener("loadeddata", () => { if (video.paused) restSpan(video); }, { once: true });
+    }
+    // 0.56: what of a take's file goes into the assembled video (the « short version »): after its context (the end of
+    // the clip it continues, made again) and before its tail (Geiru drop: frames generated after its planned end)
+    function spanOf(index, record) {
+        const st = (record && record.studio) || {};
+        const frames = Number(record && record.frames) || 0;
+        let ctx = st.context, xf = 0;
+        let p = null;
+        try { p = withSegment(branchPlan(branchOfRecord(record) || defBranch()), branchOfRecord(record) || defBranch()); } catch (_) { p = null; }
+        if (ctx === undefined || ctx === null) {        // a take made before 0.56: the context of the plan's clip
+            ctx = 0;
+            try {
+                const row = (p && H3.framesLegal(p) ? H3.timeline(p) : [])[index - 1];
+                const cont = ((st.portion || {}).clip || {}).continue;
+                if (row && Number(row.frames) === frames && (cont === undefined ? row.continue : cont)) ctx = Number(row.context) || 0;
+            } catch (_) { ctx = 0; }
+        }
+        ctx = Math.max(0, Math.min(Number(ctx) || 0, frames));
+        if (ctx && p) { const cf = Number(p.crossfade_frames) || 0; if (cf && ctx >= cf) xf = cf; }
+        return { context: ctx, frames, tail: Number(st.tail) || 0, crossfade: xf, start: ctx / FPS, end: frames / FPS };
+    }
+    const FPS = 24;
+    // 0.57: the parts of a take from its record alone (a take of another project: no plan at hand, no crossfade)
+    function recordSpan(record) {
+        const st = record.studio || {}, frames = Number(record.frames) || 0;
+        const ctx = Math.max(0, Math.min(Number(st.context) || 0, frames));
+        return { context: ctx, frames, tail: Number(st.tail) || 0, crossfade: 0, start: ctx / FPS, end: frames / FPS };
+    }
+    // the video loops inside span (start..end) while it plays; span null: the whole file
+    function keepInSpan(video, span) {
+        video.__span = span && span.end > span.start ? span : null;
+        if (video.__kept) return;
+        video.__kept = true;
+        const check = () => {
+            const sp = video.__span;
+            if (!sp || video.paused) return;
+            if (video.currentTime >= sp.end - 0.25 / FPS || video.currentTime < sp.start - 0.02) video.currentTime = sp.start;
+        };
+        video.addEventListener("timeupdate", check);
+        if (video.requestVideoFrameCallback) { const f = () => { check(); video.requestVideoFrameCallback(f); }; video.requestVideoFrameCallback(f); }
+    }
+    function restSpan(video) {
+        const sp = video.__span;
+        video.currentTime = sp ? sp.start + Math.min(0.5, (sp.end - sp.start) / 3) : Math.min(0.5, (video.duration || 1) / 3);
+    }
+    const spanStart = (video) => (video.__span ? video.__span.start : 0);
+
+    // 0.56: the player of the viewer: its own controls; the short version (what goes into the assembly) or the long one
+    // (the whole file: context, the planned part, the tail), its parts marked on the bar
+    function spanPlayer(video, record, index, given) {
+        const span = given || spanOf(index, record);
+        const hasLong = span.context > 0 || span.tail > 0;
+        let long = false, alive = true, raf = 0;
+        video.controls = false;
+        keepInSpan(video, span);
+        const total = () => Math.max((span.frames + span.tail) / FPS, 0.01);
+        const range = () => (long ? [0, total()] : [span.start, span.end]);
+        const play = h("button", { class: "small tk-cmp-play tk-span-play", title: _t("takes.span_play") }, "⏸");
+        const mute = h("button", { class: "small tk-span-mute", title: _t("takes.span_mute") }, "🔊");
+        const zones = h("div", { class: "tk-span-zones" });
+        const seek = h("input", { type: "range", class: "tk-cmp-seek tk-span-seek", min: 0, max: 1000, value: 0 });
+        const time = h("span", { class: "hint tk-cmp-time tk-span-time" }, "");
+        const full = h("button", { class: "small tk-span-full", title: _t("takes.span_fullscreen") }, "⛶");
+        const controls = h("div", { class: "tk-inline tk-span-controls" }, play, mute, h("div", { class: "tk-span-track" }, zones, seek), time, full);
+        const zoneOf = (t) => {
+            const f = t * FPS;
+            if (f < span.context - span.crossfade) return "context";
+            if (f < span.context) return "crossfade";
+            if (f < span.frames) return "edit";
+            return "tail";
+        };
+        const drawZones = () => {
+            zones.innerHTML = "";
+            if (!long) { zones.append(h("i", { class: "tk-zone-edit", style: "left:0;width:100%" })); return; }
+            const T0 = span.frames + span.tail || 1;
+            const part = (cls, a, b, label) => { if (b > a) zones.append(h("i", { class: cls, style: `left:${100 * a / T0}%;width:${100 * (b - a) / T0}%`, title: label })); };
+            part("tk-zone-context", 0, span.context - span.crossfade, _t("takes.span_zone_context"));
+            part("tk-zone-crossfade", span.context - span.crossfade, span.context, _t("takes.span_zone_crossfade"));
+            part("tk-zone-edit", span.context, span.frames, _t("takes.span_zone_edit"));
+            part("tk-zone-tail", span.frames, span.frames + span.tail, _t("takes.span_zone_tail"));
+        };
+        const tick = () => {
+            if (!alive) return;
+            const [a, b] = range();
+            const t = video.currentTime || 0;
+            if (!seek.matches(":active")) seek.value = String(Math.round(Math.max(0, Math.min(1, (t - a) / (b - a))) * 1000));
+            time.textContent = long ? `${t.toFixed(2)} / ${(b - a).toFixed(2)} s · ${_t("takes.span_zone_" + zoneOf(t))}`
+                : `${Math.max(0, t - a).toFixed(2)} / ${(b - a).toFixed(2)} s`;
+            play.textContent = video.paused ? "▶" : "⏸";
+            mute.textContent = video.muted ? "🔇" : "🔊";
+            raf = requestAnimationFrame(tick);
+        };
+        play.onclick = () => (video.paused ? video.play().catch(() => {}) : video.pause());
+        mute.onclick = () => { video.muted = !video.muted; };
+        full.onclick = () => { const el = controls.closest(".tk-span-view") || video; (el.requestFullscreen ? el.requestFullscreen() : Promise.reject()).catch(() => {}); };
+        seek.oninput = () => { const [a, b] = range(); video.currentTime = a + Number(seek.value) / 1000 * (b - a); };
+        video.addEventListener("loadeddata", () => { if (video.currentTime < span.start) video.currentTime = span.start; }, { once: true });
+        let onLong = null;
+        const button = hasLong ? h("button", { class: "small tk-span-long", title: _t("takes.span_long_title") }, _t("takes.span_long")) : null;
+        const setLong = (on) => {
+            long = !!on;
+            keepInSpan(video, long ? null : span);
+            if (button) button.classList.toggle("active", long);
+            if (!long && (video.currentTime < span.start || video.currentTime > span.end)) video.currentTime = span.start;
+            drawZones();
+            if (onLong) onLong(long);
+        };
+        if (button) button.onclick = () => setLong(!long);
+        drawZones();
+        raf = requestAnimationFrame(tick);
+        return { controls, button, span, setLong, isLong: () => long, onLong: (f) => { onLong = f; },
+            stop: () => { alive = false; cancelAnimationFrame(raf); } };
     }
     function modelsText(m, record) {
         const loras = (m.loras || []).map((l) => `${l.name.replace(/\.safetensors$/, "")} (${l.strength})`).join(", ") || _t("takes.none");
         return _t("takes.lora_steps", { width: record.width, height: record.height, v2: m.unet_name || "?", loras, v4: m.sampler_name || "?", v5: m.scheduler || "?", v6: m.steps ?? "?" });
     }
-    function openViewer(index, id) {
+    function openViewer(index, id, z) {
         const clip = plan().clips[index - 1];
         const record = recordOf(index, id) || {};
         const state = T.resolved?.[index]?.takes?.[id] || ["?", ""];
-        const video = h("video", { controls: true, autoplay: true, loop: true, style: "width:100%;max-height:62vh;background:#000;border-radius:6px" });
+        const video = h("video", { autoplay: true, loop: true, style: "width:100%;max-height:62vh;background:#000;border-radius:6px" });
         previewUrl(id).then((url) => { if (url) video.src = url; });
         const labels = { ok: _t("takes.usable"), other: _t("takes.built_on_another_take_of_the"), stale: _t("takes.out_of_date"), invalid: _t("takes.invalidated") };
-        const close = () => { video.pause(); overlay.remove(); document.removeEventListener("keydown", onKey); };
+        const sp = spanPlayer(video, record, index);
+        const cmp = compareView(index, record, video, sp);
+        const plain = cmp ? null : h("div", { class: "tk-span-view" }, video, sp.controls);
+        const close = () => { video.pause(); sp.stop(); if (cmp) cmp.stop(); overlay.remove(); document.removeEventListener("keydown", onKey); };
         const onKey = (e) => { if (e.key === "Escape") close(); };
-        const overlay = h("div", { class: "tk-modal", onclick: (e) => { if (e.target === overlay) close(); } },
-            h("div", { class: "tk-box" },
+        const overlay = h("div", { class: "tk-modal", style: z ? `z-index:${z}` : null, onclick: (e) => { if (e.target === overlay) close(); } },
+            h("div", { class: `tk-box${cmp ? " tk-cmp-box" : ""}` },
                 h("div", { class: "tk-box-head" },
                     h("b", {}, _t("takes.clip", { index, name: clip.name })),
                     h("span", { class: "hint" }, _t("takes.take_seed", { id, seed: record.seed, v2: when(record.saved_at), v3: labels[state[0]] || state[0], v4: state[1] ? " — " + state[1] : "" })),
                     h("span", { style: "flex:1" }),
+                    cmp ? cmp.modes : null,
+                    facesSheet(id) ? h("button", { class: "small tk-faces-cmp", title: _t("faces.compare_button_title"),
+                        onclick: () => openFacesCompare(index, record, (z || 0) + 1) }, _t("faces.compare_button")) : null,
+                    sp.button,
                     h("button", { class: "primary", disabled: unusable(state[0]) || T.resolved?.[index]?.chosen === id,
                         onclick: () => { choose(index, id); close(); } }, _t("takes.choose_this_take")),
                     h("button", { onclick: close }, _t("takes.close"))),
                 record.studio && record.studio.models ? h("div", { class: "hint tk-models" }, modelsText(record.studio.models, record)) : null,
-                hasPreview(id) ? video : h("div", { class: "empty" }, _t("takes.no_preview_for_this_take"))));
+                hasPreview(id) ? (cmp ? cmp.view : plain) : h("div", { class: "empty" }, _t("takes.no_preview_for_this_take"))));
         document.body.append(overlay);
         document.addEventListener("keydown", onKey);
+    }
+
+    // 0.55.1: an edit take beside its original passage: « edited » alone, side by side, or a curtain to drag. The
+    // passage is the take's own (the segment's start + where the take stood, lead-in included), made by the server at
+    // the take's size and framing (resources/compare); the edited video leads, the original follows it (no sound).
+    // 0.61: also a take beside its version with the faces refined (src: {url of the take, labels « faces.compare_* »});
+    // there the take follows the refined version, long version included
+    const CMP_MODES = ["edited", "side", "curtain"];
+    function compareView(index, record, video, sp, src) {
+        const frames = Number(record.frames) || 0, w = Number(record.width) || 0, hgt = Number(record.height) || 0;
+        let file = null, start = 0, end = 0;
+        if (!src) {
+            const p = withSegment(branchPlan(branchOfRecord(record) || defBranch()), branchOfRecord(record) || defBranch());
+            const ev = H3.editVideo(p);
+            const media = window.H3Editor && H3Editor.media;
+            file = ev && media && media.startVideoFile ? media.startVideoFile() : null;
+            const raw = record.studio && record.studio.raw_start;
+            if (!file || raw === undefined || raw === null || !frames || !w || !hgt || !hasPreview(record.id)) return null;
+            if (!H3.editSlice(p, index)) return null;          // a clip after the segment edits nothing
+            start = Number(ev.start_frame || 0) + Number(raw); end = start + frames;
+        } else if (!w || !hgt) return null;
+        const L = (key, o) => _t((src ? "faces." : "takes.") + key, o);
+        let mode = "edited";
+        try { mode = CMP_MODES.includes(localStorage.getItem("encore.compareMode")) ? localStorage.getItem("encore.compareMode") : "edited"; } catch (_) { /* default */ }
+        let split = 50, alive = true, raf = 0;
+        const orig = h("video", { muted: true, loop: true, playsinline: true, preload: "auto", class: "tk-cmp-orig" });
+        orig.muted = true;
+        const wait = h("div", { class: "tk-cmp-wait hint" }, L("compare_preparing"));
+        const origBox = h("div", { class: "tk-cmp-pane tk-cmp-left" }, orig, wait, h("span", { class: "tk-cmp-tag" }, L("compare_original")));
+        const editBox = h("div", { class: "tk-cmp-pane tk-cmp-right" }, video, h("span", { class: "tk-cmp-tag" }, L("compare_tag_edited")));
+        const bar = h("div", { class: "tk-cmp-bar", title: L("compare_drag") }, h("i", {}));
+        const controls = sp.controls;
+        controls.classList.add("tk-cmp-controls");
+        const stage = h("div", { class: "tk-cmp-stage" }, origBox, editBox, bar);
+        const view = h("div", { class: "tk-cmp tk-span-view" }, stage, controls);
+        video.removeAttribute("style");
+        video.classList.add("tk-cmp-edit");
+        const setSplit = (x) => { split = Math.max(0, Math.min(100, x)); stage.style.setProperty("--split", split + "%"); };
+        const apply = () => {
+            view.dataset.mode = mode;
+            const ratio = (mode === "side" ? 2 * w : w) / hgt;
+            stage.style.aspectRatio = String(ratio);
+            stage.style.width = `min(100%, calc(70vh * ${ratio.toFixed(4)}))`;
+            for (const b of modes.querySelectorAll("button")) { b.classList.toggle("active", b.dataset.mode === mode); b.disabled = (!src && sp.isLong()) || null; }
+            if (!sp.isLong()) try { localStorage.setItem("encore.compareMode", mode); } catch (_) { /* per viewer only */ }
+            if (mode !== "edited" && orig.dataset.state === "ready") follow(true);
+        };
+        const modes = h("span", { class: "tk-cmp-modes" }, CMP_MODES.map((m) => h("button", { class: "small", "data-mode": m,
+            title: L("compare_" + m + "_title"), onclick: () => { mode = m; apply(); } }, L("compare_" + m))));
+        // the long version: the edited video alone (the original passage covers the planned part only)
+        let before = null;
+        if (!src) sp.onLong((on) => {
+            if (on) { before = mode; mode = "edited"; } else if (before) { mode = before; before = null; }
+            apply();
+        });
+        // the original follows the edited one (play, pause, seek, loop)
+        const follow = (hard) => {
+            if (orig.dataset.state !== "ready" || mode === "edited") { if (!orig.paused) orig.pause(); return; }
+            const t = Math.min(video.currentTime, (orig.duration || video.currentTime) - 0.001);
+            if (hard || Math.abs(orig.currentTime - t) > 0.06) orig.currentTime = Math.max(0, t);
+            if (video.paused && !orig.paused) orig.pause();
+            if (!video.paused && orig.paused) orig.play().catch(() => {});
+        };
+        const tick = () => {
+            if (!alive) return;
+            follow(false);
+            raf = requestAnimationFrame(tick);
+        };
+        for (const ev2 of ["seeked", "play", "pause"]) video.addEventListener(ev2, () => follow(true));
+        const toggle = () => (video.paused ? video.play().catch(() => {}) : video.pause());
+        stage.addEventListener("click", (e) => { if (mode === "curtain" && e.target !== bar && !bar.contains(e.target)) toggle(); });
+        bar.addEventListener("pointerdown", (e) => {
+            e.preventDefault(); bar.setPointerCapture(e.pointerId);
+            const move = (m) => { const r = stage.getBoundingClientRect(); setSplit((m.clientX - r.left) / r.width * 100); };
+            const up = () => { bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up); };
+            bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up);
+        });
+        // the original passage: made once by the server, then kept (0.61: the take itself, as it is)
+        if (src) {
+            orig.addEventListener("loadeddata", () => { orig.dataset.state = "ready"; wait.remove(); follow(true); }, { once: true });
+            orig.addEventListener("error", () => { wait.textContent = L("compare_failed", { error: "?" }); }, { once: true });
+            orig.src = src.url;
+        } else (async () => {
+            let asked = false;
+            for (;;) {
+                if (!alive) return;
+                let st;
+                try {
+                    st = await T.studio.compareSegment(file, start, end, w, hgt);
+                    if (st.state === "none" && !asked) { asked = true; st = await T.studio.compareSegment(file, start, end, w, hgt, "POST"); }
+                } catch (err) { wait.textContent = L("compare_failed", { error: err.message }); return; }
+                if (st.state === "done") {
+                    orig.addEventListener("loadeddata", () => { orig.dataset.state = "ready"; wait.remove(); follow(true); }, { once: true });
+                    orig.src = T.studio.viewUrl(st.path);
+                    return;
+                }
+                if (st.state !== "running") { wait.textContent = L("compare_failed", { error: st.error || st.state }); return; }
+                wait.textContent = L("compare_preparing") + (st.progress ? ` ${Math.round(st.progress * 100)} %` : "");
+                await new Promise((r) => setTimeout(r, 500));
+            }
+        })();
+        setSplit(50);
+        apply();
+        raf = requestAnimationFrame(tick);
+        return { view, modes, stop: () => { alive = false; cancelAnimationFrame(raf); orig.pause(); orig.removeAttribute("src"); }, passage: { file, start, end, w, h: hgt } };
     }
 
     // ------------------------------------------------------------------ takes and settings from Encore
@@ -251,6 +476,8 @@
             T.fits = listing.fits || {};
             T.masters = listing.masters || {};
             try { T.exports = (await T.studio.exports()).exports || []; } catch (_) { T.exports = T.exports || []; }
+            try { T.vsr = await T.studio.vsrState(); } catch (_) { T.vsr = T.vsr || null; }
+            try { T.faces = await T.studio.facesState(); } catch (_) { T.faces = T.faces || null; }
             const takes = {}, previews = {}, selection = {};
             for (const clip of listing.clips) {
                 takes[clip.index] = clip.takes.map((t) => ({ ...(t.record || {}), id: t.id }));
@@ -289,7 +516,12 @@
         try {
             const job = await T.studio.generate({ clip: clipIndex, after: opts.after || null, plan_from: opts.planFrom || null,
                 entry: opts.entry || null, seed: opts.seed ?? null, branch: opts.branch || null, loras: opts.loras ?? null,
-                upscale_settings: opts.upscaleSettings || null, edit_instruction: opts.editInstruction ?? null, line: !!opts.line });
+                upscale_settings: opts.upscaleSettings || null, edit_instruction: opts.editInstruction ?? null, line: !!opts.line,
+                add_to_master: !!opts.addToMaster });
+            // 0.59: the clip launched became the master plan's next clip: its line gets the cell
+            if (job.master_added && T.studio.masterGrew) T.studio.masterGrew(job.branch, job.master_plan);
+            if (job.master_added) toast(_t("takes.added_to_master", { index: clipIndex }));
+            if (job.master_error) toast(_t("takes.not_added_to_master", { error: job.master_error }));
             if (!T.jobs.some((j) => j.id === job.id)) T.jobs.push(job);
             studioPollSoon(300);
             renderTakes();
@@ -308,15 +540,41 @@
     function openLaunch(opts) {
         if (window.H3Launch) window.H3Launch.open({ ...opts, takesState: T });
     }
-    // a take the band takes over from another branch (0.48.2): the new take is a variant in that band's branch
-    // after: the take before it in that band (0.49: a clip taken over after a clip left free)
-    function launchFork(index, record, band = null, after = undefined) { openLaunch({ mode: "fork", index, record, after: after !== undefined ? after : effPred(record, index, band), branch: band || branchOfRecord(record) }); }
+    function launchFork(index, record) { openLaunch({ mode: "fork", index, record, after: effPred(record, index), branch: branchOfRecord(record) }); }
     function launchNext(index, after, branch) { openLaunch({ mode: "next", index, after, branch }); }
 
-    async function assemble(leafClip, leafId, band = null) {
+    // 0.53.9: the first clip of the portion an assembly ending with this take holds: back to a gap (a clip without a
+    // take before a new scene made alone), as the server builds it (plans.chain)
+    function portionStart(index, id) {
+        let k = index, cur = id;
+        while (k > 1) {
+            const r = recordOf(k, cur);
+            if (!r) return k;
+            let p = effPred(r, k);
+            if (!p && !predOf(r)) {
+                const sel = T.resolved && T.resolved.branch === branchOfRecord(r) && T.resolved[k - 1] && T.resolved[k - 1].chosen;
+                p = sel || lineTakeOf(branchOfRecord(r), k - 1);
+            }
+            if (!p || !recordOf(k - 1, p)) return k;
+            cur = p; k--;
+        }
+        return 1;
+    }
+    const assembleLabel = (a, b) => _t("takes.assemble_range", { a, b });
+    // the chosen clips as runs: « 1 → 2 ⋯ 5 → 6 » (⋯: a gap)
+    function chainLabel(indices) {
+        const out = [];
+        let prev = null;
+        for (const i of [...indices].sort((a, b) => a - b)) {
+            if (prev !== null) out.push(i === prev + 1 ? " → " : " ⋯ ");
+            out.push(String(i)); prev = i;
+        }
+        return out.join("");
+    }
+    async function assemble(leafClip, leafId) {
         try {
             await T.studio.savePlan();
-            const job = await T.studio.assemble(leafClip, leafId, band);
+            const job = await T.studio.assemble(leafClip, leafId);
             if (!T.jobs.some((j) => j.id === job.id)) T.jobs.push(job);
             toast(_t("takes.assembly_added", { index: leafClip }));
             studioPollSoon(300);
@@ -483,7 +741,7 @@
                 h("div", { class: "tk-plan-refpair" }, ...(s.pictures || []).map((pic) => refThumb(url(pic.file), `@${n} · ${pic.role || ""}`))),
                 h("div", {}, h("b", {}, "@" + n), h("span", { class: "hint" }, ` ${_t("sx.kind_" + (s.kind || "person"))}`)),
                 h("div", { class: "hint" }, s.description || ""),
-                h("div", { class: "hint" }, _t("sx.keep_" + (u.keep || "identical")) + (s.voice ? ` · 🎙 ${_t("sx.voice_keep_" + (u.voice_keep || "timbre"))}` : "")
+                h("div", { class: "hint" }, _t("sx.keep_" + (u.keep || "identical")) + (s.voice ? ` · 🎙 ${_t("sx.voice_keep_" + (u.voice_keep || "timbre"))}` + (u.voice_use && u.voice_use !== "auto" ? ` · ${_t("sx.voice_use_" + u.voice_use)}` : "") : "")
                     + (u.note ? ` · ${u.note}` : "")));
         });
         const a = entry.anchors || {};
@@ -518,7 +776,9 @@
             planRow(_t("takes.gen_text_encoder"), m.clip_name || "—"),
             planRow(_t("takes.gen_vae"), `${m.video_vae || "—"} · ${m.audio_vae || "—"}`),
             planRow(_t("takes.gen_sampling"), `${m.sampler_name || "—"} / ${m.scheduler || "—"} · ${m.steps ?? "—"} ${_t("takes.gen_steps")} · SigmaShift ${m.shift_video ?? "—"} / ${m.shift_audio ?? "—"}`
-                + (m.attention ? ` · ${m.attention}` : "")),
+                + (m.attention ? ` · ${m.attention}` : "")
+                + (m.sigma_tail ? _t("takes.gen_sigma_tail", { steps: m.sigma_tail.steps, strength: m.sigma_tail.strength }) : "")),
+            gen.tail ? planRow(_t("takes.gen_geiru"), _t("takes.gen_geiru_value", { frames: gen.tail })) : null,
             planRow(_t("takes.gen_project_lora"), fmt(m.loras)),
             planRow(_t("takes.gen_extra_lora"), fmt(gen.extra_loras)),
             planRow(_t("takes.gen_upscale"), up ? up.summary + (up.source ? ` (${_t("takes.upscale_from_" + up.source)})` : "") : _t("takes.no")),
@@ -620,6 +880,7 @@
         const box = $("takesView");
         if (!box || box.hidden) return;
         box.innerHTML = "";
+        T.thumbRound = new Set();
         const p = plan();
         keepOneUnfolded();
         // a resolution computed for another plan (another number of clips) is useless
@@ -672,7 +933,6 @@
             canvas.append(h("div", { class: `tk-band${band.folded ? " folded" : ""}`, style: `top:${band.y - (band.folded ? 2 : 8)}px;height:${band.h + (band.folded ? 4 : 16)}px;width:${graph.width - 8}px;border-left-color:${band.branch.color}` }));
             canvas.append(bandHeader(band, p));
         }
-        canvas.append(h("button", { class: "tk-newbranch tk-stick-x", style: `left:${LEFT}px;top:${graph.newBranchY}px;width:${HEADW}px`, onclick: newBranch }, _t("takes.new_branch")));
         if (startCol()) {
             const sv = H3.startVideo(p);
             top.append(h("div", { class: "tk-col-head tk-col-start", style: `left:${colX(0)}px;width:${COLW}px` },
@@ -707,7 +967,10 @@
             svg.append(path);
         }
         top.append(h("div", { class: "tk-pane-corner tk-stick-x", style: `width:${leftW}px;height:${TOP - 6}px` }));
-        viewport.append(h("div", { class: "tk-toplayer" }, top), h("div", { class: "tk-sizer" }, canvas));
+        // 0.52.1: the pinned branch header lives in a layer the browser keeps at the top (like the clip names): it no
+        // longer jiggles while the view scrolls
+        viewport.append(h("div", { class: "tk-toplayer" }, top), h("div", { class: "tk-pinlayer" }, h("div", { class: "tk-pincanvas" })),
+            h("div", { class: "tk-sizer" }, canvas));
         T.graphSize = [graph.width, graph.height];
         T.graph = graph;
         const wrap = h("div", { class: "tk-vpwrap" }, viewport, minimap());
@@ -718,6 +981,12 @@
         drawMinimap();
         stopStrayThumbs();
         equalFoldedWidths(canvas);
+        // 0.54.1: the thumbnails of takes no longer drawn (deleted) let their file go
+        for (const [k, v] of [...(T.thumbs || new Map()).entries()]) {
+            if (T.thumbRound.has(k) || v.isConnected) continue;
+            v.pause(); v.removeAttribute("src"); try { v.load(); } catch (_) { /* ignore */ }
+            T.thumbs.delete(k);
+        }
     }
     // folded branch headers all take the width of the widest one
     function equalFoldedWidths(canvas) {
@@ -832,7 +1101,7 @@
         const br = band.branch;
         if (band.folded) {
             const active = T.resolved?.branch === br.id;
-            return h("div", { class: `tk-band-head folded tk-stick-x${active ? " active" : ""}`, style: `left:${LEFT}px;top:${band.y}px;height:${FOLD_H}px;border-color:${br.color}`,
+            return h("div", { class: `tk-band-head folded tk-stick-x${active ? " active" : ""}`, "data-y": band.y, "data-h": band.h, style: `left:${LEFT}px;top:${band.y}px;height:${FOLD_H}px;border-color:${br.color}`,
                 ondblclick: () => setFolded(br.id, false) },
                 foldToggle(br, true), h("i", { class: "tk-fold-dot", style: `background:${br.color}` }),
                 h("b", {}, br.name),
@@ -840,12 +1109,10 @@
         }
         const free = H3.mode(p) === "free";
         const active = T.resolved?.branch === br.id;
-        return h("div", { class: `tk-band-head tk-stick-x${active ? " active" : ""}`, "data-branch": br.id, style: `left:${LEFT}px;top:${band.y}px;width:${HEADW}px;min-height:${Math.min(band.h, CARD_H)}px;border-color:${br.color}` },
+        return h("div", { class: `tk-band-head tk-stick-x${active ? " active" : ""}`, "data-branch": br.id, "data-y": band.y, "data-h": band.h, style: `left:${LEFT}px;top:${band.y}px;width:${HEADW}px;min-height:${Math.min(band.h, CARD_H)}px;border-color:${br.color}` },
             h("div", { class: "tk-band-title" }, foldToggle(br, false), h("i", { style: `background:${br.color}` }),
                 nameField(br),
                 active ? h("span", { class: "hint" }, _t("takes.selection")) : null),
-            br.base && br.base.takes ? h("div", { class: "hint tk-band-base" }, _t("takes.takes_over", { k: br.base.takes.filter(Boolean).length,
-                name: (branchesList().find((b) => b.id === br.base.from) || { name: br.base.from }).name })) : null,
             h("div", { class: "hint" }, _t("takes.mp_ref", { width: br.width, height: br.height, v2: ((br.width * br.height) / (1024 * 1024)).toFixed(2).replace(/0$/, "").replace(".", H3I18n.decimal()), v3: br.ref_image_size || "max" })),
             !free ? h("div", { class: "hint" }, "♪ " + (br.song ? br.song.split("/").pop() : _t("takes.no_song"))) : null,
             h("div", { class: "tk-inline", style: "margin-top:6px" },
@@ -884,7 +1151,9 @@
         const branch = T.resolved?.branch || defBranch();
         const br = branchesList().find((b) => b.id === branch) || {};
         const leaf = last ? chosen[last] : null;
-        const chain = Array.from({ length: last }, (_v, k) => `${k + 1}`).join(" → ");
+        const chain = chainLabel(Object.keys(chosen).map(Number));
+        let from = last;                          // 0.53.9: the portion assembled, back to the last gap
+        while (from > 1 && chosen[from - 1]) from--;
         const total = (p.clips || []).length;
         let end = 0;
         if (last && H3.framesLegal(p)) { const rows = H3.timeline(p); end = rows[last - 1] ? rows[last - 1].end - H3.finalStart(p) : 0; }
@@ -901,9 +1170,9 @@
                 try {          // the take is not made yet: the assembly starts after its generation
                     const made = await T.studio.assembleAfter(job.id);
                     if (!T.jobs.some((j) => j.id === made.id)) T.jobs.push(made);
-                    toast(_t("takes.assembly_of_clips_1_to_planned", { index: last })); studioPollSoon(300);
+                    toast(_t("takes.assembly_of_clips_planned", { a: made.first || 1, b: made.clips || last })); studioPollSoon(300);
                 } catch (err) { alert(err.message); }
-            } }, _t("takes.assemble_1", { index: last })) : null);
+            } }, assembleLabel(from, last)) : null);
     }
     // ▶▶ : generates the clips that have no take yet, each one after the one before: the master line of a branch (band
     // header), or the selected twig (selection bar). Its tooltip comes from a dry run on the server, asked again when
@@ -978,7 +1247,7 @@
         for (const br of branchesList()) {
             if (isFolded(br.id)) {        // folded: a thin band, nothing of its tree is drawn
                 const count = Object.values(T.takes || {}).flat().filter((r) => branchOfRecord(r) === br.id).length;
-                const running = T.jobs.filter((j) => j.kind !== "assemble" && ["queued", "running"].includes(j.status) && (j.branch || def) === br.id).length;
+                const running = T.jobs.filter((j) => j.kind === "clip" && ["queued", "running"].includes(j.status) && (j.branch || def) === br.id).length;
                 bands.push({ branch: br, y, h: FOLD_H, folded: true, count, running });
                 y += FOLD_H + BAND_GAP;
                 continue;
@@ -986,17 +1255,6 @@
             const items = [], keyOfToken = {};
             const startKey = startCol() ? "v:" + br.id : null;
             if (startKey) items.push({ key: startKey, kind: "startvideo", index: 0, order: -1, branch: br.id });
-            // a duplicated branch: the clips it takes over come first, shown dimmed (⇡ the branch they come from)
-            const base = (br.base && br.base.takes) || [];
-            base.forEach((id, k) => {
-                const record = id ? recordOf(k + 1, id) : null;
-                if (!record) return;
-                const key = `t:${id}@${br.id}`;
-                // 0.49: after a clip left free, it hangs on the branch's own take of that clip (or on its empty box)
-                items.push({ key, kind: "take", index: k + 1, record, order: -1, reusedIn: br.id, afterHole: k > 0 && !base[k - 1],
-                    reusedPrev: k && base[k - 1] ? `t:${base[k - 1]}@${br.id}` : null });
-                keyOfToken[`${k + 1}:${tokenOf(id)}`] = key;
-            });
             for (let index = 1; index <= n; index++) {
                 const list = (T.takes[index] || []).filter((r) => branchOfRecord(r) === br.id).sort((a, b) => (a.saved_at || 0) - (b.saved_at || 0));
                 for (const record of list) {
@@ -1010,13 +1268,13 @@
                     keyOfToken[`${index}:${job.token}`] = key;
                 }
             }
-            // the master line (0.48): the clips taken over, then the takes made from the master plan itself, one per
-            // clip, first in the tree (its top row); its empty cells follow it, the first one can be generated
+            // the master line (0.48): the takes made from the master plan itself (0.60: those copied into a duplicated
+            // branch too), one per clip, first in the tree (its top row); its empty cells follow it
             const master = (T.masters || {})[br.id] || { clips: [] };
             const lineAt = {};
             for (const it of items) {
                 const st = it.kind === "take" ? ((it.record || {}).studio || {}) : it.kind === "ghost" ? (((it.job || {}).record || {}).studio || {}) : {};
-                const on = it.reusedIn || (it.kind === "take" && st.line) || (it.kind === "ghost" && st.line && !["error", "cancelled"].includes(it.job.status));
+                const on = (it.kind === "take" && st.line) || (it.kind === "ghost" && st.line && !["error", "cancelled"].includes(it.job.status));
                 if (on && !lineAt[it.index]) { it.line = true; it.order = -1; lineAt[it.index] = it; }
             }
             for (const it of items) {
@@ -1024,10 +1282,6 @@
                 it.parent = null;
                 if (it.index === 1 && startKey && clip.continue) { it.parent = startKey; edges.push({ from: startKey, to: it.key, cls: "start" }); }
                 if (it.index <= 1) continue;
-                if (it.reusedIn) {
-                    if (it.reusedPrev) { it.parent = it.reusedPrev; edges.push({ from: it.reusedPrev, to: it.key, cls: "reused" }); }
-                    continue;
-                }
                 // every take hangs on the take before it: the one it continues (↪) or the one it was timed after (✂)
                 // (a take of the master line stays on it, even when a new scene could follow the selection)
                 const pred = it.kind === "take" ? (it.line ? predOf(it.record) : effPred(it.record, it.index)) : it.job.predecessor;
@@ -1038,44 +1292,44 @@
             const local = {};
             for (const it of items) local[it.key] = it;
             for (const it of items) if (it.parent && !local[it.parent]) it.parent = null;
+            // 0.54.2: a take of the line without a take before it (a new scene launched alone, or whose take before was
+            // deleted) stays on the line, after the line's take of the clip before when there is one
+            for (const it of items) {
+                if (!it.line || it.parent || it.index <= 1) continue;
+                const before = lineAt[it.index - 1];
+                if (before) { it.parent = before.key; edges.push({ from: before.key, to: it.key, cls: "cut" }); }
+            }
             let end = 0;
             while (lineAt[end + 1]) end++;
             let prevKey = end ? lineAt[end].key : (startKey && (master.clips[0] || {}).continue ? startKey : null);
             const idOf = (it) => (!it ? null : it.kind === "ghost" ? it.job.take_id : it.kind === "take" ? it.record.id : null);
-            // 0.49: the clips taken over after clips left free: on the master line, after the box (or the take) of the
-            // clip before
-            for (let idx = end + 1; idx <= Math.max(master.clips.length, base.length); idx++) {
+            for (let idx = end + 1; idx <= master.clips.length; idx++) {
                 const at = lineAt[idx];
                 if (at) {
-                    if (at.reusedIn && at.afterHole) {
+                    // 0.53.6: a new scene of the line generated before the clip ahead of it: after that clip's box
+                    if (!at.parent && prevKey) {
                         at.parent = prevKey;
-                        at.reusedAfter = idOf(local[prevKey]);
-                        if (prevKey) edges.push({ from: prevKey, to: at.key, cls: local[prevKey] && local[prevKey].kind === "cell" ? "cell" : "reused" });
+                        edges.push({ from: prevKey, to: at.key, cls: local[prevKey] && local[prevKey].kind === "cell" ? "cell" : "cut" });
                     }
                     prevKey = at.key;
                     continue;
                 }
                 if (idx > master.clips.length) break;
-                const before = idx === end + 1 && end ? lineAt[end] : null;
+                const before = lineAt[idx - 1] || null;
+                // 0.53.6: the next cell, and any cell that starts a scene (it needs nothing of the clip before)
+                const sceneStart = idx > 1 && !(master.clips[idx - 1] || {}).continue;
                 const cell = { key: `c:${br.id}:${idx}`, kind: "cell", index: idx, branch: br.id, order: -2, parent: prevKey,
-                    active: idx === end + 1, clip: master.clips[idx - 1],
+                    active: idx === end + 1 || sceneStart || !!before, clip: master.clips[idx - 1],
                     after: before ? idOf(before) : null };
                 items.push(cell);
                 local[cell.key] = cell;
                 if (prevKey) edges.push({ from: prevKey, to: cell.key, cls: "cell" });
                 prevKey = cell.key;
             }
-            // a clip taken over after a clip left free that has a take already (the line goes past it)
-            for (const it of items) {
-                if (!it.reusedIn || !it.afterHole || it.parent) continue;
-                const before = lineAt[it.index - 1];
-                if (before) { it.parent = before.key; it.reusedAfter = idOf(before); edges.push({ from: before.key, to: it.key, cls: "reused" }); }
-            }
             // an empty box to the right of each end of the branch: the next clip, to generate after this take
             const hasChild = new Set(items.filter((it) => it.parent).map((it) => it.parent));
             for (const it of [...items]) {
                 if (it.kind === "startvideo" || it.kind === "cell" || hasChild.has(it.key)) continue;
-                if (it.reusedIn && base[it.index]) continue;
                 if (it.kind === "ghost" && ["error", "cancelled", "done"].includes(it.job.status)) continue;
                 const slot = { key: "s:" + it.key, kind: "slot", index: it.index + 1, parent: it.key, order: Infinity, branch: br.id,
                     token: it.kind === "take" ? tokenOf(it.record.id) : it.job.token, after: it };
@@ -1148,8 +1402,7 @@
         const clip = p.clips[index - 1];
         const res = T.resolved[index] || { takes: {} };
         const [state, why] = res.takes[record.id] || ["other", ""];
-        const reused = node.reusedIn || null;
-        const band = reused || branchOfRecord(record);
+        const band = branchOfRecord(record);
         const chosen = res.chosen === record.id && T.resolved.branch === band;
         const video = thumbVideo("t:" + record.id, () => {
             const v = h("video", { muted: true, loop: true, playsinline: true, preload: "auto" });
@@ -1158,18 +1411,13 @@
         });
         if (!video.dataset.loading && hasPreview(record.id)) { video.dataset.loading = "1"; attachThumb(video, record.id); }
         const branch = branchOfRecord(record);
-        // (0.48.2) a take taken over from another branch can be made again too: the variant belongs to this band's branch
-        // 0.49: a clip taken over after a clip left free waits for the branch's take of that clip
-        const waits = reused && node.afterHole && !node.reusedAfter;
         const actions = h("div", { class: "tk-actions" },
-            h("button", { class: "small tk-retake", disabled: waits || null,
-                title: waits ? _t("takes.portion_waits_title", { index: index - 1 }) : reused ? _t("takes.new_take_reused_title", { index }) : _t("takes.new_take_panel_title", { index }),
-                onclick: (e) => { e.stopPropagation(); launchFork(index, record, reused ? band : null, reused && node.afterHole ? node.reusedAfter : undefined); } }, _t("takes.new_take_short")),
-            h("button", { class: "small tk-next", disabled: waits || null, title: waits ? _t("takes.portion_waits_title", { index: index - 1 }) : _t("takes.next_clip_panel_title", { index: index + 1 }),
+            h("button", { class: "small tk-retake", title: _t("takes.new_take_panel_title", { index }),
+                onclick: (e) => { e.stopPropagation(); launchFork(index, record); } }, _t("takes.new_take_short")),
+            h("button", { class: "small tk-next", title: _t("takes.next_clip_panel_title", { index: index + 1 }),
                 onclick: (e) => { e.stopPropagation(); launchNext(index + 1, record.id, band); } }, _t("takes.next_clip_short")));
-        const from = reused ? (branchesList().find((b) => b.id === branch) || { name: branch }).name : null;
         return h("div", {
-            class: `tk-card ${chosen ? "chosen" : state}${reused ? " tk-reused" : ""}${T.highlight && T.highlight.has && T.highlight.has(record.id) ? " tk-hl" : ""}`, "data-take": record.id,
+            class: `tk-card ${chosen ? "chosen" : state}${T.highlight && T.highlight.has && T.highlight.has(record.id) ? " tk-hl" : ""}`, "data-take": record.id,
             "data-band": band,
             style: `left:${node.x}px;top:${node.y}px;width:${COLW}px;height:${CARD_H}px`,
             title: _t("takes.seed", { id: record.id, seed: record.seed, v2: when(record.saved_at), v3: why ? "\n" + why : "" }),
@@ -1179,30 +1427,325 @@
                 T.clickTimer = setTimeout(() => choose(index, record.id, false, band), 230);
             },
             ondblclick: (e) => { e.preventDefault(); clearTimeout(T.clickTimer); openViewer(index, record.id); },
-            onmouseenter: () => { if (!video.src) return; video.muted = !T.soundOnHover; video.currentTime = 0; video.play().catch(() => { video.muted = true; video.play().catch(() => {}); }); },
-            onmouseleave: () => { video.pause(); video.currentTime = Math.min(0.5, (video.duration || 1) / 3); },
+            onmouseenter: () => { if (!video.src) return; video.muted = !T.soundOnHover; video.currentTime = spanStart(video); video.play().catch(() => { video.muted = true; video.play().catch(() => {}); }); },
+            onmouseleave: () => { video.pause(); restSpan(video); },
         },
             branch ? h("i", { class: "tk-branch-mark", style: `background:${branchColor(branch)}` }) : null,
-            reused ? h("span", { class: "tk-reused-tag", title: _t("takes.taken_over_from", { name: from }) }, "⇡ " + from) : null,
+            copyBadge(record),
             record.studio ? badges(record.studio.upscale, record.studio.upscale ? _t("takes.latent_upscale_summary", { summary: record.studio.upscale.summary }) : "", record.studio.extra_loras) : null,
             h("div", { class: "tk-thumb" }, hasPreview(record.id) ? video : h("span", { class: "hint" }, _t("takes.no_preview")),
                 h("span", { class: "tk-dur", title: _t("takes.clip_length") }, clipLength(record.frames || (clip || {}).frames)),
-                node.line && !reused ? h("span", { class: "tk-line-tag", title: _t("takes.line_take_title") }, _t("takes.line_take_tag")) : null),
-            h("div", { class: "tk-meta" }, h("span", { class: "tk-seedbox" }, chosen ? "✓ " : "", reused ? h("span", { class: "hint" }, String(record.seed ?? "")) : seedField(record, (seed) => {
+                node.line ? h("span", { class: "tk-line-tag", title: _t("takes.line_take_title") }, _t("takes.line_take_tag")) : null),
+            h("div", { class: "tk-meta" }, h("span", { class: "tk-seedbox" }, chosen ? "✓ " : "", seedField(record, (seed) => {
                 // the same take again with another seed: same portion of plan, same settings
                 generate(index, { after: effPred(record, index), planFrom: record.id, seed, branch, ...takeSettings(record) });
             })), h("span", { class: "hint" }, when(record.saved_at))),
             actions,
-            reused ? null : h("button", { class: "small danger tk-del", title: _t("trash.delete_take_title"),
+            h("button", { class: "small danger tk-del", title: _t("trash.delete_take_title"),
                 onclick: (e) => { e.stopPropagation(); window.H3Trash.deleteTake(index, record.id); } }, "🗑"),
+            ...vsrBits(record),
+            ...facesBits(record),
             planButton(index, record),
-            leafButton(index, record, reused ? band : null));
+            leafButton(index, record));
+    }
+    // 0.60: a take copied into a duplicated branch: ⧉; hovering it lights the take it was copied from, clicking it
+    // brings the view there (the copy has no link with it: it is a take of its own branch)
+    function copyBadge(record) {
+        const from = (record.studio || {}).copy_of;
+        if (!from || !from.take) return null;
+        const original = recordAny(from.take);
+        const name = (branchesList().find((b) => b.id === from.branch) || {}).name;
+        const title = original && name ? _t("takes.copy_of", { name }) : _t("takes.copy_of_deleted");
+        const light = (on) => {
+            for (const el of document.querySelectorAll(`#takesView .tk-card[data-take="${CSS.escape(from.take)}"]`)) el.classList.toggle("tk-origin", on);
+        };
+        return h("span", { class: `tk-copy-tag${original ? "" : " gone"}`, title,
+            onmouseenter: () => light(true), onmouseleave: () => light(false),
+            onclick: (e) => {
+                e.stopPropagation();
+                if (!original) return;
+                light(false);
+                const br = branchOfRecord(original);
+                if (isFolded(br)) setFolded(br, false);
+                setTimeout(() => {
+                    centreOnTake(from.take);
+                    for (const el of document.querySelectorAll(`#takesView .tk-card[data-take="${CSS.escape(from.take)}"]`)) {
+                        el.classList.remove("tk-flash"); void el.offsetWidth; el.classList.add("tk-flash");
+                    }
+                }, 60);
+            },
+            ondblclick: (e) => e.stopPropagation() }, "⧉");
+    }
+
+    // ---------------------------------------------------------------- 0.55: RelayVSR (a take, a video ×2 / ×4)
+    function vsrScalesOf(id) { return ((T.vsr && T.vsr.takes) || {})[id] || []; }
+    function vsrRunning(id) {
+        return T.jobs.filter((j) => j.kind === "vsr" && j.source_take === id && ["queued", "running"].includes(j.status)).map((j) => j.vsr);
+    }
+    function vsrBits(record) {
+        if (!hasPreview(record.id)) return [];
+        const have = vsrScalesOf(record.id), busy = vsrRunning(record.id);
+        const open = (e) => { e.stopPropagation(); vsrDialog({ take: record }); };
+        return [
+            have.length || busy.length ? h("span", { class: `tk-vsr-badge${busy.length && !have.length ? " busy" : ""}`,
+                title: have.length ? _t("vsr.badge_title", { scales: have.map((s) => "×" + s).join(", ") }) : _t("vsr.running", { scale: busy.join(", ") }),
+                onclick: open, ondblclick: (e) => e.stopPropagation() },
+                have.length ? have.map((s) => "×" + s).join(" ") : "×" + busy.join(" ") + " …") : null,
+            h("button", { class: "small tk-vsr-btn", title: _t("vsr.title_take"), onclick: open, ondblclick: (e) => e.stopPropagation() }, "⤢"),
+        ];
+    }
+    function vsrScaleChoice(disabledWhy) {
+        const av = (T.vsr && T.vsr.available) || null;
+        const scales = (T.vsr && T.vsr.scales) || [2, 4];
+        const def = (T.vsr && T.vsr.default) || 2;
+        const rows = scales.map((s) => ({ s, why: disabledWhy(s) || (av && av[s] && !av[s].ok ? _t("vsr.unavailable", { what: av[s].missing.join(", ") }) : null) }));
+        // ×2 by default; the other one when ×2 cannot be made here
+        let pick = (rows.find((r) => r.s === def && !r.why) || rows.find((r) => !r.why) || {}).s ?? null;
+        const box = h("div", { class: "tk-vsr-scales" }, rows.map(({ s, why }) => h("label", { class: "tk-inline", title: why || "" },
+            h("input", { type: "radio", name: "vsrScale", value: String(s), disabled: why ? true : null, checked: s === pick || null, onchange: () => { pick = s; } }),
+            h("b", {}, "×" + s), h("span", { class: "hint" }, why ? "— " + why : _t("vsr.scale_hint_" + s)))));
+        return { box, value: () => pick };
+    }
+    function vsrDialog({ take, exp }) {
+        const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); };
+        const onKey = (e) => { if (e.key === "Escape") close(); };
+        const have = take ? vsrScalesOf(take.id) : [], busy = take ? vsrRunning(take.id) : [];
+        const choice = vsrScaleChoice((s) => (have.includes(s) ? _t("vsr.already_there") : busy.includes(s) ? _t("vsr.running", { scale: s }) : null));
+        const rows = have.map((s) => {
+            const rel = `upscaled/${take.id}_x${s}.mp4`;
+            return h("div", { class: "tk-inline tk-vsr-row" },
+                h("b", {}, "×" + s), h("span", { class: "hint" }, take.width ? `${take.width * s} × ${take.height * s}` : ""), h("span", { style: "flex:1" }),
+                h("button", { class: "small tk-vsr-play", onclick: () => { close(); openExport({ file: rel, name: `${take.id}_x${s}`, clips: take.clip, take: take.id }); } }, _t("vsr.play", { scale: s })),
+                h("a", { class: "small button tk-vsr-dl", href: T.studio.viewUrl(rel), download: `${take.id}_x${s}.mp4`, title: _t("vsr.download_title") }, "⬇"),
+                h("button", { class: "small danger tk-vsr-del", title: _t("vsr.delete_title"), onclick: async () => {
+                    if (!(await H3Dialog.confirm(_t("vsr.delete_confirm", { scale: s }), { ok: _t("takes.delete_video_ok"), danger: true }))) return;
+                    try { T.vsr = await T.studio.vsrDelete(take.id, s); close(); renderTakes(); toast(_t("vsr.deleted", { scale: s })); } catch (err) { alert(err.message); }
+                } }, "🗑"));
+        });
+        const go = h("button", { class: "primary tk-vsr-go", disabled: choice.value() === null ? true : null, onclick: async () => {
+            const scale = Number((overlay.querySelector("input[name=vsrScale]:checked") || {}).value || choice.value());
+            if (!scale) return;
+            try {
+                const job = take ? await T.studio.vsrTake(take.id, scale) : await T.studio.vsrExport(exp.file, scale);
+                if (job && job.id && !T.jobs.some((j) => j.id === job.id)) T.jobs.push(job);
+                close();
+                toast(take ? _t("vsr.planned_take", { scale }) : _t("vsr.planned_export", { scale, name: exp.name }));
+                studioPollSoon(300); renderTakes();
+            } catch (err) { alert(err.message); }
+        } }, _t("vsr.go"));
+        const overlay = h("div", { class: "tk-modal", onclick: (e) => { if (e.target === overlay) close(); } },
+            h("div", { class: "tk-box tk-vsr-box" },
+                h("div", { class: "tk-box-head" }, h("b", {}, _t("vsr.dialog_title")),
+                    h("span", { class: "hint" }, take ? _t("vsr.of_take", { clip: take.clip || "?" }) : `${exp.name}.mp4`), h("span", { style: "flex:1" }),
+                    h("button", { onclick: close }, _t("takes.close"))),
+                rows.length ? h("div", { class: "tk-vsr-have" }, h("div", { class: "hint" }, _t("vsr.versions")), rows) : null,
+                T.vsr && !T.vsr.available ? h("p", { class: "hint" }, _t("vsr.comfy_unknown")) : null,
+                choice.box,
+                h("p", { class: "hint" }, take ? _t("vsr.take_hint") : _t("vsr.export_hint")),
+                h("div", { class: "tk-inline", style: "justify-content:flex-end" }, go)));
+        document.body.append(overlay);
+        document.addEventListener("keydown", onKey);
+    }
+
+    // ---------------------------------------------------------------- 0.61: faces refined (FaceRefine)
+    function facesSheet(id) { return ((T.faces && T.faces.takes) || {})[id] || null; }
+    function facesRunning(id) {
+        return T.jobs.some((j) => j.kind === "faces" && j.source_take === id && ["queued", "running"].includes(j.status));
+    }
+    function facesUrl(id) {
+        const sheet = facesSheet(id);
+        return sheet ? T.studio.viewUrl(`faces/${id}.mp4`) + `&v=${Math.round((sheet.made || 0) * 1000)}` : null;
+    }
+    function facesBits(record) {
+        if (!hasPreview(record.id)) return [];
+        const sheet = facesSheet(record.id), busy = facesRunning(record.id);
+        const open = (e) => { e.stopPropagation(); facesDialog(record); };
+        return [
+            sheet || busy ? h("span", { class: `tk-faces-badge${busy ? " busy" : ""}`,
+                title: busy ? _t("faces.running_title") : _t("faces.badge_title", { count: (sheet.faces || []).length }),
+                onclick: open, ondblclick: (e) => e.stopPropagation() }, busy ? "☺ …" : "☺") : null,
+            h("button", { class: "small tk-faces-btn", title: _t("faces.button_title"), onclick: open, ondblclick: (e) => e.stopPropagation() }, "☺"),
+        ];
+    }
+    // the take beside its refined version (the viewer's « edited » modes): the refined one leads, with its sound
+    function openFacesCompare(index, record, z) {
+        const video = h("video", { autoplay: true, loop: true });
+        video.src = facesUrl(record.id);
+        const sp = spanPlayer(video, record, index);
+        const url = T.studio.viewUrl(`takes/clip_${String(index).padStart(3, "0")}/${record.id}.mp4`);
+        const cmp = compareView(index, record, video, sp, { url });
+        if (!cmp) return;
+        // 0.62.3: on the frame shown, each face's strength (MultiRef's mask), paste weight and magnification
+        const curves = ((facesSheet(record.id) || {}).curves) || [];
+        const values = h("div", { class: "hint tk-faces-values" });
+        let alive = true, shown = -1;
+        const fmt = (v) => (typeof v === "number" ? v.toFixed(2) : "—");
+        const showValues = () => {
+            if (!alive) return;
+            const k = Math.max(0, Math.floor(video.currentTime * 24 + 1e-3));
+            if (k !== shown) {
+                shown = k;
+                values.replaceChildren(h("b", {}, _t("faces.values_frame", { frame: k + 1 })), ...curves.map((c, n) => {
+                    const at = (a) => (Array.isArray(a) && a.length ? a[Math.min(k, a.length - 1)] : null);
+                    const side = at(c.sizes);
+                    return h("span", { class: "tk-faces-value" }, _t("faces.values_row", { n: n + 1, strength: fmt(at(c.strength)), weight: fmt(at(c.weight)),
+                        mag: side ? (512 / side).toFixed(2) : "—" }));
+                }));
+            }
+            requestAnimationFrame(showValues);
+        };
+        if (curves.length) requestAnimationFrame(showValues);
+        const close = () => { alive = false; video.pause(); sp.stop(); cmp.stop(); overlay.remove(); document.removeEventListener("keydown", onKey); };
+        const onKey = (e) => { if (e.key === "Escape") close(); };
+        const overlay = h("div", { class: "tk-modal tk-faces-compare", style: z ? `z-index:${z}` : null, onclick: (e) => { if (e.target === overlay) close(); } },
+            h("div", { class: "tk-box tk-cmp-box" },
+                h("div", { class: "tk-box-head" }, h("b", {}, _t("faces.compare_title", { clip: index })),
+                    h("span", { class: "hint" }, _t("faces.compare_hint", { count: ((facesSheet(record.id) || {}).faces || []).length })),
+                    h("span", { style: "flex:1" }), cmp.modes, sp.button, h("button", { onclick: close }, _t("takes.close"))),
+                cmp.view, curves.length ? values : null));
+        document.body.append(overlay);
+        document.addEventListener("keydown", onKey);
+    }
+    // the window of a take: click the faces to refine on its picture (a numbered dot each, on the frame clicked), a
+    // strength each, then « Refine ». The faces already refined are there: adding one is one pass more on the refined
+    // version, removing or changing one makes them all again from the take.
+    function facesDialog(record) {
+        const index = record.clip || Number(Object.keys(T.takes || {}).find((k) => (T.takes[k] || []).some((r) => r.id === record.id))) || 0;
+        const st = T.faces || {};
+        const sheet = facesSheet(record.id);
+        const w = Number(record.width) || 0, hh = Number(record.height) || 0;
+        const total = (Number(record.frames) || 0) + Number((record.studio || {}).tail || 0);
+        const fps = 24, maxFaces = st.max_faces || 6, def = st.strength || 0.9;
+        const lo = st.min || 0.3, hi = st.max || 0.99;
+        const defNear = st.near || 0.3, nlo = st.near_min || 0.1, nhi = st.near_max || 0.99;
+        let list = JSON.parse(JSON.stringify((sheet && sheet.faces) || []));
+        const video = h("video", { class: "tk-faces-video", muted: true, playsinline: true, preload: "auto", loop: true });
+        video.muted = true;
+        if (sheet) video.src = facesUrl(record.id); else previewUrl(record.id).then((u) => { if (u) video.src = u; });
+        const dots = h("div", { class: "tk-faces-dots" });
+        const stage = h("div", { class: "tk-faces-stage", style: `aspect-ratio:${w}/${hh};--ar:${(w / Math.max(1, hh)).toFixed(4)}`, title: _t("faces.stage_title") }, video, dots);
+        const frameOf = () => Math.max(0, Math.min(total - 1, Math.round(video.currentTime * fps)));
+        const seek = h("input", { type: "range", class: "tk-faces-seek", min: 0, max: Math.max(0, total - 1), step: 1, value: 0 });
+        const flabel = h("span", { class: "hint tk-faces-frame" });
+        const play = h("button", { class: "small" }, "▶");
+        const rows = h("div", { class: "tk-faces-list" });
+        const note = h("p", { class: "hint tk-faces-note" });
+        const go = h("button", { class: "primary tk-faces-go" }, _t("faces.go"));
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const how = () => {
+            const old = (sheet && sheet.faces) || [];
+            if (!list.length) return "none";
+            if (old.length && same(list, old)) return "same";
+            if (old.length && list.length > old.length && same(list.slice(0, old.length), old)) return "add";
+            return "redo";
+        };
+        const toFrame = (f) => { video.pause(); video.currentTime = (Math.max(0, Math.min(total - 1, f)) + 0.5) / fps; };
+        const draw = () => {
+            const now = frameOf();
+            seek.value = String(now);
+            flabel.textContent = _t("faces.frame", { frame: now + 1, total });
+            play.textContent = video.paused ? "▶" : "❚❚";
+            dots.replaceChildren(...list.map((f, k) => h("span", { class: `tk-faces-dot${Math.abs(f.frame - now) <= 1 ? " here" : ""}`,
+                style: `left:${(100 * f.x / w).toFixed(3)}%;top:${(100 * f.y / hh).toFixed(3)}%`,
+                title: _t("faces.dot_title", { n: k + 1, frame: f.frame + 1 }),
+                onclick: (e) => { e.stopPropagation(); toFrame(f.frame); } }, String(k + 1))));
+        };
+        const drawList = () => {
+            rows.replaceChildren(...(list.length ? list.map((f, k) => {
+                if (f.near === undefined) f.near = Math.min(defNear, f.strength);
+                const val = h("span", { class: "tk-faces-val" }, f.strength.toFixed(2));
+                // 0.62.3: the strength near (a face no longer magnified), never above the strength
+                const nval = h("span", { class: "tk-faces-val" }, f.near.toFixed(2));
+                const near = h("input", { type: "range", class: "tk-faces-near", min: nlo, max: nhi, step: 0.01, value: f.near, title: _t("faces.near_title"),
+                    oninput: (e) => { f.near = Math.min(f.strength, Math.round(Number(e.target.value) * 100) / 100); e.target.value = f.near;
+                        nval.textContent = f.near.toFixed(2); update(); } });
+                return h("div", { class: "tk-inline tk-faces-row" },
+                    h("b", {}, String(k + 1)),
+                    h("button", { class: "small", title: _t("faces.goto_title"), onclick: () => toFrame(f.frame) }, _t("faces.frame_short", { frame: f.frame + 1 })),
+                    h("span", { class: "hint" }, _t("faces.strength")),
+                    h("input", { type: "range", class: "tk-faces-strength", min: lo, max: hi, step: 0.01, value: f.strength,
+                        oninput: (e) => { f.strength = Math.round(Number(e.target.value) * 100) / 100; val.textContent = f.strength.toFixed(2);
+                            if (f.near > f.strength) { f.near = f.strength; near.value = f.near; nval.textContent = f.near.toFixed(2); }
+                            update(); } }),
+                    val,
+                    h("span", { class: "hint" }, _t("faces.near")), near, nval,
+                    h("span", { style: "flex:1" }),
+                    h("button", { class: "small danger tk-faces-remove", title: _t("faces.remove_title"),
+                        onclick: () => { list.splice(k, 1); drawList(); draw(); update(); } }, "✕"));
+            }) : [h("p", { class: "hint" }, _t("faces.click_hint"))]));
+        };
+        const av = st.available;
+        const running = facesRunning(record.id);
+        const update = () => {
+            const k = how();
+            const bits = [];
+            if (k === "add") bits.push(_t("faces.will_add", { count: list.length - sheet.faces.length }));
+            else if (k === "redo") bits.push(_t("faces.will_redo", { count: list.length }));
+            else if (k === "same") bits.push(_t("faces.nothing_changed"));
+            if ((k === "add" || k === "redo") && vsrScalesOf(record.id).length) bits.push(_t("faces.vsr_stale"));
+            if (av && !av.ok) bits.push(_t("faces.unavailable", { what: av.missing.join(", ") }));
+            else if (!av) bits.push(_t("faces.comfy_unknown"));
+            if (running) bits.push(_t("faces.running_title"));
+            note.textContent = bits.join(" ");
+            go.disabled = !(k === "add" || k === "redo") || running || (av && !av.ok) || null;
+        };
+        stage.addEventListener("click", (e) => {
+            if (e.target !== video && e.target !== dots) return;
+            if (list.length >= maxFaces) { toast(_t("faces.too_many", { count: maxFaces })); return; }
+            video.pause();
+            const r = stage.getBoundingClientRect();
+            const x = Math.max(0, Math.min(w - 1, Math.round((e.clientX - r.left) / r.width * w)));
+            const y = Math.max(0, Math.min(hh - 1, Math.round((e.clientY - r.top) / r.height * hh)));
+            list.push({ x, y, frame: frameOf(), strength: def, near: Math.min(defNear, def) });
+            drawList(); draw(); update();
+        });
+        seek.oninput = () => toFrame(Number(seek.value));
+        play.onclick = () => (video.paused ? video.play().catch(() => {}) : video.pause());
+        let alive = true;
+        const tick = () => { if (!alive) return; draw(); setTimeout(() => requestAnimationFrame(tick), 80); };
+        const close = () => { alive = false; video.pause(); overlay.remove(); document.removeEventListener("keydown", onKey); };
+        const onKey = (e) => { if (e.key === "Escape" && !document.querySelector(".tk-faces-compare, .h3-dlg")) close(); };
+        go.onclick = async () => {
+            go.disabled = true;
+            try {
+                const job = await T.studio.facesTake(record.id, list);
+                if (job && job.id && !T.jobs.some((j) => j.id === job.id)) T.jobs.push(job);
+                close();
+                toast(_t("faces.planned", { clip: index }));
+                studioPollSoon(300); renderTakes();
+            } catch (err) { alert(err.message); update(); }
+        };
+        const extra = sheet ? [
+            h("button", { class: "small tk-faces-open-cmp", onclick: () => openFacesCompare(index, record, 1001) }, _t("faces.compare_button")),
+            h("a", { class: "small button tk-vsr-dl", href: T.studio.viewUrl(`faces/${record.id}.mp4`), download: `${record.id}_faces.mp4`, title: _t("faces.download_title") }, "⬇"),
+            h("button", { class: "small danger tk-faces-del", title: _t("faces.delete_title"), onclick: async () => {
+                if (!(await H3Dialog.confirm(_t("faces.delete_confirm"), { ok: _t("takes.delete_video_ok"), danger: true }))) return;
+                try { T.faces = await T.studio.facesDelete(record.id); try { T.vsr = await T.studio.vsrState(); } catch (_) { /* later */ }
+                    close(); renderTakes(); toast(_t("faces.deleted")); } catch (err) { alert(err.message); }
+            } }, "🗑"),
+        ] : [];
+        const overlay = h("div", { class: "tk-modal", onclick: (e) => { if (e.target === overlay) close(); } },
+            h("div", { class: "tk-box tk-faces-box" },
+                h("div", { class: "tk-box-head" }, h("b", {}, _t("faces.dialog_title")),
+                    h("span", { class: "hint" }, _t("faces.of_take", { clip: index || "?" }) + (sheet ? " — " + _t("faces.refined_shown") : "")),
+                    h("span", { style: "flex:1" }), ...extra, h("button", { onclick: close }, _t("takes.close"))),
+                stage,
+                h("div", { class: "tk-inline tk-faces-controls" }, play, seek, flabel),
+                rows, note,
+                h("p", { class: "hint" }, _t("faces.hint")),
+                h("div", { class: "tk-inline", style: "justify-content:flex-end" }, go)));
+        document.body.append(overlay);
+        document.addEventListener("keydown", onKey);
+        video.addEventListener("loadeddata", () => { if (list.length) toFrame(list[list.length - 1].frame); draw(); }, { once: true });
+        drawList(); draw(); update();
+        requestAnimationFrame(tick);
     }
 
     // on every take, shown when the mouse is over the card: assembles the twig ending with it (clips 1 to this one)
-    function leafButton(index, record, band) {
-        return h("button", { class: "small tk-asm-btn", title: _t("takes.assemble_clips_1_to_along_this", { index }),
-            onclick: (e) => { e.stopPropagation(); assemble(index, record.id, band); } }, _t("takes.assemble_1", { index }));
+    function leafButton(index, record) {
+        const from = portionStart(index, record.id);
+        return h("button", { class: "small tk-asm-btn", title: _t("takes.assemble_clips_along_this", { a: from, b: index }),
+            onclick: (e) => { e.stopPropagation(); assemble(index, record.id); } }, assembleLabel(from, index));
     }
     function parseSeed(text) {
         const t = String(text).trim();
@@ -1257,16 +1800,19 @@
         const job = node.job, index = node.index;
         const pct = job.progress ? Math.round(100 * job.progress.value / Math.max(1, job.progress.max)) : 0;
         const live = job.status === "queued" || job.status === "running";
+        // 0.52.4: an edited video: until the live preview comes, the card shows the slice the clip edits
+        const src = job.kind === "clip" && live && !job.preview ? sourceThumb(index, job.branch || defBranch(), job.id) : null;
         const picked = live && job.take_id && T.resolved && T.resolved[index] && T.resolved[index].chosen === job.take_id && T.resolved.branch === (job.branch || defBranch());
-        return h("div", { class: `tk-card tk-ghost ${job.status}${picked ? " chosen" : ""}`, "data-job": job.id, "data-take": job.take_id || null, style: `left:${node.x}px;top:${node.y}px;width:${COLW}px;height:${CARD_H}px`, title: job.error || (job.preview ? _t("takes.double_click_larger_preview") : ""),
+        return h("div", { class: `tk-card tk-ghost ${job.status}${picked ? " chosen" : ""}${src ? " has-src" : ""}`, "data-job": job.id, "data-take": job.take_id || null, style: `left:${node.x}px;top:${node.y}px;width:${COLW}px;height:${CARD_H}px`, title: job.error || (job.preview ? _t("takes.double_click_larger_preview") : ""),
             // a click chooses it like a take: the selection goes through the take it will make
             onclick: () => { if (T.dragged || !live || !job.record) return; clearTimeout(T.clickTimer); T.clickTimer = setTimeout(() => choose(index, job.take_id, false, job.branch || defBranch()), 230); },
             ondblclick: (e) => { e.preventDefault(); clearTimeout(T.clickTimer); if (job.preview) openLive(job); },
-            onmouseenter: (e) => { const v = e.currentTarget.querySelector("video.tk-live"); if (v && T.soundOnHover) v.muted = false; },
-            onmouseleave: (e) => { const v = e.currentTarget.querySelector("video.tk-live"); if (v) v.muted = true; } },
+            onmouseenter: (e) => { const v = e.currentTarget.querySelector("video.tk-live"); if (v && T.soundOnHover) v.muted = false; srcHover(src, true); },
+            onmouseleave: (e) => { const v = e.currentTarget.querySelector("video.tk-live"); if (v) v.muted = true; srcHover(src, false); } },
+            src,
             h("div", { class: "tk-thumb" }, job.preview && live
                 ? liveElement(job)
-                : h("span", { class: "tk-ghost-icon" }, job.status === "queued" ? "⏳" : job.status === "error" ? "✖" : job.status === "done" ? "✓" : "▶"),
+                : h("span", { class: `tk-ghost-icon${src ? " small" : ""}` }, job.status === "queued" ? "⏳" : job.status === "error" ? "✖" : job.status === "done" ? "✓" : "▶"),
                 job.status === "running" ? h("div", { class: "tk-progress" }, h("i", { style: `width:${pct}%` })) : null),
             h("div", { class: "tk-ghost-label" }, ghostLabel(job)),
             h("div", { class: "tk-actions show" },
@@ -1279,17 +1825,17 @@
             job.kind !== "assemble" ? badges(job.upscale, _t("takes.with_latent_upscale"), job.loras) : null,
             job.kind === "clip" && live ? planButton(job.clip, null, { job }) : null,
             live && job.kind === "clip" ? h("button", { class: "small tk-asm-btn",
-                title: _t("takes.plan_the_assembly_of_clips_1", { index }),
+                title: _t("takes.plan_the_assembly_of_clips", { a: portionStart(index, job.take_id), b: index }),
                 onclick: async (e) => {
                     e.stopPropagation();
                     try {
                         await T.studio.savePlan();
                         const made = await T.studio.assembleAfter(job.id);
                         if (!T.jobs.some((j) => j.id === made.id)) T.jobs.push(made);
-                        toast(_t("takes.assembly_of_clips_1_to_planned", { index }));
+                        toast(_t("takes.assembly_of_clips_planned", { a: made.first || 1, b: made.clips || index }));
                         studioPollSoon(300);
                     } catch (err) { alert(err.message); }
-                } }, _t("takes.assemble_1", { index })) : null);
+                } }, assembleLabel(portionStart(index, job.take_id), index)) : null);
     }
 
     // ---------------------------------------------------------------- assembled videos (Encore)
@@ -1315,10 +1861,10 @@
         const file = media && media.startVideoFile ? media.startVideoFile() : null;
         const key = file ? `s:${file}:${sv.start_frame}:${sv.end_frame}` : null;
         // a small copy of the segment only, made once by the server; the same <video> survives the redraws
-        const video = key ? thumbVideo(key, () => {
+        const video = key ? thumbVideo(key, (k) => {
             const v = h("video", { muted: true, loop: true, playsinline: true, preload: "auto" });
             v.dataset.state = "wait";
-            queueMicrotask(() => attachSegment(v, key, file, sv));      // once it is in T.thumbs
+            queueMicrotask(() => attachSegment(v, k, file, sv));      // once it is in T.thumbs
             return v;
         }) : null;
         const rest = () => { if (video && video.readyState) video.currentTime = Math.min(0.5, (video.duration || 1) / 3); };
@@ -1334,8 +1880,26 @@
                 h("span", { class: "hint" }, `${clipLength(sv.start_frame) || "0"} → ${clipLength(sv.end_frame)}`)));
     }
     // edited video: the slice of the source a clip edits, behind its « + » card (plays on hover)
-    function sourceThumb(index, branch) {
-        const p = withSegment(plan(), branch);
+    // 0.52.4: the slice is cut (ffmpeg, once, cached) only when its card comes into view
+    let srcWatch = null;
+    function whenSeen(video, go) {
+        if (!("IntersectionObserver" in window)) { queueMicrotask(go); return; }
+        if (!srcWatch) srcWatch = new IntersectionObserver((seen) => {
+            for (const e of seen) if (e.isIntersecting && e.target.__go) { const f = e.target.__go; e.target.__go = null; srcWatch.unobserve(e.target); f(); }
+        }, { rootMargin: "200px" });
+        video.__go = go;
+        requestAnimationFrame(() => srcWatch.observe(video));
+    }
+    // 0.53: the clips of a branch: the plan open for its own branch (changes not saved yet), else its master plan's lengths
+    function branchPlan(branch) {
+        const p = plan();
+        const open = T.studio.openBranch ? T.studio.openBranch() : null;
+        const line = T.studio.line ? T.studio.line(branch) : null;
+        if (!line || !open || open === branch) return p;
+        return { ...p, clips: line.map((c, i) => ({ ...((p.clips || [])[i] || {}), frames: c.frames, continue: c.continue })) };
+    }
+    function sourceThumb(index, branch, owner = "") {
+        const p = withSegment(branchPlan(branch), branch);
         if (!p.edit_video) return null;
         const media = window.H3Editor && H3Editor.media;
         const file = media && media.startVideoFile ? media.startVideoFile() : null;
@@ -1343,11 +1907,11 @@
         if (!file || !slice) return null;
         const row = H3.timeline(p)[index - 1];
         const seg = { start_frame: slice[0] + row.context, end_frame: slice[0] + slice[1] };    // what the clip shows (not its lead-in)
-        const key = `src:${branch}:${file}:${seg.start_frame}:${seg.end_frame}`;
-        const video = thumbVideo(key, () => {
+        const key = `src:${branch}:${file}:${seg.start_frame}:${seg.end_frame}${owner ? "@" + owner : ""}`;
+        const video = thumbVideo(key, (k) => {
             const v = h("video", { muted: true, loop: true, playsinline: true, preload: "auto", class: "tk-src-thumb" });
             v.dataset.state = "wait";
-            queueMicrotask(() => attachSegment(v, key, file, seg));
+            whenSeen(v, () => attachSegment(v, k, file, seg));
             return v;
         });
         return video;
@@ -1363,6 +1927,8 @@
                 video.dataset.state = "ready";
                 if (video.paused) video.currentTime = Math.min(0.5, (video.duration || 1) / 3);
                 for (const el of document.querySelectorAll(`[data-svthumb="${CSS.escape(key)}"] .tk-sv-wait`)) el.remove();
+                const card = video.closest(".tk-card");
+                if (card) for (const el of card.querySelectorAll(".tk-sv-wait")) el.remove();
             }, { once: true });
             video.src = src;
         };
@@ -1400,17 +1966,22 @@
             h("div", { class: "tk-meta" }, h("span", {}, _t("takes.video_clips_1", { clips: ex.clips })), h("span", { class: "hint" }, whenMs(ex.created))));
     }
     function openExport(ex) {
-        const close = () => { video.pause(); overlay.remove(); document.removeEventListener("keydown", onKey); };
+        const close = () => { video.pause(); if (sp) sp.stop(); overlay.remove(); document.removeEventListener("keydown", onKey); };
         const onKey = (e) => { if (e.key === "Escape") close(); };
-        const video = h("video", { controls: true, autoplay: true, loop: true, src: T.studio.viewUrl(ex.file), style: "width:100%;max-height:62vh;background:#000;border-radius:6px" });
-        const overlay = h("div", { class: "tk-modal", onclick: (e) => { if (e.target === overlay) close(); } },
+        const video = h("video", { controls: true, autoplay: true, loop: true, src: ex.url || T.studio.viewUrl(ex.file), style: "width:100%;max-height:62vh;background:#000;border-radius:6px" });
+        // 0.56: a take made larger (RelayVSR) plays like its take: the short version, the long one on demand
+        // 0.57: a take of another project (the queue's finished list): its record given, its parts from it alone
+        const record = ex.record || (ex.take ? recordAny(ex.take) : null);
+        const sp = record ? spanPlayer(video, record, record.clip, ex.record ? recordSpan(ex.record) : null) : null;
+        const overlay = h("div", { class: "tk-modal", style: ex.z ? `z-index:${ex.z}` : null, onclick: (e) => { if (e.target === overlay) close(); } },
             h("div", { class: "tk-box" },
-                h("div", { class: "tk-box-head" }, h("b", {}, `${ex.name}.mp4`),
-                    h("span", { class: "hint" }, _t("takes.clips_1_to", { v0: ex.branch_name || "", clips: ex.clips, v2: ex.size ? ex.size.join(" × ") : "", v3: whenMs(ex.created) })),
+                h("div", { class: "tk-box-head" }, h("b", {}, ex.title || `${ex.name}.mp4`),
+                    h("span", { class: "hint" }, ex.hint != null ? ex.hint : _t("takes.clips_1_to", { v0: ex.branch_name || "", clips: ex.clips, v2: ex.size ? ex.size.join(" × ") : "", v3: whenMs(ex.created) })),
                     h("span", { style: "flex:1" }),
                     ex.infos ? h("button", { title: _t("takes.how_the_video_was_made_clips"), onclick: () => window.open(T.studio.infosUrl(ex.infos), "_blank") }, "infos") : null,
+                    sp ? sp.button : null,
                     h("button", { onclick: close }, _t("takes.close"))),
-                video));
+                sp ? h("div", { class: "tk-span-view" }, video, sp.controls) : video));
         document.body.append(overlay);
         document.addEventListener("keydown", onKey);
     }
@@ -1418,7 +1989,7 @@
     // an empty cell of the master line: the clip of the master plan, generated once, in order (the first one only)
     function cellCard(cell) {
         const clip = cell.clip || {};
-        const src = cell.active ? sourceThumb(cell.index, cell.branch) : null;     // an edited video: the slice this clip edits
+        const src = sourceThumb(cell.index, cell.branch);     // an edited video: the slice this clip edits (0.52.4: every cell)
         return h("div", { class: `tk-card tk-cell${cell.active ? " active" : ""}${src ? " has-src" : ""}`, "data-cell": `${cell.branch}:${cell.index}`,
             style: `left:${cell.x}px;top:${cell.y}px;width:${COLW}px;height:${CARD_H}px`,
             title: cell.active ? _t("takes.line_cell_title", { index: cell.index }) + (src ? "\n" + _t("takes.edit_source_hint") : "")
@@ -1458,7 +2029,9 @@
         try { localStorage.setItem("h3clipplan.view", JSON.stringify({ mapCorner: T.mapCorner, mapOpen: T.mapOpen, paneOpen: T.paneOpen })); } catch (_) { /* ignore */ }
     }
     function viewBar() {
+        // 0.52.1: « New branch » always in view, above the graph
         return h("div", { class: "tk-viewbar" },
+            h("button", { class: "small tk-newbranch", onclick: newBranch }, _t("takes.new_branch")),
             h("button", { class: "small", onclick: () => fitView() }, _t("takes.fit")),
             h("button", { class: "small", onclick: () => setZoom(1) }, "100 %"),
             h("span", { class: "hint", id: "tkZoomLabel" }, `${Math.round(T.zoom.z * 100)} %`),
@@ -1470,6 +2043,18 @@
         const vp = document.querySelector("#takesView .tk-viewport");
         return vp ? { vp, sizer: vp.querySelector(".tk-sizer"), canvas: vp.querySelector(".tk-canvas") } : null;
     }
+    // 0.52.1: scrolls the view so that a branch (just made) is at the top, its header under the clip names
+    function showBranch(id) {
+        const band = ((T.graph && T.graph.bands) || []).find((b) => b.branch && b.branch.id === id);
+        const parts = viewParts();
+        if (!band || !parts) return false;
+        const z = T.zoom.z || 1;
+        T.zoom.sy = Math.max(0, (band.y - TOP - 4) * z);
+        parts.vp.scrollTop = T.zoom.sy;
+        T.zoom.sy = parts.vp.scrollTop;
+        stickPanes();
+        return true;
+    }
     function applyView(canvas, keep) {
         const parts = viewParts();
         if (!parts || !T.graphSize) return;
@@ -1479,10 +2064,13 @@
         c.style.transform = `scale(${z})`;
         const topLayer = parts.vp.querySelector(".tk-topcanvas");
         if (topLayer) topLayer.style.transform = `scale(${z})`;
+        const pinLayer = parts.vp.querySelector(".tk-pincanvas");
+        if (pinLayer) pinLayer.style.transform = `scale(${z})`;
         sizer.style.width = `${Math.ceil(w * z) + (T.extraRight || 0)}px`;     // extraRight: room beside the launch panel
         // the lowest card can be scrolled up to the top of the view (under the clip names), and no further
         const limit = Math.max(0, (lowestTop() - TOP - 4) * z);
         sizer.style.height = `${Math.ceil(limit + vp.clientHeight)}px`;
+        if (!vp.clientWidth) return;              // 0.54.1: hidden: the view is put back when it is shown again
         if (keep !== false) { vp.scrollLeft = T.zoom.sx || 0; vp.scrollTop = T.zoom.sy || 0; }
         T.zoom.sx = vp.scrollLeft; T.zoom.sy = vp.scrollTop;
         stickPanes(c);
@@ -1498,7 +2086,23 @@
         const { vp } = parts, c = canvas || parts.canvas, z = T.zoom.z || 1;
         if (!c) return;
         const x = vp.scrollLeft / z;
-        for (const el of [...c.querySelectorAll(".tk-stick-x"), ...vp.querySelectorAll(".tk-topcanvas .tk-stick-x")]) el.style.transform = x ? `translateX(${x}px)` : "";
+        // a branch card stays at the top of the view while its band is there (0.51), pushed up by the next one, never
+        // out of its band. 0.52.1: while it stays, it is moved into the pinned layer (kept in place by the browser, so
+        // it does not jiggle); before and after, it is in the canvas at its place, or at the bottom of its band
+        const top = vp.scrollTop / z + TOP + 4;
+        const pin = vp.querySelector(".tk-pincanvas");
+        for (const el of [...c.querySelectorAll(".tk-stick-x"), ...vp.querySelectorAll(".tk-topcanvas .tk-stick-x"),
+            ...(pin ? pin.querySelectorAll(".tk-stick-x") : [])]) {
+            if (pin && el.dataset.y !== undefined && el.classList.contains("tk-band-head") && !el.contains(document.activeElement)) {
+                const y0 = Number(el.dataset.y), room = Number(el.dataset.h) - el.offsetHeight, d = top - y0;
+                const pinned = d > 0 && d < room;
+                const home = pinned ? pin : c;
+                if (el.parentNode !== home) home.append(el);
+                el.style.top = `${pinned ? TOP + 4 : d >= room && room > 0 ? y0 + room : y0}px`;
+                el.classList.toggle("tk-pinned", pinned);
+            }
+            el.style.transform = x ? `translateX(${x}px)` : "";
+        }
     }
     function setZoom(z) { T.zoom = { z, sx: 0, sy: 0 }; applyView(); }
     function fitView() {
@@ -1507,7 +2111,10 @@
         setZoom(Math.max(0.25, Math.min(1, parts.vp.clientWidth / T.graphSize[0])));
     }
     function bindViewport(vp) {
-        vp.addEventListener("scroll", () => { T.zoom.sx = vp.scrollLeft; T.zoom.sy = vp.scrollTop; stickPanes(); mapFrame(); });
+        vp.addEventListener("scroll", () => {
+            if (!vp.clientWidth) return;          // 0.54.1: a hidden view (the plan screen) is not where the user is
+            T.zoom.sx = vp.scrollLeft; T.zoom.sy = vp.scrollTop; stickPanes(); mapFrame();
+        });
         vp.addEventListener("wheel", (e) => {
             if (!e.shiftKey) return;              // the wheel scrolls up and down; Shift + wheel zooms
             e.preventDefault();
@@ -1728,7 +2335,7 @@
         for (const g of groups) {
             const mine = (x) => (g.id === null ? !known.has(x.branch || def) : (x.branch || def) === g.id);
             const jobs = asmJobs.filter(mine);
-            const vids = exps.filter(mine).sort((a, b) => (b.created || 0) - (a.created || 0));
+            const vids = nestUpscaled(exps.filter(mine).sort((a, b) => (b.created || 0) - (a.created || 0)));
             if (!jobs.length && !vids.length) continue;
             list.append(h("div", { class: "tk-pane-group" }, h("i", { class: "tk-branch-dot", style: `background:${g.br.color || "#888"}` }), g.br.name || g.id));
             for (const job of jobs) list.append(paneJob(job));
@@ -1743,16 +2350,30 @@
         requestAnimationFrame(() => { list.scrollTop = T.paneScroll || 0; });
         return pane;
     }
+    // 0.55: the videos made ×f right under the one they come from (an orphan stays at its place)
+    function nestUpscaled(vids) {
+        const names = new Set(vids.map((e) => e.name));
+        const kids = {};
+        for (const e of vids) if (e.vsr && names.has(e.vsr_of)) (kids[e.vsr_of] = kids[e.vsr_of] || []).push(e);
+        const out = [];
+        for (const e of vids) {
+            if (e.vsr && names.has(e.vsr_of)) continue;
+            out.push(e);
+            for (const k of kids[e.name] || []) out.push(k);
+        }
+        return out;
+    }
     function paneJob(job) {
         const pct = job.progress ? Math.round(100 * job.progress.value / Math.max(1, job.progress.max)) : 0;
         const live = job.status === "queued" || job.status === "running";
         return h("div", { class: `tk-pane-item tk-pane-job ${job.status}`, "data-job": job.id },
             h("div", { class: "tk-pane-thumb" }, h("span", { class: "tk-ghost-icon" }, job.status === "queued" ? "⏳" : job.status === "error" ? "✖" : "▶")),
-            h("div", { class: "tk-pane-meta" }, h("div", {}, _t("takes.assembly")), h("div", { class: "hint tk-ghost-label" }, ghostLabel(job)),
+            h("div", { class: "tk-pane-meta" }, h("div", {}, job.vsr ? _t("vsr.pane_job", { scale: job.vsr, name: job.vsr_of || "" }) : _t("takes.assembly")), h("div", { class: "hint tk-ghost-label" }, ghostLabel(job)),
                 h("div", { class: "tk-progress", hidden: job.status !== "running" || null }, h("i", { style: `width:${pct}%` })),
                 live ? h("button", { class: "small danger", onclick: () => cancelJob(job) }, _t("takes.cancel")) : null,
                 job.status === "error" ? h("button", { class: "small", onclick: () => { T.jobs = T.jobs.filter((j) => j !== job); T.studio.removeJob(job.id).catch(() => {}); renderTakes(); } }, _t("takes.remove")) : null));
     }
+    T.deleteExport = (ex) => deleteExport(ex);
     function exportTakes(ex) { return new Set(Object.values(ex.takes || {})); }
     function setHighlight(ids) {
         T.highlight = ids;
@@ -1781,15 +2402,29 @@
             return v;
         });
         const last = ex.takes && ex.takes[String(ex.clips)];
-        return h("div", { class: "tk-pane-item", title: _t("takes.mp4_clips_1_to_click_play", { name: ex.name, clips: ex.clips }),
+        return h("div", { class: `tk-pane-item${ex.vsr ? " tk-pane-sub" : ""}`, "data-export": ex.name, title: _t("takes.mp4_clips_1_to_click_play", { name: ex.name, clips: ex.clips }),
             ondblclick: () => openExport(ex),
             onmouseenter: () => { setHighlight(exportTakes(ex)); video.muted = !T.soundOnHover; video.currentTime = 0; video.play().catch(() => { video.muted = true; video.play().catch(() => {}); }); },
             onmouseleave: () => { setHighlight(null); video.pause(); video.currentTime = Math.min(0.5, (video.duration || 1) / 3); } },
             h("div", { class: "tk-pane-thumb" }, video),
             h("div", { class: "tk-pane-meta" },
-                h("div", { class: "tk-pane-name" }, h("i", { class: "tk-branch-dot", style: `background:${branchColor(ex.branch || defBranch())}` }), ex.name),
-                h("div", { class: "hint" }, `${whenMs(ex.created)} · clips 1–${ex.clips}`),
-                last ? h("button", { class: "small", title: _t("takes.center_the_view_on_the_last"), onclick: (e) => { e.stopPropagation(); centreOnTake(last); } }, _t("takes.takes")) : null));
+                h("div", { class: "tk-pane-name" }, h("i", { class: "tk-branch-dot", style: `background:${branchColor(ex.branch || defBranch())}` }),
+                    ex.vsr ? h("span", { class: "tk-vsr-badge inline", title: _t("vsr.export_badge_title", { scale: ex.vsr, name: ex.vsr_of || "" }) }, "×" + ex.vsr) : null, ex.name),
+                h("div", { class: "hint" }, `${whenMs(ex.created)} · clips ${ex.first || 1}–${ex.clips}`),
+                h("div", { class: "tk-inline" },
+                    last ? h("button", { class: "small", title: _t("takes.center_the_view_on_the_last"), onclick: (e) => { e.stopPropagation(); centreOnTake(last); } }, _t("takes.takes")) : null,
+                    ex.vsr ? null : h("button", { class: "small tk-export-vsr", title: _t("vsr.title_export"), onclick: (e) => { e.stopPropagation(); vsrDialog({ exp: ex }); } }, "⤢"),
+                    h("button", { class: "small tk-export-del", title: _t("takes.delete_video_title"), onclick: (e) => { e.stopPropagation(); deleteExport(ex); } }, "🗑"))));
+    }
+    // 0.53.1: an assembled video into the project's trash (its takes stay)
+    async function deleteExport(ex) {
+        if (!(await H3Dialog.confirm(_t("takes.delete_video_confirm", { name: `${ex.name}.mp4` }), { ok: _t("takes.delete_video_ok"), danger: true }))) return;
+        try {
+            const out = await T.studio.deleteExport(ex.file);
+            T.exports = out.exports || [];
+            toast(_t("takes.video_deleted", { name: `${ex.name}.mp4` }));
+            renderTakes();
+        } catch (err) { alert(err.message); }
     }
     loadViewPrefs();
     window.addEventListener("resize", () => { if (document.querySelector("#takesView .tk-viewport")) applyView(null, true); else if (document.querySelector("#takesView .tk-map-canvas")) drawMinimap(); });
@@ -1822,8 +2457,7 @@
     // wanted: {refs: {name: {image?: digest|null, voice?: digest|null}}, size?: [w, h]}
     // chantier A: once a branch has takes, its size, song, video and reference files are fixed (a new reference can
     // still be added); another branch is made to change them. Returns true when the change can be applied.
-    const branchHasTakes = (branch) => Object.values(T.takes || {}).some((l) => l.some((r) => !branch || branchOfRecord(r) === branch))
-        || (!!branch && !!((branchesList().find((b) => b.id === branch) || {}).base));
+    const branchHasTakes = (branch) => Object.values(T.takes || {}).some((l) => l.some((r) => !branch || branchOfRecord(r) === branch));
     function frozen(branch, what) {
         alert(_t("takes.branch_frozen", { what }));
         return false;
@@ -1872,7 +2506,11 @@
             if (active || (!$("takesView").hidden && Date.now() - (T.lastPoll || 0) > 5000)) studioPoll();
         }, 1000);
     }
-    function resetProject() {
+    // 0.54.1: only when the page shows another project (or opens one): the same project read again (a take deleted, a
+    // branch made…) keeps its thumbnails and its view; the takes are read again by the rescan that follows
+    function resetProject(name, force = false) {
+        if (!force && name && T.resetFor === name) return;
+        T.resetFor = name || null;
         Object.assign(T, { thumbs: new Map(), takes: {}, previewInfo: {}, fileSelection: {}, pick: {}, resolved: null, fingerprints: null, jobs: [], exports: [],
             takesProject: null, settings: null, settingsProject: null, error: null, seenDone: new Set() });
         studioPoll();
@@ -1884,7 +2522,9 @@
     function studioSaveSelection() {
         clearTimeout(selTimer);
         const pick = { ...chosenMap(), branch: T.pickBranch || T.resolved?.branch || null };
-        selTimer = setTimeout(() => T.studio.saveSelection(pick).then((listing) => {
+        const project = T.studio.projectName ? T.studio.projectName() : undefined;
+        selTimer = setTimeout(() => T.studio.saveSelection(pick, project).then((listing) => {
+            if (project && T.studio.projectName && T.studio.projectName() !== project) return;      // another project is open
             T.fileSelection = { ...pick };
             if (listing && listing.fits) T.fits = listing.fits;
             if (listing && listing.twig && T.studio.setTwig) { T.studio.setTwig(listing.twig); renderTakes(); }
@@ -1920,6 +2560,26 @@
                 renderTakes();
                 return;
             }
+            // 0.61: a take with its faces refined
+            const refined = T.jobs.filter((j) => j.kind === "faces" && j.status === "done" && !T.seenDone.has(j.id));
+            if (refined.length) {
+                for (const j of refined) T.seenDone.add(j.id);
+                T.jobs = T.jobs.filter((j) => !refined.includes(j));
+                try { T.faces = await T.studio.facesState(); T.vsr = await T.studio.vsrState(); } catch (_) { /* next time */ }
+                toast(_t("faces.take_ready", { clip: refined.map((j) => j.clip).join(", ") }));
+                renderTakes();
+                return;
+            }
+            // 0.55: a take made larger (RelayVSR)
+            const larger = T.jobs.filter((j) => j.kind === "vsr" && j.status === "done" && !T.seenDone.has(j.id));
+            if (larger.length) {
+                for (const j of larger) T.seenDone.add(j.id);
+                T.jobs = T.jobs.filter((j) => !larger.includes(j));
+                try { T.vsr = await T.studio.vsrState(); } catch (_) { /* next time */ }
+                toast(_t("vsr.take_ready", { count: larger.length }));
+                renderTakes();
+                return;
+            }
             const done = T.jobs.filter((j) => j.status === "done" && j.take && !T.seenDone.has(j.id));
             if (done.length) {
                 for (const j of done) T.seenDone.add(j.id);
@@ -1950,7 +2610,7 @@
     let viewBefore = null;
     function revealBeside(takeId, panelWidth) {
         const parts = viewParts();
-        const card = takeId ? document.querySelector(`#takesView .tk-card[data-take="${CSS.escape(takeId)}"]:not(.tk-reused), #takesView .tk-card[data-take="${CSS.escape(takeId)}"]`) : null;
+        const card = takeId ? document.querySelector(`#takesView .tk-card[data-take="${CSS.escape(takeId)}"]`) : null;
         if (!parts || !card) return;
         const r = card.getBoundingClientRect(), vr = parts.vp.getBoundingClientRect();
         const limit = Math.min(vr.right, window.innerWidth - panelWidth) - 24;
@@ -1978,7 +2638,14 @@
         const record = recordOf(index, takeId);
         if (record) launchFork(index, record);
     }
-    window.H3Takes = { render: renderTakes, previewUrl, recompute, rescan, onShow, state: T, generate, highlight, launchForkById, predOf, effPred, takeSettings, revealBeside, restoreView,
+    window.H3Takes = { render: renderTakes, previewUrl, recompute, showBranch, rescan, onShow, state: T, generate, highlight, launchForkById, predOf, effPred, takeSettings, revealBeside, restoreView,
         recordOf, branchesList: () => branchesList(), clipLength,
-        useStudio, resetProject, zoomable, branchHasTakes: (b) => branchHasTakes(b), activeBranch: () => (T.resolved && T.resolved.branch) || null, hideZoom, confirmStartVideo, takeCount, changeSize, changeRefSize, changeSong, branchOfRecord, openExport, refresh: () => studioPoll() };
+        useStudio, resetProject, zoomable, branchHasTakes: (b) => branchHasTakes(b), activeBranch: () => (T.resolved && T.resolved.branch) || null, hideZoom, confirmStartVideo, takeCount, changeSize, changeRefSize, changeSong, branchOfRecord, openExport, refresh: () => studioPoll(),
+        vsrDialog: (o) => vsrDialog(o), nestUpscaled: (l) => nestUpscaled(l),
+        facesDialog: (r) => facesDialog(r),
+        // 0.56: a still thumbnail of a take shows its planned part (not the context, not the end buffer)
+        // 0.57: the queue's finished list: a take (its viewer when it is of the project open), a video file
+        openTake: (index, id, z) => { if (!recordAny(id)) return false; openViewer(index, id, z); return true; },
+        openFile: (ex) => openExport(ex), recordSpan,
+        restThumb: (v, id) => { const r = recordAny(id); v.__span = r ? spanOf(r.clip, r) : null; if (v.__span && !(v.__span.end > v.__span.start)) v.__span = null; restSpan(v); } };
 })();

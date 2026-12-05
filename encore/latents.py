@@ -74,6 +74,74 @@ def check_av(path: Path):
     return header
 
 
+WIDTHS = {"F32": 4, "F16": 2, "BF16": 2, "F64": 8}
+FRAME_PER_STEP = (1, 4, 4, 4, 4)        # H3's video latent: pictures per time step (in a cycle of 5)
+
+
+def video_steps(frames: int) -> int:
+    """The time steps of H3's video latent for ``frames`` pictures (5, 22, 39, ... = 17n+5)."""
+    total, steps = 0, 0
+    while total < int(frames):
+        total += FRAME_PER_STEP[steps % 5]
+        steps += 1
+    if total != int(frames):
+        raise LatentError(f"{frames} frames are not a length of H3 (5, 22, 39, ...)")
+    return steps
+
+
+def audio_steps(frames: int) -> int:
+    """The time steps of H3's audio latent (40 per second) for ``frames`` pictures at 24 fps."""
+    return int(round(int(frames) / 24 * 40))
+
+
+def _keep_start(shape, data, width, dim, keep):
+    """The first ``keep`` positions of dimension ``dim`` of a contiguous tensor (raw bytes)."""
+    outer = 1
+    for n in shape[:dim]:
+        outer *= int(n)
+    inner = width
+    for n in shape[dim + 1:]:
+        inner *= int(n)
+    total = int(shape[dim])
+    if keep >= total:
+        return list(shape), data
+    out = bytearray()
+    for o in range(outer):
+        start = o * total * inner
+        out += data[start:start + keep * inner]
+    shape = list(shape)
+    shape[dim] = keep
+    return shape, bytes(out)
+
+
+def cut_end(src: Path, dst: Path, frames: int):
+    """0.56 (Geiru drop): the latent of a take made longer than its planned ``frames``, cut back to them: the
+    video and audio streams keep the time steps of ``frames`` pictures (what a take of that length would hold), so
+    the clip after it continues from the end of the planned part. Plain byte slicing, no torch."""
+    header = check_av(src)
+    with open(src, "rb") as handle:
+        size = struct.unpack("<Q", handle.read(8))[0]
+        handle.seek(8 + size)
+        blob = handle.read()
+    tensors = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        a, b = (int(x) for x in info["data_offsets"])
+        tensors[name] = [info["dtype"], list(info["shape"]), blob[a:b]]
+    for name, dim, keep in (("video", len(tensors["video"][1]) - 3, video_steps(frames)),
+                            ("audio", len(tensors["audio"][1]) - 1, audio_steps(frames))):
+        dtype, shape, data = tensors[name]
+        if dtype not in WIDTHS or dim < 0:
+            raise LatentError(f"{Path(src).name}: unexpected {name} latent ({dtype}, {shape})")
+        if keep > int(shape[dim]):
+            raise LatentError(f"{Path(src).name}: the {name} latent is shorter than {frames} frames")
+        tensors[name][1], tensors[name][2] = _keep_start(shape, data, WIDTHS[dtype], dim, keep)
+    metadata = dict(header.get("__metadata__") or {"format": FORMAT})
+    write_safetensors(dst, {k: tuple(v) for k, v in tensors.items()}, metadata)
+    return dst
+
+
 # --------------------------------------------------------------------------- the .pt of the plugin
 class _Tensor:
     def __init__(self, dtype, shape, data):

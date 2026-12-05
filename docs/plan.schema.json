@@ -184,6 +184,14 @@
                   ],
                   "default": "timbre"
                 },
+                "voice_use": {
+                  "enum": [
+                    "auto",
+                    "always",
+                    "never"
+                  ],
+                  "default": "auto"
+                },
                 "note": {
                   "type": "string"
                 }

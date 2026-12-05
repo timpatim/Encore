@@ -62,33 +62,31 @@ try:
     t1 = gen({"clip": 1, "branch": "b1"})
     t2a = gen({"clip": 2, "after": t1}); t2b = gen({"clip": 2, "after": t1})
     t3 = gen({"clip": 3, "after": t2a}); t4 = gen({"clip": 4, "after": t3})
-    B2 = call(S, P + "/branches", {"how": "clips", "source": "b1", "leaf": t3, "upto": 3})["branch"]["id"]
-    t4c = gen({"clip": 4, "after": t3, "branch": B2})
-    check("set up: 1, 2a, 2b, 3, 4 in b1; b2 takes 1-3 over, 4c", all((t1, t2a, t2b, t3, t4, t4c)))
+    dup = call(S, P + "/branches", {"how": "clips", "source": "b1", "leaf": t3, "upto": 3})
+    B2 = dup["branch"]["id"]
+    c1, c2, c3 = (dup.get("copies") or {}).get("1"), (dup.get("copies") or {}).get("2"), (dup.get("copies") or {}).get("3")
+    t4c = gen({"clip": 4, "after": c3, "branch": B2})
+    check("set up: 1, 2a, 2b, 3, 4 in b1; b2 has copies of 1-3, then 4c", all((t1, t2a, t2b, t3, t4, c1, c2, c3, t4c)))
     on_disk = lambda tid, i: os.path.isfile(f"{root_p}/takes/clip_{i:03d}/{tid}.json")
 
     # ---------------- a take with what follows it
     out = call(S, P + "/takes/delete", {"take": t2a})
     ids = sorted(t for _i, t, _b in out.get("takes", []))
-    check("deleting 2a: it, 3, 4 and 4c (made after it), not 2b", out.get("needs_confirm") and ids == sorted([t2a, t3, t4, t4c]), ids)
-    check("…and the branch that took it over keeps clip 1", list(out.get("bases", {}).values()) == [1], out.get("bases"))
+    check("deleting 2a: it, 3 and 4 (made after it), not 2b, not the copies in b2 (0.60)", out.get("needs_confirm") and ids == sorted([t2a, t3, t4]), ids)
     out = call(S, P + "/takes/delete", {"take": t2a, "confirm": True})
-    check("deleted: the files leave the takes", out.get("deleted") and not on_disk(t2a, 2) and not on_disk(t4c, 4) and on_disk(t2b, 2), out.get("error"))
-    pr = out["project"]
-    check("b2 now takes over clip 1 only", pr["branch_states"][B2]["base"] == [t1], pr["branch_states"][B2])
+    check("deleted: the files leave the takes; b2's copies and 4c stay", out.get("deleted") and not on_disk(t2a, 2) and on_disk(t2b, 2)
+          and on_disk(c2, 2) and on_disk(c3, 3) and on_disk(t4c, 4), out.get("error"))
+    check("…the twig of 4c is whole", call(S, P + f"/plan?branch={B2}&leaf={t4c}")["chain"] == [c1, c2, c3, t4c])
     tr = call(S, P + "/trash")["entries"]
-    check("one entry in the trash, with 4 takes", len(tr) == 1 and tr[0]["takes"] == 4 and tr[0]["kind"] == "take", tr)
+    check("one entry in the trash, with 3 takes", len(tr) == 1 and tr[0]["takes"] == 3 and tr[0]["kind"] == "take", tr)
     out = call(S, P + f"/trash/{tr[0]['id']}/restore", {})
-    check("restored: files, the clips b2 took over", out.get("restored") and on_disk(t2a, 2) and on_disk(t4c, 4)
-          and out["project"]["branch_states"][B2]["base"] == [t1, t2a, t3], out.get("error"))
-    check("the twig of 4c is whole again", call(S, P + f"/plan?branch={B2}&leaf={t4c}")["chain"] == [t1, t2a, t3, t4c])
+    check("restored: the files", out.get("restored") and on_disk(t2a, 2) and on_disk(t3, 3), out.get("error"))
     check("the trash is empty again", call(S, P + "/trash")["entries"] == [])
 
-    # ---------------- a branch: the takes another branch takes over stay
+    # ---------------- a branch: all its takes go (0.60: a duplicated branch has copies of its own)
     out = call(S, P + "/branches/b1?confirm=1", method="DELETE")
-    check("b1 deleted; 1, 2a, 3 kept (taken over by b2), 2b and 4 in the trash",
-          out.get("deleted") and out.get("kept") == 3 and out.get("delete") == 2 and on_disk(t3, 3) and not on_disk(t2b, 2) and not on_disk(t4, 4), out)
-    check("b2 still goes through the clips it took over", call(S, P + f"/plan?branch={B2}&leaf={t4c}")["chain"] == [t1, t2a, t3, t4c])
+    check("b1 deleted with its 5 takes", out.get("deleted") and out.get("delete") == 5 and not on_disk(t3, 3) and not on_disk(t2b, 2) and not on_disk(t4, 4), out)
+    check("b2 still goes through its copies", call(S, P + f"/plan?branch={B2}&leaf={t4c}")["chain"] == [c1, c2, c3, t4c])
     t5 = gen({"clip": 5, "after": t4c, "branch": B2})
     check("b2 goes on generating", bool(t5))
     tr = call(S, P + "/trash")["entries"]
@@ -101,7 +99,8 @@ try:
     tr = call(S, P + "/trash")["entries"]
     out = call(S, P + f"/trash/{tr[0]['id']}", method="DELETE")
     check("erased: gone from the trash and the disk", out.get("entries") == [] and not os.path.isdir(f"{root_p}/trash/{tr[0]['id']}") and not on_disk(t2b, 2), out)
-    entry = dict(call(S, P + f"/plan?branch={B2}&leaf={t5}")["plan"]["clips"][4], name="clip_006")
+    # 0.54.2: a clip that continues t5 (a new scene after it would not need it)
+    entry = dict(call(S, P + f"/plan?branch={B2}&leaf={t5}")["plan"]["clips"][4], name="clip_006", **{"continue": True})
     j6 = call(S, P + "/generate", {"clip": 6, "after": t5, "branch": B2, "entry": entry})
     out = call(S, P + "/takes/delete", {"take": t5, "confirm": True})
     check("refused while a generation needs it", j6.get("status") == "queued" and out.get("HTTP") == 400 and on_disk(t5, 5), (j6.get("error"), out.get("error")))

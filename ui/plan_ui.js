@@ -75,6 +75,7 @@
     function restore(snap, sel) {
         const data = JSON.parse(snap);
         S.plan = data.plan;
+        S.segmentNote = null;
         S.sel = Math.max(0, Math.min(sel ?? data.sel, clips().length - 1));
         S.lastSnap = snap;
         S.dirty = true;
@@ -106,6 +107,7 @@
         if (!plan.clips.length) plan.clips.push(newClip(1, plan));
         for (const k of ["files", "subjects"]) if (!plan[k] || typeof plan[k] !== "object" || Array.isArray(plan[k])) plan[k] = {};
         S.plan = plan;
+        S.segmentNote = null;
         S.locked = Math.max(0, Math.min(Number(opts.locked) || 0, plan.clips.length));
         S.lockedTakes = opts.takes || {};
         S.frozen = opts.frozen || null;
@@ -409,6 +411,12 @@
             compose: made && made.index === S.sel + 1 ? made : null,
             locked: isLocked(S.sel), lockedCount: S.locked, isLocked,
             frozenSubjects: (S.frozen && S.frozen.subjects) || [],
+            // 0.52.4: a clip that edits a video: its common instruction (the one it was made with, when generated)
+            edits: !!H3.editSlice(S.plan, S.sel + 1),
+            editInstruction: c && c.defs && "edit_instruction" in c.defs ? c.defs.edit_instruction || "" : ((S.plan.edit_video || {}).instruction || ""),
+            editCommon: () => { S.sel = INSTR - 1; select(INSTR); },
+            // 0.53: « Images à retoucher »: frames of the original to retouch outside Encore, given back as anchors
+            retouch: retouchable() ? () => openRetouch(S.sel + 1) : null,
         };
     }
     // "⚙ Réglages du plan": what used to fill the left column (project fields, references, conversions)
@@ -545,7 +553,7 @@
         const segment = () => (editing ? H3.editVideo(p) : H3.startVideo(p));
         const info = h("div", { class: "hint sv-info" });
         const num = (key, value) => h("input", { type: "number", step: (1 / FPS).toFixed(5), min: 0, value: value ?? "", style: "width:110px",
-            onchange: (e) => { const v = Math.max(0, Math.round((+e.target.value || 0) * FPS) / FPS); sv[key] = v; e.target.value = v; changed(false); showInfo(); } });
+            onchange: (e) => { const v = Math.max(0, Math.round((+e.target.value || 0) * FPS) / FPS); sv[key] = v; e.target.value = v; S.segmentNote = null; changed(false); showInfo(); } });
         const startIn = num("start", sv.start ?? 0), endIn = num("end", sv.end);
         const fromPlayer = (key, input) => h("button", { class: "small", disabled: !player || null, title: _t("plan.start_video_from_player_hint"),
             onclick: () => { const v = Math.round(player.currentTime * FPS) / FPS; sv[key] = v; input.value = v; changed(false); showInfo(); } },
@@ -587,10 +595,25 @@
                     checkSize();
                 } }, _t("plan.edit_video_fit_size")) : null);
         }
+        // 0.53.3: the segment never goes past the end of the video (a 5 s video, a segment of 0 to 10 s by default)
+        // the note survives the redrawing of the box (a cut redraws it); typing a start or an end clears it
+        const fitNote = h("div", { class: "hint sv-fitted", hidden: !S.segmentNote || null }, S.segmentNote || "");
+        const say = (text) => { S.segmentNote = text; fitNote.hidden = false; fitNote.textContent = text; };
+        function fitTo(duration) {
+            if (frozenWhy || !(duration > 0)) return false;
+            const fixed = H3.fitSegment(p, duration);
+            if (!fixed) return false;
+            startIn.value = sv.start ?? 0; endIn.value = sv.end;
+            say(_t("plan.segment_fitted", { v0: secv(duration, 2) }));
+            changed(false); showInfo();
+            return true;
+        }
+        if (studio && current && media.videoDuration) media.videoDuration(current).then(fitTo).catch(() => {});
+        else if (player) player.addEventListener("loadedmetadata", () => { if (Number.isFinite(player.duration)) fitTo(player.duration); });
         const fromStart = fromPlayer("start", startIn), fromEnd = fromPlayer("end", endIn);
         if (frozenWhy) for (const el of [startIn, endIn, fromStart, fromEnd]) { el.disabled = true; el.title = frozenWhy; }
         parts.push(h("div", { class: "tk-inline sv-range" }, h("span", {}, _t("plan.start_video_from")), startIn, fromStart,
-            h("span", {}, _t("plan.start_video_to")), endIn, fromEnd, playSegment, frozenWhy ? h("span", { class: "tk-lock", title: frozenWhy }, "🔒") : null), info);
+            h("span", {}, _t("plan.start_video_to")), endIn, fromEnd, playSegment, frozenWhy ? h("span", { class: "tk-lock", title: frozenWhy }, "🔒") : null), info, fitNote);
 
         if (editing) {
             parts.push(sizeWarn);
@@ -611,12 +634,25 @@
                 h("option", { value: f, selected: f === 243 || null }, secv(f / FPS, 1))));
             const state = h("span", { class: "hint ev-state" });
             const splitBtn = h("button", { class: "ev-split", onclick: async () => {
+                if (!media || !media.sceneCuts || !current) { H3Dialog.alert(_t("plan.edit_video_choose_first")); return; }
+                // 0.53.3: the real length of the file first: the segment is brought inside it, never cut past its end
+                let duration = null;
+                try { duration = media.videoDuration ? await media.videoDuration(current) : null; } catch (_e) { duration = null; }
+                if (duration) fitTo(duration);
                 const n = H3.editVideo(p);
-                if (!n || !media || !media.sceneCuts || !current) { H3Dialog.alert(_t("plan.edit_video_choose_first")); return; }
-                const keptAfter = H3.framesLegal(p) ? clips().slice(H3.editClipCount(p)) : [];
+                if (!n) { H3Dialog.alert(_t("plan.edit_video_choose_first")); return; }
+                if (duration && n.end_frame / FPS > duration + 0.5 / FPS) {
+                    H3Dialog.alert(_t("plan.edit_video_past_end", { v0: secv(n.end_frame / FPS, 2), v1: secv(duration, 2) })); return;
+                }
+                let keptAfter = H3.framesLegal(p) ? clips().slice(H3.editClipCount(p)) : [];
                 const replaced = clips().length - keptAfter.length;
-                if (replaced && !(await H3Dialog.confirm(keptAfter.length ? _t("plan.edit_video_replace_clips_keep", { count: replaced, kept: keptAfter.length })
-                    : _t("plan.edit_video_replace_clips", { count: replaced })))) return;
+                if (keptAfter.length) {
+                    // 0.53.4: the clips after the segment are kept only when asked (a new plan's example clip is not one)
+                    const answer = await H3Dialog.confirm(_t("plan.edit_video_replace_all", { count: clips().length }),
+                        { check: { label: _t("plan.edit_video_keep_after", { kept: keptAfter.length }), checked: false } });
+                    if (!answer) return;
+                    if (!answer.checked) keptAfter = [];
+                } else if (replaced && !(await H3Dialog.confirm(_t("plan.edit_video_replace_clips", { count: replaced })))) return;
                 splitBtn.disabled = true; state.textContent = _t("plan.edit_video_finding_shots");
                 let cuts;
                 try { cuts = await media.sceneCuts(current, n.start_frame, n.end_frame); }
@@ -624,6 +660,13 @@
                 const made = H3.editCuts(n.frames, cuts.map((c) => c - n.start_frame), H3.contextOf(p), +maxSel.value);
                 if (!made.length) { splitBtn.disabled = false; state.textContent = ""; H3Dialog.alert(_t("plan.edit_video_too_short")); return; }
                 p.clips = made.map((c, i) => editClip(c, i + 1)).concat(keptAfter);
+                // 0.53.4: the segment ends where the clips end (H3's lengths: the last moments may not fit in a clip)
+                const covered = H3.timeline(p)[made.length - 1].end;
+                if (covered < n.frames) {
+                    sv.end = Math.round((n.start_frame + covered) / FPS * 1e6) / 1e6;
+                    endIn.value = sv.end;
+                    say(_t("plan.edit_video_segment_trimmed", { v0: secv(sv.end, 2), v1: secv((n.frames - covered) / FPS, 2) }));
+                }
                 S.sel = 0;
                 changed(true);
                 toast(_t("plan.edit_video_split_done", { count: made.length, shots: cuts.length + 1 }));
@@ -651,11 +694,12 @@
         showInfo();
         return box;
     }
-    // a clip made by « cut on the shots »: framing, motion and timing of <Video 1>; only the edit is left to write
-    // (the common instruction opens its summary)
+    // a clip made by « cut on the shots »: only the edit is left to write (the common instruction opens its summary).
+    // 0.53.2: no more « same framing… as <Video 1>, frame by frame » at the top of its shots: H3 takes the framing and
+    // the motion from <Video 1> anyway, and that line pulled it towards the original, the character to replace too
     function editClip(c, index) {
         return { name: `edit_${String(index).padStart(2, "0")}`, frames: c.frames, continue: c.continue, summary: "",
-            description: "Same framing, camera motion, actions and timing as <Video 1>, frame by frame.\n[Shot 1] Everything the edit does not change stays as in <Video 1>.",
+            description: "[Shot 1] Everything the edit does not change stays as in <Video 1>.",
             soundscape: "The sound of <Video 1>, unchanged." };
     }
     // the link of a clip to the one before it (the composed prompt says it; a first-frame anchor no longer fits)
@@ -1049,6 +1093,9 @@
         const card = h("div", { class: "card" }, h("h2", {}, _t("plan.common_instruction")), ta,
             h("div", { class: "hint" }, _t("plan.common_instruction_tip")));
         ed.append(card, info);
+        if (retouchable()) ed.append(h("div", { class: "card rt-entry" }, h("h2", {}, _t("retouch.title")),
+            h("div", { class: "hint" }, _t("retouch.entry_hint")),
+            h("button", { class: "rt-open", onclick: () => openRetouch(null) }, _t("retouch.open"))));
         function drawInfo() {
             const rows = H3.framesLegal(S.plan) ? H3.timeline(S.plan) : [];
             const edited = rows.length ? H3.editClipCount(S.plan) : 0;
@@ -1065,6 +1112,10 @@
         }
         drawInfo();
         autosizeAll();
+    }
+    const retouchable = () => !!(window.H3Retouch && window.H3Studio && window.H3Editor && H3Editor.media && H3Editor.media.studio);
+    function openRetouch(index) {
+        H3Retouch.open({ plan: S.plan, index, isLocked, changed, redraw: () => { renderPalette(); renderEditor(); } });
     }
     function instructionItems() {
         return Object.entries(S.plan.subjects || {}).map(([n, s]) => ({ kind: "S", label: "@" + n, hint: s.description || "", ins: "@" + n }));
@@ -1175,6 +1226,7 @@
     }
     // the Takes view or the plan view (tabs of the stand-alone editor; in Encore, the Takes screen and the plan screen)
     function showView(takes) {
+        document.body.classList.remove("booting");
         for (const x of document.querySelectorAll("#viewTabs button")) x.classList.toggle("on", (x.dataset.view === "takes") === takes);
         $("planView").hidden = takes;
         $("planView").style.display = takes ? "none" : "";

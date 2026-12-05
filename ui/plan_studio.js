@@ -57,10 +57,20 @@
         for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) node.append(kid instanceof Node ? kid : String(kid));
         return node;
     }
+    // 0.53.5: a request about a project belongs to it. If another project is open when its answer comes back, the
+    // answer is refused with a silent error (code "other_project", no message: window.alert shows nothing for it):
+    // nothing of project A is applied to project B, and the code waiting for it still ends (finally). The saves
+    // (keep: true) are not refused: their queue goes on.
+    const projectOf = (path) => { const m = /^\/api\/projects\/([^/?]+)/.exec(String(path)); return m ? decodeURIComponent(m[1]) : null; };
+    const otherProject = () => Object.assign(new Error(""), { code: "other_project", silent: true });
     async function api(path, options = {}) {
+        const owner = projectOf(path), shown = P.name;
+        const { keep, ...fetchOptions } = options;
+        const away = () => !keep && owner && shown === owner && P.name !== owner;
         // X-Encore: the server refuses a write without it, which another web page cannot send (CSRF)
-        const response = await fetch(path, { ...options, headers: { ...(options.headers || {}), "X-Encore": "1" } });
+        const response = await fetch(path, { ...fetchOptions, headers: { ...(options.headers || {}), "X-Encore": "1" } });
         const text = await response.text();
+        if (away()) throw otherProject();
         let data = null;
         try { data = text ? JSON.parse(text) : null; } catch (_) { data = { error: text }; }
         if (!response.ok || (data && data.error)) {
@@ -71,6 +81,50 @@
         return data;
     }
     const put = (path, body) => api(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+    // ------------------------------------------------------------------ delayed saves (0.53.5)
+    // Settings, defaults, a branch's upscale and LoRA are saved a moment after the last change. One queue per thing
+    // saved: one save at a time, the next one sends the latest state; each carries the page's id and a growing
+    // number (the server ignores one older than a save it already applied), and stays with the project it was made
+    // in, even when another project is opened before it leaves.
+    const PAGE_ID = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `p${Date.now()}${Math.random().toString(36).slice(2)}`;
+    let saveSeq = 0;
+    const savers = new Map();
+    const saveListeners = new Set();
+    function putInOrder(path, body) {
+        return api(path, { method: "PUT", keep: true, body: JSON.stringify(body),
+            headers: { "Content-Type": "application/json", "X-Encore-Page": PAGE_ID, "X-Encore-Seq": String(++saveSeq) } });
+    }
+    // key: one queue per thing saved; send(): the request with the latest state; delay in ms
+    function delayedSave(key, send, delay = 300, { onDone, onError } = {}) {
+        let q = savers.get(key);
+        if (!q) {
+            q = { timer: null, running: null, again: false, send, onDone, onError };
+            q.run = () => {
+                q.timer = null;
+                if (q.running) { q.again = true; return q.running; }
+                q.again = false;
+                const job = q.send();
+                q.running = Promise.resolve(job)
+                    .then((res) => { if (q.onDone) q.onDone(res); for (const f of saveListeners) f({ key, ok: true }); })
+                    .catch((e) => { if (q.onError) q.onError(e); for (const f of saveListeners) f({ key, ok: false, error: e.message }); })
+                    .finally(() => { q.running = null; if (q.again) q.run(); });
+                return q.running;
+            };
+            savers.set(key, q);
+        }
+        q.send = send; q.onDone = onDone; q.onError = onError;
+        clearTimeout(q.timer);
+        q.timer = setTimeout(q.run, delay);
+    }
+    // what is waiting leaves now; resolves when every queue (or those whose key starts with `prefix`) is empty
+    async function flushSaves(prefix = "") {
+        for (let round = 0; round < 5; round++) {
+            const busy = [...savers.entries()].filter(([k, q]) => k.startsWith(prefix) && (q.timer || q.running));
+            if (!busy.length) return;
+            await Promise.all(busy.map(([, q]) => (q.timer ? (clearTimeout(q.timer), q.run()) : q.running)));
+        }
+    }
     const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const fileUrl = (rel) => `/files/${encodeURIComponent(P.name)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
     const toast = (t) => ed().toast(t);
@@ -91,6 +145,26 @@
                 h("div", { class: "tk-box-head" }, h("b", {}, title), h("span", { style: "flex:1" }), h("button", { onclick: close }, _t("studio.close"))), body));
         document.body.append(overlay);
         return { overlay, close };
+    }
+    // 0.53.1: the error log (logs/encore.log beside config.json): its end, to read, copy or download
+    async function openLog() {
+        let data;
+        try { data = await api("/api/log"); } catch (e) { alert(e.message); return; }
+        const text = data.text || "";
+        const pre = h("pre", { class: "studio-log log-view" }, text || _t("studio.log_empty"));
+        const download = () => {
+            const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+            const a = h("a", { href: url, download: "encore.log" });
+            document.body.append(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 2000);
+        };
+        modal(_t("studio.log"), h("div", {},
+            h("p", { class: "hint" }, data.file ? _t("studio.log_where", { file: data.file }) : _t("studio.log_none")),
+            h("div", { class: "tk-inline", style: "margin-bottom:6px" },
+                h("button", { class: "small", disabled: !text || null, onclick: download }, _t("studio.log_download")),
+                h("button", { class: "small", disabled: !text || null, onclick: () => { navigator.clipboard && navigator.clipboard.writeText(text); toast(_t("studio.log_copied")); } }, _t("studio.log_copy"))),
+            pre), { wide: true });
+        requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
     }
     function pickFiles(accept, multiple) {
         return new Promise((resolve) => {
@@ -254,6 +328,12 @@
         },
         clip1Takes: async () => (window.H3Takes && window.H3Takes.takeCount ? window.H3Takes.takeCount(1) : 0),
         // edited video: the changes of shot in a segment (frames of the file), found by the server with ffmpeg
+        // 0.53.3: the length of a project video (measured by the server with ffmpeg), once per file
+        videoDuration: async (rel) => {
+            P.durations = P.durations || {};
+            if (!(rel in P.durations)) P.durations[rel] = (await api(`/api/projects/${encodeURIComponent(P.name)}/resources/duration?path=${encodeURIComponent(rel)}`)).seconds || null;
+            return P.durations[rel];
+        },
         sceneCuts: async (rel, start, end) => (await api(`/api/projects/${encodeURIComponent(P.name)}/resources/scenes?path=${encodeURIComponent(rel)}&start=${start}&end=${end}`)).cuts || [],
         branchSizes: () => P.branches.map((b) => ({ id: b.id, name: b.name, width: Number(b.width), height: Number(b.height) })),
         // the branches take the proportions of the video, about the same number of pixels (multiples of 32)
@@ -272,9 +352,13 @@
 
     // ------------------------------------------------------------------ projects
     async function openProject(name) {
+        // what the project left was making is saved first (its plan, its delayed saves)
+        if (P.name && P.name !== name) { try { await saveIfDirty(); } catch (e) { alert(e.message); return; } }
+        await flushSaves();
         const data = await api(`/api/projects/${encodeURIComponent(name)}`);
         P.name = data.name;
-        applyProject(data);
+        applyProject.opening = true;          // 0.54.1: opening a project starts its takes screen afresh
+        try { applyProject(data); } finally { applyProject.opening = false; }
         $("studioProject").textContent = data.name;
         document.title = `${data.name} — Encore`;
         try { localStorage.setItem("h3studio.project", data.name); } catch (_) { /* ignore */ }
@@ -305,17 +389,19 @@
         else toast(_t("studio.convert_done", { count: st.total }));
     }
     function applyProject(data) {
+        if (data && data.name && P.name && data.name !== P.name) return;      // 0.53.5: another project's answer
         P.settings = data.settings;
         P.branches = data.branches || [];
         P.legacyRefSize = data.legacy_ref_image_size || "match";
         P.startVideoFile = data.start_video_file || null;
         P.segments = data.segments || {};
+        P.lines = data.lines || {};
         P.resources = data.resources;
         P.twig = { plan: data.plan, locked: data.plan_locked || 0, branch: data.plan_branch, leaf: data.plan_leaf, takes: data.plan_takes || {} };
         P.editTarget = { branch: P.twig.branch, leaf: P.twig.leaf };
         ed().media = media;
         ed().setPlan(data.plan, `${data.name}`, null, { locked: P.twig.locked, takes: P.twig.takes });
-        if (window.H3Takes) window.H3Takes.resetProject();
+        if (window.H3Takes) window.H3Takes.resetProject(data.name, applyProject.opening);
     }
 
     // ------------------------------------------------------------------ the plan screen (chantier A)
@@ -356,7 +442,10 @@
         if (!P.name) throw new Error(_t("studio.no_project_open"));
         const t = P.editTarget || { branch: P.twig.branch, leaf: P.twig.leaf };
         const res = await put(`/api/projects/${encodeURIComponent(P.name)}/plan`, { branch: t.branch, leaf: t.leaf || null, plan: planObject });
-        if (!t.leaf) P.segments = { ...(P.segments || {}), [t.branch]: res.plan.start_video || res.plan.edit_video || null };
+        if (!t.leaf) {
+            P.segments = { ...(P.segments || {}), [t.branch]: res.plan.start_video || res.plan.edit_video || null };
+            P.lines = { ...(P.lines || {}), [t.branch]: (res.plan.clips || []).map((c) => ({ frames: c.frames, continue: !!c.continue })) };
+        }
         if (P.twig && t.branch === P.twig.branch && (t.leaf || null) === (P.twig.leaf || null)) {
             P.twig = { plan: res.plan, locked: res.locked, branch: res.branch, leaf: res.leaf, takes: res.takes || {} };
         }
@@ -388,6 +477,10 @@
     }
 
     // a plan file becomes the master plan of the branch shown on the plan screen (a branch without takes)
+    // 0.62.5: what an import kept of the plan it replaced
+    function keptText(kept) {
+        return kept ? " — " + _t("studio.media_kept", { subjects: kept.subjects, files: kept.files }) : "";
+    }
     async function importPlan() {
         if (!P.name) return showHome();
         const t = P.editTarget || {};
@@ -395,14 +488,17 @@
         const br = P.branches.find((b) => b.id === t.branch) || { name: t.branch };
         const [file] = await pickFiles(".json,application/json");
         if (!file) return;
-        if (!await H3Dialog.confirm(_t("studio.replace_master_with", { branch: br.name, name: file.name }))) return;
+        // 0.62.5: the subjects of the same name keep their pictures and voices, the other files of the same label theirs
+        const ok = await H3Dialog.confirm(_t("studio.replace_master_with", { branch: br.name, name: file.name }),
+            { check: { label: _t("studio.keep_media"), checked: true } });
+        if (!ok) return;
         try {
-            const res = await api(`/api/projects/${encodeURIComponent(P.name)}/import-plan?filename=${encodeURIComponent(file.name)}&branch=${encodeURIComponent(t.branch)}`,
-                { method: "POST", body: await file.arrayBuffer() });
+            const res = await api(`/api/projects/${encodeURIComponent(P.name)}/import-plan?filename=${encodeURIComponent(file.name)}&branch=${encodeURIComponent(t.branch)}`
+                + `&keep=${ok.checked ? 1 : 0}`, { method: "POST", body: await file.arrayBuffer() });
             ed().state.dirty = false;
             applyProject(res.project);
             await openPlanScreen({ branch: t.branch, leaf: null });
-            toast(_t("studio.imported_into_branch", { name: file.name }));
+            toast(_t("studio.imported_into_branch", { name: file.name }) + keptText(res.kept));
         } catch (e) { alert(e.message); }
     }
 
@@ -468,6 +564,9 @@
                     _t("studio.empty_the_working_copy_in_comfyui")),
                 P.config.comfy_dir ? null : h("div", { class: "hint" }, _t("studio.purge_needs_comfy_dir")),
                 h("div", { class: "hint" }, _t("studio.custom_nodes_comfyui_s_python_and"), h("button", { class: "small", onclick: () => openSetup() }, _t("studio.installation_2")))),
+            notifySection(),
+            mobileSection(),
+            facesSection(),
             h("section", {}, h("h3", {}, _t("studio.default_settings")),
                 h("div", { class: "tk-inline" }, h("button", { onclick: () => openSettings({ defaults: true }) }, _t("studio.default_settings_2")),
                     h("span", { class: "hint" }, _t("studio.models_lora_sampling_previews_and_first")))),
@@ -481,6 +580,103 @@
                         h("span", { class: "hint" }, p.updated ? new Date(p.updated * 1000).toLocaleString("fr-FR") : "")),
                     h("button", { class: "small danger studio-card-del", title: _t("studio.delete_project_title"), onclick: () => deleteProject(p.name) }, "🗑"))))
                     : h("p", { class: "hint" }, _t("studio.no_project_in_this_folder")))));
+    }
+
+    // ------------------------------------------------------------------ notifications on the phone (0.51, ntfy)
+    function notifySection() {
+        const c = P.config;
+        const on = h("input", { type: "checkbox", class: "ntfy-on", checked: c.ntfy_enabled || null });
+        const server = h("input", { class: "ntfy-server", value: c.ntfy_server || "", placeholder: "https://ntfy.sh", style: "width:220px" });
+        const topic = h("input", { class: "ntfy-topic", value: c.ntfy_topic || "", placeholder: _t("notify.topic_placeholder"), style: "width:220px" });
+        const token = h("input", { class: "ntfy-token", type: "password", value: c.ntfy_token || "", placeholder: _t("notify.token_placeholder"), style: "width:220px" });
+        const state = h("span", { class: "hint ntfy-state" });
+        // 0.52: the topic of the commands (« 📊 State »), the notification topic + « -cmd »
+        const cmd = h("div", { class: "hint ntfy-cmd" });
+        const showCmd = () => { cmd.textContent = topic.value.trim() ? _t("notify.command_topic", { topic: `${topic.value.trim()}-cmd` }) : ""; };
+        topic.addEventListener("input", showCmd);
+        showCmd();
+        const showLast = (last) => {
+            if (!last || !last.at) { state.textContent = ""; state.className = "hint ntfy-state"; return; }
+            const when = new Date(last.at * 1000).toLocaleString();
+            state.className = `ntfy-state ${last.ok ? "ok" : "bad"}`;
+            state.textContent = last.ok ? _t("notify.last_ok", { when }) : _t("notify.last_error", { when, error: last.error || "?" });
+        };
+        showLast(c.ntfy_last);
+        const values = () => ({ ntfy_enabled: on.checked, ntfy_server: server.value.trim(), ntfy_topic: topic.value.trim(), ntfy_token: token.value.trim() });
+        const save = async () => {
+            try { P.config = await post("/api/config", values()); state.className = "ntfy-state ok"; state.textContent = _t("notify.saved"); }
+            catch (e) { alert(e.message); }
+        };
+        const random = () => {
+            const a = new Uint8Array(6); crypto.getRandomValues(a);
+            topic.value = `encore-${[...a].map((x) => "abcdefghijkmnpqrstuvwxyz23456789"[x % 32]).join("")}`;
+            showCmd();
+        };
+        const test = async () => {
+            try {
+                P.config = await post("/api/config", values());
+                const res = await post("/api/notify/test", {});
+                showLast(res.last);
+            } catch (e) { alert(e.message); }
+        };
+        return h("section", { class: "ntfy-box" }, h("h3", {}, _t("notify.section")),
+            h("label", { class: "tk-check" }, on, _t("notify.enable")),
+            h("div", { class: "tk-inline", style: "margin-top:6px" }, h("span", { class: "hint", style: "width:70px" }, _t("notify.server")), server),
+            h("div", { class: "tk-inline" }, h("span", { class: "hint", style: "width:70px" }, _t("notify.topic")), topic,
+                h("button", { class: "small", title: _t("notify.random_topic_title"), onclick: random }, "🎲")),
+            h("div", { class: "tk-inline" }, h("span", { class: "hint", style: "width:70px" }, _t("notify.token")), token),
+            cmd,
+            h("div", { class: "tk-inline", style: "margin-top:6px" }, h("button", { class: "ntfy-save", onclick: save }, _t("studio.save")),
+                h("button", { class: "ntfy-test", onclick: test }, _t("notify.send_test")), state),
+            h("div", { class: "hint" }, _t("notify.hint")));
+    }
+
+    // ------------------------------------------------------------------ 0.57: the queue on a phone (local network)
+    function mobileSection() {
+        const c = P.config;
+        const on = h("input", { type: "checkbox", class: "mobile-on", checked: c.mobile_page || null });
+        const port = h("input", { class: "mobile-port", type: "number", min: 1024, max: 65535, value: c.mobile_port || (c.mobile && c.mobile.port) || 8263, style: "width:90px" });
+        const state = h("div", { class: "mobile-state" });
+        const show = (m) => {
+            if (!m || !m.running) {
+                fill(state, m && m.error ? h("div", { class: "ntfy-state bad" }, m.error) : h("div", { class: "hint" }, _t("mobile.off")));
+                return;
+            }
+            fill(state, h("div", { class: "hint" }, _t("mobile.open_on_phone")),
+                m.urls.length ? m.urls.map((u) => h("div", {}, h("a", { href: u, target: "_blank", class: "mobile-url" }, u)))
+                    : h("div", { class: "hint" }, _t("mobile.no_address", { port: m.port })));
+        };
+        show(c.mobile);
+        const save = async () => {
+            try { P.config = await post("/api/config", { mobile_page: on.checked, mobile_port: Number(port.value) }); show(P.config.mobile); }
+            catch (e) { alert(e.message); }
+        };
+        on.onchange = save;
+        return h("section", { class: "mobile-box" }, h("h3", {}, _t("mobile.section")),
+            h("label", { class: "tk-check" }, on, _t("mobile.enable")),
+            h("div", { class: "tk-inline", style: "margin-top:6px" }, h("span", { class: "hint", style: "width:70px" }, _t("mobile.port")), port,
+                h("button", { class: "small mobile-save", onclick: save }, _t("studio.save"))),
+            state,
+            h("div", { class: "hint" }, _t("mobile.hint")));
+    }
+
+    // ------------------------------------------------------------------ 0.62.1: faces refined, blended at the cuts
+    function facesSection() {
+        const c = P.config;
+        const count = h("input", { class: "faces-blend", type: "number", min: 0, max: 24, step: 1, value: c.faces_blend ?? 8, style: "width:70px" });
+        const margin = h("input", { class: "faces-margin", type: "number", min: 0, max: 256, step: 8, value: c.faces_margin ?? 80, style: "width:70px" });
+        const save = async () => {
+            try {
+                P.config = await post("/api/config", { faces_blend: Number(count.value), faces_margin: Number(margin.value) });
+                count.value = P.config.faces_blend; margin.value = P.config.faces_margin; toast(_t("faces.blend_saved"));
+            } catch (e) { alert(e.message); }
+        };
+        return h("section", { class: "faces-box" }, h("h3", {}, _t("faces.section")),
+            h("div", { class: "tk-inline" }, h("span", { class: "hint" }, _t("faces.margin_label")), margin),
+            h("div", { class: "hint" }, _t("faces.margin_hint")),
+            h("div", { class: "tk-inline" }, h("span", { class: "hint" }, _t("faces.blend_label")), count,
+                h("button", { class: "small faces-save", onclick: save }, _t("studio.save"))),
+            h("div", { class: "hint" }, _t("faces.blend_hint")));
     }
 
     // ------------------------------------------------------------------ choosing a folder
@@ -526,21 +722,33 @@
         const when = (t) => new Date(t * 1000).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
         const body = h("div", {},
             h("p", { class: "hint" }, _t("studio.files_in_exports_of_the_projects", { name: P.name })),
-            list.length ? h("div", { class: "studio-exports" }, list.map((ex) => h("div", { class: "studio-export" },
+            list.length ? h("div", { class: "studio-exports" }, (window.H3Takes && H3Takes.nestUpscaled ? H3Takes.nestUpscaled(list) : list).map((ex) => h("div", { class: `studio-export${ex.vsr ? " studio-export-sub" : ""}`, "data-export": ex.name },
                 h("video", { controls: true, preload: "metadata", src: `${fileUrl(ex.file)}?t=1` }),
                 h("div", { class: "studio-export-info" },
-                    h("b", {}, `${ex.name}.mp4`),
+                    h("b", {}, ex.vsr ? h("span", { class: "tk-vsr-badge inline", title: _t("vsr.export_badge_title", { scale: ex.vsr, name: ex.vsr_of || "" }) }, "×" + ex.vsr) : null, `${ex.name}.mp4`),
                     h("div", { class: "hint" }, _t("studio.clips_1_to", { v0: ex.branch_name || "", clips: ex.clips, v2: ex.size ? ex.size.join(" × ") : "", v3: when(ex.created) })),
                     ex.infos ? h("button", { class: "small", title: _t("studio.infos_md_file_the_full_details"), onclick: () => window.open(`/api/projects/${encodeURIComponent(P.name)}/infos?file=${encodeURIComponent(ex.infos)}`, "_blank") }, "infos") : null,
-                    null))))
+                    // 0.55: made ×2 / ×4 with RelayVSR (the new video goes under this one)
+                    ex.vsr || !(window.H3Takes && H3Takes.vsrDialog) ? null : h("button", { class: "small studio-export-vsr", title: _t("vsr.title_export"), onclick: () => { win.close(); H3Takes.vsrDialog({ exp: ex }); } }, "⤢ " + _t("vsr.button")),
+                    // 0.53.1: into the project's trash
+                    h("button", { class: "small studio-export-del", title: _t("takes.delete_video_title"), onclick: async () => {
+                        if (!(await H3Dialog.confirm(_t("takes.delete_video_confirm", { name: `${ex.name}.mp4` }), { ok: _t("takes.delete_video_ok"), danger: true }))) return;
+                        try {
+                            await api(`/api/projects/${encodeURIComponent(P.name)}/exports?file=${encodeURIComponent(ex.file)}`, { method: "DELETE" });
+                            win.close(); toast(_t("takes.video_deleted", { name: `${ex.name}.mp4` }));
+                            if (window.H3Takes && H3Takes.refresh) H3Takes.refresh();
+                            openExports();
+                        } catch (e) { alert(e.message); }
+                    } }, "🗑")))))
                 : h("p", { class: "hint" }, _t("studio.no_assembled_video_yet_assemble_button")));
-        modal(_t("studio.assembled_videos_of", { name: P.name }), body, { wide: true });
+        const win = modal(_t("studio.assembled_videos_of", { name: P.name }), body, { wide: true });
     }
     // ------------------------------------------------------------------ settings storage
     function saveSettings() {
-        clearTimeout(P.saveTimer);
-        P.saveTimer = setTimeout(() => put(`/api/projects/${encodeURIComponent(P.name)}/settings`, P.settings)
-            .catch((e) => toast(_t("studio.settings_not_saved", { message: e.message }))), 300);
+        const name = P.name, settings = P.settings;         // this project's, even if another one is opened meanwhile
+        if (!name) return;
+        delayedSave(`settings:${name}`, () => putInOrder(`/api/projects/${encodeURIComponent(name)}/settings`, settings), 300,
+            { onError: (e) => toast(_t("studio.settings_not_saved", { message: e.message })) });
     }
     async function refreshResources() {
         P.resources = await api(`/api/projects/${encodeURIComponent(P.name)}/resources`);
@@ -787,11 +995,21 @@
 
     // a branch's set: the files of its references and, for a music video, its song
     function branchById(id) { return P.branches.find((b) => b.id === id); }
-    async function putBranch(id, changes) {
-        const res = await put(`/api/projects/${encodeURIComponent(P.name)}/branches/${encodeURIComponent(id)}`, changes);
+    async function putBranch(id, changes, { inOrder = false } = {}) {
+        const name = P.name;
+        const url = `/api/projects/${encodeURIComponent(name)}/branches/${encodeURIComponent(id)}`;
+        const res = inOrder ? await putInOrder(url, changes) : await put(url, changes);
+        if (P.name !== name) return res.branch;        // another project is open: nothing to show
         P.branches = res.branches;
         if (window.H3Takes) window.H3Takes.recompute();
         return res.branch;
+    }
+    // a branch's upscale or LoRA, a moment after the last change (one queue per branch and field)
+    function saveBranchLater(id, field, value, failed) {
+        const name = P.name;
+        delayedSave(`branch:${name}:${id}:${field}`, () => (P.name === name ? putBranch(id, { [field]: value() }, { inOrder: true })
+            : putInOrder(`/api/projects/${encodeURIComponent(name)}/branches/${encodeURIComponent(id)}`, { [field]: value() })), 250,
+            { onError: (e) => toast(failed(e)) });
     }
     // remove a whole branch with its takes and its assembled videos (after confirmation)
     async function deleteBranch(id) {
@@ -803,8 +1021,7 @@
             let res = await api(url, { method: "DELETE" });
             if (res.needs_confirm) {
                 const videos = res.videos ? _t("studio.its_assembled_video_s_will_be", { delete_videos: res.videos }) : "";
-                const kept = res.kept ? " " + _t("trash.branch_kept", { count: res.kept }) : "";
-                const msg = _t("studio.delete_branch_confirm", { name: br.name, delete: res.delete, videos }) + kept + "\n\n" + _t("trash.to_trash");
+                const msg = _t("studio.delete_branch_confirm", { name: br.name, delete: res.delete, videos }) + "\n\n" + _t("trash.to_trash");
                 if (!await H3Dialog.confirm(msg)) return;
                 res = await api(url + "?confirm=1", { method: "DELETE" });
             }
@@ -962,14 +1179,80 @@
     }
     function jobTitle(j) {
         const len = j.frames ? (j.frames / 24 < 60 ? `${(j.frames / 24).toFixed(1).replace(".", H3I18n.decimal())} s` : `${Math.floor(j.frames / 24 / 60)} min ${String(Math.round(j.frames / 24 % 60)).padStart(2, "0")}`) : "";
-        const what = (j.kind === "assemble" ? _t("studio.assembly_of_clips_1_to", { clips: j.clips }) + (j.with_invalid ? " ⚠" : "") : `clip ${j.clip}${j.parentToken ? _t("studio.next") : ""}`) + (len ? ` · ${len}` : "");
+        const what = (j.kind === "vsr" ? _t("studio.vsr_of_take", { scale: j.vsr, clip: j.clip })
+            : j.kind === "faces" ? _t("studio.faces_of_take", { count: j.faces || 1, clip: j.clip })
+            : j.kind === "assemble" ? (j.vsr ? _t("studio.vsr_assembly", { scale: j.vsr, name: j.vsr_of || "" }) : _t("studio.assembly_of_clips", { a: j.first || 1, b: j.clips }) + (j.with_invalid ? " ⚠" : ""))
+            : `clip ${j.clip}${j.parentToken ? _t("studio.next") : ""}`) + (len ? ` · ${len}` : "");
         return [h("b", {}, j.project), " · ", h("i", { class: "tk-branch-dot", style: `background:${j.branch_color || "#888"}` }), ` ${j.branch_name || j.branch || ""} · ${what}`,
-            j.kind === "assemble" ? "" : _t("studio.seed_2", { seed: j.seed }), j.upscale ? h("span", { class: "tk-up-badge inline", title: _t("studio.with_latent_upscale") }, "⇧") : "",
+            j.kind === "assemble" || j.kind === "vsr" || j.kind === "faces" ? "" : _t("studio.seed_2", { seed: j.seed }), j.upscale ? h("span", { class: "tk-up-badge inline", title: _t("studio.with_latent_upscale") }, "⇧") : "",
             j.loras && j.loras.length ? h("span", { class: "tk-lora-badge", style: "margin-left:4px", title: _t("studio.extra_lora_2") + fmtLoras(j.loras) }, _t("studio.lora_2") + fmtLoras(j.loras)) : ""];
     }
     const openLots = new Set();
+    // 0.57: what the queue shows of a generation: the sampling preview of a running one, the thumbnail of a finished one
+    const projectFile = (project, rel) => `/files/${encodeURIComponent(project)}/${rel.split("/").map(encodeURIComponent).join("/")}?t=1`;
+    const jobPreview = (project, id, seq) => `/api/projects/${encodeURIComponent(project)}/jobs/${encodeURIComponent(id)}/preview?s=${seq}`;
+    const tk = () => window.H3Takes || {};
+    function finishedThumb(f) {
+        const v = h("video", { class: "studio-q-media", muted: true, preload: "metadata", playsinline: true, title: _t("studio.q_open_title") });
+        v.muted = true;
+        const span = f.record && tk().recordSpan ? tk().recordSpan(f.record) : null;
+        v.addEventListener("loadeddata", () => {
+            v.currentTime = span && span.end > span.start ? span.start + Math.min(0.5, (span.end - span.start) / 3) : Math.min(0.5, (v.duration || 1) / 3);
+        }, { once: true });
+        v.src = projectFile(f.project, f.file);
+        return v;
+    }
+    function openFinished(f) {
+        if (!f.file) return;
+        const z = nextZ();
+        if (f.kind === "clip" && f.project === P.name && tk().openTake && tk().openTake(f.clip, f.take, z)) return;
+        const when = new Date(f.ended * 1000).toLocaleString();
+        tk().openFile({ url: projectFile(f.project, f.file), z, record: f.kind === "clip" ? f.record : null,
+            title: f.kind === "clip" ? `${f.project} · clip ${f.clip} · ${f.take}` : `${f.project} · ${f.file.split("/").pop()}`,
+            hint: `${f.branch_name || f.branch || ""} · ${when}` });
+    }
+    // the sampling preview: a picture, or a short animated video (KJNodes, maybe with sound): what the engine received
+    const liveSeen = new Map();     // job id -> its latest preview (seq, mime, project), from the queue's state
+    const isVideo = (mime) => String(mime || "").startsWith("video/");
+    function liveMedia(j, big) {
+        const video = isVideo(j.previewMime);
+        const el = video ? h("video", { autoplay: true, loop: true, muted: true, playsinline: true, controls: big || null }) : h("img", {});
+        el.className = big ? "studio-q-live-big" : "studio-q-media live";
+        el.dataset.kind = video ? "video" : "img";
+        el.muted = !big;
+        showLive(el, j);
+        return el;
+    }
+    function showLive(el, j) {
+        if (el.dataset.seq === String(j.preview)) return;
+        el.dataset.seq = String(j.preview);
+        const url = jobPreview(j.project, j.id, j.preview);
+        if (el.tagName === "VIDEO") { el.src = url; el.play().catch(() => { el.muted = true; el.play().catch(() => {}); }); return; }
+        const next = new Image();             // loaded aside, swapped in when ready (no blink)
+        next.onload = () => { el.src = next.src; };
+        next.src = url;
+    }
+    // large: it follows the generation while the window is open
+    function openLivePreview(j) {
+        const box = h("div", { class: "studio-q-live-box" });
+        let el = liveMedia(j, true), alive = true;
+        fill(box, el, h("p", { class: "hint" }, _t("studio.q_live_hint")));
+        const tick = () => {
+            if (!alive) return;
+            const now = liveSeen.get(j.id);
+            if (now && now.preview) {
+                if ((now.previewMime && isVideo(now.previewMime)) !== (el.dataset.kind === "video")) {
+                    el = liveMedia(now, true); fill(box, el, h("p", { class: "hint" }, _t("studio.q_live_hint")));
+                } else showLive(el, now);
+            }
+            setTimeout(tick, 1000);
+        };
+        setTimeout(tick, 1000);
+        modal(`${j.project} · clip ${j.clip} — ${_t("studio.q_live")}`, box, { wide: true, onClose: () => { alive = false; if (el.tagName === "VIDEO") el.pause(); } });
+    }
     function openQueue() {
         let dragging = null, closed = false;
+        const media = new Map();        // 0.57: id -> its thumbnail or preview (kept from one drawing to the next)
         const body = h("div", { class: "studio-queue" });
         const act = async (path, payload, confirmText) => {
             if (confirmText && !await H3Dialog.confirm(confirmText)) return;
@@ -995,8 +1278,21 @@
         };
         const draw = (q) => {
             if (!q || dragging) return;
+            const live = (j) => {
+                if (!j.preview || j.kind !== "clip") return null;
+                liveSeen.set(j.id, j);
+                let el = media.get("live:" + j.id);
+                if (!el || el.dataset.kind !== (isVideo(j.previewMime) ? "video" : "img")) {
+                    el = liveMedia(j, false);
+                    el.title = _t("studio.q_live_title");
+                    media.set("live:" + j.id, el);
+                }
+                el.ondblclick = () => openLivePreview(j);
+                showLive(el, j);
+                return el;
+            };
             const sent = q.sent.map((j) => h("div", { class: `studio-q-job ${j.status}` },
-                h("div", { class: "studio-q-line" }, ...jobTitle(j), h("span", { style: "flex:1" }),
+                h("div", { class: "studio-q-line" }, live(j), ...jobTitle(j), h("span", { style: "flex:1" }),
                     h("span", { class: "hint" }, state(j, q)),
                     j.status !== "harvest" ? h("button", { class: "small danger", onclick: () => cancelJob(j) }, _t("studio.cancel_2")) : null),
                 j.status === "running" && j.progress ? h("div", { class: "tk-progress" }, h("i", { style: `width:${Math.round(100 * j.progress.value / Math.max(1, j.progress.max))}%` })) : null));
@@ -1107,8 +1403,32 @@
                 sent.length ? h("div", {}, ...sent) : h("p", { class: "hint" }, _t("studio.nothing_running")),
                 h("h3", {}, _t("studio.waiting_2")),
                 groups.length ? h("div", { class: "studio-q-groups" }, ...groups) : h("p", { class: "hint" }, _t("studio.empty_queue_2")),
+                // 0.57: what ended (until Encore restarts or the list is emptied)
+                h("div", { class: "studio-q-fhead" }, h("h3", {}, _t("studio.q_finished")), h("span", { style: "flex:1" }),
+                    h("button", { class: "small studio-q-clear", disabled: !(q.finished || []).length || null, title: _t("studio.q_clear_title"),
+                        onclick: () => act("clear-finished") }, _t("studio.q_clear"))),
+                (q.finished || []).length ? h("div", { class: "studio-q-finished" }, ...(q.finished || []).map((f) => {
+                    let thumb = null;
+                    if (f.file) {
+                        thumb = media.get("done:" + f.id);
+                        if (!thumb) { thumb = finishedThumb(f); media.set("done:" + f.id, thumb); }
+                        thumb.ondblclick = () => openFinished(f);
+                    }
+                    const icon = f.status === "done" ? "✓" : f.status === "error" ? "✗" : "⊘";
+                    const ended = new Date(f.ended * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                    return h("div", { class: `studio-q-job studio-q-done ${f.status}`, "data-job": f.id },
+                        h("div", { class: "studio-q-line" }, thumb || h("span", { class: "studio-q-media none" }, icon),
+                            h("span", { class: `studio-q-icon ${f.status}` }, icon), ...jobTitle(f), h("span", { style: "flex:1" }),
+                            h("span", { class: "hint" }, f.status === "done" ? _t("studio.q_done_at", { time: ended, took: fmtDur(f.took || 0) })
+                                : f.status === "error" ? _t("studio.q_error_at", { time: ended }) : _t("studio.q_cancelled_at", { time: ended }))),
+                        f.error ? h("div", { class: "hint studio-q-err" }, f.error) : null);
+                })) : h("p", { class: "hint" }, _t("studio.q_nothing_finished")),
                 h("p", { class: "hint" }, _t("studio.each_job_goes_as_it_was")
                     + _t("studio.drag_a_group_or_use_to")));
+            for (const [k, el] of media) {
+                if (!el.isConnected) media.delete(k);
+                else if (el.tagName === "VIDEO" && k.startsWith("live:") && el.paused) el.play().catch(() => {});   // moved: paused by the browser
+            }
         };
         const tick = async () => {
             if (closed) return;
@@ -1247,28 +1567,37 @@
         if (!br) return;
         if (!P.info) { try { P.info = await api("/api/comfy/object_info"); } catch (e) { /* lists unknown: free text */ } }
         const up = Object.assign({}, UP_DEFAULT, JSON.parse(JSON.stringify(br.upscale || {})));
-        let timer = null;
-        const save = () => { clearTimeout(timer); timer = setTimeout(() => putBranch(id, { upscale: up }).catch((e) => toast(_t("studio.upscale_not_saved", { message: e.message }))), 250); };
+        const name = P.name;
+        const save = () => saveBranchLater(id, "upscale", () => up, (e) => _t("studio.upscale_not_saved", { message: e.message }));
         const body = upscaleEditor(up, [Number(br.width), Number(br.height)], save, { enabled: true });
-        modal(_t("studio.latent_upscale_of", { name: br.name }), body, { wide: true, onClose: () => { clearTimeout(timer); putBranch(id, { upscale: up }).catch(() => {}).finally(() => { if (window.H3Takes) window.H3Takes.render(); }); } });
+        modal(_t("studio.latent_upscale_of", { name: br.name }), body, { wide: true, onClose: () => {
+            save();
+            flushSaves(`branch:${name}:${id}:upscale`).finally(() => { if (window.H3Takes && P.name === name) window.H3Takes.render(); });
+        } });
     }
 
     // ------------------------------------------------------------------ settings dialog
     // the settings of the open project, or ({ defaults: true }) the Studio's default settings for new projects
     async function openSettings({ defaults = false } = {}) {
         if (!defaults && !P.name) return showHome();
+        // 0.53.5: what is still being saved leaves first, then the window shows what the server holds
+        const saveKey = defaults ? "defaults" : `settings:${P.name}`;
+        await flushSaves(saveKey);
         if (defaults) {
             try { P.defaults = await api("/api/defaults"); } catch (e) { alert(e.message); return; }
+        } else {
+            try { const fresh = await api(`/api/projects/${encodeURIComponent(P.name)}`); if (fresh && fresh.settings) P.settings = fresh.settings; }
+            catch (e) { /* the settings in memory */ }
         }
         let infoError = null;
         if (!P.info) {
             try { P.info = await api("/api/comfy/object_info"); } catch (e) { infoError = e.message; }
         }
         const s = defaults ? P.defaults : P.settings;
-        let defTimer = null;
         const save = defaults
-            ? () => { clearTimeout(defTimer); defTimer = setTimeout(() => put("/api/defaults", P.defaults).then((d) => { P.defaults.first_branch_size = d.first_branch_size; })
-                .catch((e) => toast(_t("studio.default_settings_not_saved", { message: e.message }))), 300); }
+            ? () => delayedSave("defaults", () => putInOrder("/api/defaults", P.defaults), 300,
+                { onDone: (d) => { if (d && !d.stale) P.defaults.first_branch_size = d.first_branch_size; },
+                  onError: (e) => toast(_t("studio.default_settings_not_saved", { message: e.message })) })
             : saveSettings;
         const row = (label, input, hint) => h("div", { class: "tk-row" }, h("label", {}, label), input, hint ? h("span", { class: "hint" }, hint) : h("span"));
         const listOf = (key) => (P.info ? (comboValues(P.info, ...COMBOS[key]) || []) : []);
@@ -1383,7 +1712,8 @@
                         delete d.first_branch_ref_size;
                         for (const k of Object.keys(P.settings)) delete P.settings[k];
                         Object.assign(P.settings, d);
-                        await put(`/api/projects/${encodeURIComponent(P.name)}/settings`, P.settings);
+                        saveSettings();
+                        await flushSaves(`settings:${P.name}`);
                         dlg.close(); openSettings();
                         toast(_t("studio.default_settings_applied"));
                     } catch (e) { alert(e.message); }
@@ -1413,7 +1743,17 @@
                 row(_t("studio.video_sigma_shift"), num("shift_video", { step: 0.1 })),
                 row(_t("studio.audio_sigma_shift"), num("shift_audio", { step: 0.1 }))),
             h("p", { class: "hint" }, _t("studio.lists_read_from_comfyui", { v0: defaults ? _t("studio.saved_in_defaults_json") : _t("studio.saved_in_the_project_project_json"), v1: P.config?.comfy_url || "" })));
-        const dlg = modal(defaults ? _t("studio.default_settings_for_new_projects") : _t("studio.settings_of_project", { name: P.name }), body);
+        // « Saved ✓ » after each save of this window; a failure stays shown
+        const status = h("div", { class: "hint settings-saved" });
+        body.append(status);
+        const listen = (e) => {
+            if (e.key !== saveKey) return;
+            status.classList.toggle("warn", !e.ok);
+            status.textContent = e.ok ? _t("studio.settings_saved") : _t("studio.settings_not_saved", { message: e.error });
+        };
+        saveListeners.add(listen);
+        const dlg = modal(defaults ? _t("studio.default_settings_for_new_projects") : _t("studio.settings_of_project", { name: P.name }), body,
+            { onClose: () => { flushSaves(saveKey).finally(() => saveListeners.delete(listen)); } });
     }
 
     // ------------------------------------------------------------------ installation: ComfyUI folder, custom nodes, models
@@ -1556,7 +1896,10 @@
                         : h("span", { class: "bad" }, _t("studio.not_found_install_git_for_windows")), h("span")),
                     // 0.50: Encore cuts the voices and the pieces of video it sends, and assembles the videos, with ffmpeg
                     h("div", { class: "tk-row setup-ffmpeg" }, h("label", {}, "ffmpeg"), st.ffmpeg ? h("span", { class: "ok" }, `✓ ${st.ffmpeg}`)
-                        : h("span", { class: "warn" }, _t("studio.ffmpeg_not_found")), h("span"))),
+                        : h("span", { class: "warn" }, _t("studio.ffmpeg_not_found")), h("span")),
+                    // 0.53.1: the error log, to find what went wrong afterwards
+                    h("div", { class: "tk-row setup-log" }, h("label", {}, _t("studio.log")), h("div", { class: "tk-inline" },
+                        h("button", { class: "small setup-log-open", onclick: openLog }, _t("studio.log_open")), h("span", { class: "hint" }, _t("studio.log_hint"))), h("span"))),
                 h("section", {}, h("h3", {}, _t("studio.2_custom_nodes")),
                     h("p", { class: "hint" }, _t("studio.encore_can_install_the_checked_packs")
                         + _t("studio.you_can_also_install_them_yourself")
@@ -1685,13 +2028,13 @@
         if (!br) return;
         const values = await loraValues();
         const list = JSON.parse(JSON.stringify(br.loras || []));
-        let timer = null;
-        const save = () => { clearTimeout(timer); timer = setTimeout(() => putBranch(id, { loras: cleanList(list) }).catch((e) => toast(_t("studio.lora_not_saved", { message: e.message }))), 250); };
+        const name = P.name;
+        const save = () => saveBranchLater(id, "loras", () => cleanList(list), (e) => _t("studio.lora_not_saved", { message: e.message }));
         modal(_t("studio.lora_of_branch", { name: br.name }), h("div", { class: "studio-upscale" },
             h("p", { class: "hint" }, _t("studio.added_to_each_take_of_this")
                 + _t("studio.they_add_up_with_the_clip")),
             h("p", { class: "hint" }, projectStackHint()),
-            loraEditor(list, values, save)));
+            loraEditor(list, values, save)), { onClose: () => flushSaves(`branch:${name}:${id}:loras`) });
     }
     // "prise réglée": the dialog of the ▾ buttons. Resolves {loras, upscale, seed} or null.
     // preset: {loras, upscale: "on"|"off"} of the take the ▾ belongs to; without it, the branch + clip settings
@@ -1761,12 +2104,24 @@
         const base = () => `/api/projects/${encodeURIComponent(P.name)}`;
         return {
             listTakes: () => api(`${base()}/takes`),
-            saveSelection: (selection) => put(`${base()}/selection`, { selection }),
+            // 0.53.5: the project is the one the selection was made in, even if another one is open when it leaves
+            saveSelection: (selection, project = P.name) => putInOrder(`/api/projects/${encodeURIComponent(project)}/selection`, { selection }),
+            projectName: () => P.name,
             deleteTakes: (takes) => post(`${base()}/delete-takes`, { takes }),
-            assemble: (clip, take, branch = null) => post(`${base()}/assemble`, { clip, take, branch }),
+            assemble: (clip, take) => post(`${base()}/assemble`, { clip, take }),
             takePlan: (clip, take) => api(`${base()}/takes/${clip}/${encodeURIComponent(take)}/plan`),
             exports: () => api(`${base()}/exports`),
+            deleteExport: (file) => api(`${base()}/exports?file=${encodeURIComponent(file)}`, { method: "DELETE" }),
+            // 0.55: RelayVSR
+            vsrState: () => api(`${base()}/vsr`),
+            vsrTake: (take, scale) => api(`${base()}/vsr`, { method: "POST", body: JSON.stringify({ take, scale }) }),
+            vsrExport: (file, scale) => api(`${base()}/vsr`, { method: "POST", body: JSON.stringify({ export: file, scale }) }),
+            facesState: () => api(`${base()}/faces`),
+            facesTake: (take, faces) => api(`${base()}/faces`, { method: "POST", body: JSON.stringify({ take, faces }) }),
+            facesDelete: (take) => api(`${base()}/faces?take=${encodeURIComponent(take)}`, { method: "DELETE" }),
+            vsrDelete: (take, scale) => api(`${base()}/vsr?take=${encodeURIComponent(take)}&scale=${scale}`, { method: "DELETE" }),
             // the start video's segment, small (made once by ffmpeg): GET its state, POST to have it made
+            compareSegment: (file, start, end, w, h, method) => api(`${base()}/resources/compare?path=${encodeURIComponent(file)}&start=${start}&end=${end}&w=${w}&h=${h}`, { method: method || "GET" }),
             segmentThumb: (file, start, end, method) => api(`${base()}/resources/thumb?path=${encodeURIComponent(file)}&start=${start}&end=${end}`, { method: method || "GET" }),
             generate: (body) => post(`${base()}/generate`, body),
             // the plan of a twig (leaf: its last take) or the master plan of a branch
@@ -1775,6 +2130,17 @@
             // the launch panel shows the pictures, voices and song of the branch it launches in
             setMediaBranch: (id) => { P.mediaOverride = id || null; },
             segment: (id) => (P.segments || {})[id] || null,
+            // 0.53: the lengths of a branch's master clips, and the branch of the plan open
+            line: (id) => (P.lines || {})[id] || null,
+            openBranch: () => (P.twig && P.twig.branch) || null,
+            // 0.59: the master plan of a branch got a clip (a next clip launched past its end)
+            masterGrew: (branch, plan) => {
+                if (!plan) return;
+                P.lines = { ...(P.lines || {}), [branch]: (plan.clips || []).map((c) => ({ frames: c.frames, continue: !!c.continue })) };
+                if (P.twig && P.twig.branch === branch && !P.twig.leaf) P.twig = { ...P.twig, plan };
+                const t = P.editTarget || {};
+                if (t.branch === branch && !t.leaf && !ed().state.dirty && !document.body.classList.contains("planscreen")) ed().state.plan = JSON.parse(JSON.stringify(plan));
+            },
             setTwig: (t) => { if (t && t.plan) { P.twig = { plan: t.plan, locked: t.locked || 0, branch: t.branch, leaf: t.leaf, takes: t.takes || {} }; if (!document.body.classList.contains("planscreen")) P.editTarget = { branch: P.twig.branch, leaf: P.twig.leaf }; } },
             openPlanScreen, generationBox,
             jobPlan: (id) => api(`${base()}/jobs/${encodeURIComponent(id)}/plan`),
@@ -1831,7 +2197,7 @@
 
     window.H3Studio = { state: P, presets, openProject, showHome, openPlanScreen, closePlanScreen,
         // what plan_branch.js (new branch, branch settings) works with
-        kit: { api, post, put, modal, pickFiles, importFiles, fileUrl, fill, toast, sizePicker, refSizePicker, putBranch, branchById,
+        kit: { api, post, put, saveBranchLater, flushSaves, modal, pickFiles, importFiles, fileUrl, fill, toast, sizePicker, refSizePicker, putBranch, branchById,
             loraValues, loraEditor, cleanList, projectStackHint, upscaleSummary: (up, br) => upscaleSummary(up, Number(br.width), Number(br.height), Number(P.settings.steps) || 8),
             branchUpscale, openUpscale, applyProject, zoom, refreshResources, saveIfDirty, openPlanScreen, ACCEPT,
             plan: () => plan(), base: () => `/api/projects/${encodeURIComponent(P.name)}` } };

@@ -64,42 +64,64 @@ try:
             check("the dialog says what is taken over and what is left free", "clips 1, 3, 5" in text and "Left free: clips 2, 4" in text, text)
             await page.locator(".tk-modal button.primary", has_text="Create").last.click(); await page.wait_for_timeout(2000)
             meta = call(S, P)
-            nb = [x for x in meta["branches"] if x.get("base")][-1]
-            check("the new branch takes over 1, 3 and 5", nb["base"]["takes"] == [t[1], None, t[3], None, t[5]], nb.get("base"))
+            nb = meta["branches"][-1]
             B = nb["id"]
-            # ---------------- its band: the boxes of the clips left free, the clips taken over after them
+            origin = {int(c["index"]): ((x.get("record") or x).get("studio") or {}).get("copy_of", {}).get("take") for c in call(S, P + "/takes")["clips"]
+                      for x in c["takes"] if ((x.get("record") or x).get("studio") or {}).get("branch") == B}
+            check("0.60: the new branch has copies of 1, 3 and 5", origin == {1: t[1], 3: t[3], 5: t[5]}, origin)
+            cp = {k: x["id"] for c in call(S, P + "/takes")["clips"] for x in c["takes"] for k in [int(c["index"])]
+                  if ((x.get("record") or x).get("studio") or {}).get("branch") == B}
+            # ---------------- 0.52.1: the view goes to the new branch; « New branch » stays above the graph
             await page.wait_for_timeout(1500)
-            reused = page.locator(f".tk-card.tk-reused[data-band='{B}']")
-            check("three clips taken over in the band", await reused.count() == 3, await reused.count())
+            pos = await page.evaluate(f"""() => {{
+                const vp = document.querySelector('.tk-viewport'), el = document.querySelector(".tk-band-head[data-branch='{B}']");
+                return {{ scroll: vp.scrollTop, head: el.getBoundingClientRect().top - vp.getBoundingClientRect().top, vh: vp.clientHeight }};
+            }}""")
+            check("0.52.1: after its creation, the view shows the new branch at the top", pos["scroll"] > 0 and 0 <= pos["head"] < 140, pos)
+            check("« New branch » is in the bar above the graph", await page.locator(".tk-viewbar .tk-newbranch").count() == 1
+                  and await page.locator(".tk-canvas .tk-newbranch").count() == 0)
+            # the header of branch 1, pushed by the next one: back in the canvas at the bottom of its band
+            far = await page.evaluate("""() => new Promise((ok) => {
+                const vp = document.querySelector('.tk-viewport'), el = () => document.querySelector(".tk-band-head[data-branch='b1']");
+                const y0 = Number(el().dataset.y), room = Number(el().dataset.h) - el().offsetHeight;
+                vp.scrollTop = 0; vp.dispatchEvent(new Event('scroll'));
+                setTimeout(() => { vp.scrollTop = (y0 + room + 30) * 1; vp.dispatchEvent(new Event('scroll'));
+                    setTimeout(() => ok({ inPin: !!el().closest('.tk-pincanvas'), top: el().style.top, want: (y0 + room) + 'px', room }), 250); }, 250);
+            })""")
+            check("pushed by the next branch, branch 1's header is back in its band, at its bottom", far["room"] <= 0 or (not far["inPin"] and far["top"] == far["want"]), far)
+            await page.evaluate("() => { const vp = document.querySelector('.tk-viewport'); vp.scrollTop = 0; vp.dispatchEvent(new Event('scroll')); }")
+            # ---------------- its band: the boxes of the clips left free, the clips taken over after them
+            await page.wait_for_timeout(800)
+            reused = page.locator(f".tk-card[data-band='{B}']:has(.tk-copy-tag)")
+            check("three clips copied in the band, marked ⧉", await reused.count() == 3, await reused.count())
             check("the box of clip 2 is the one to generate", await page.locator(f".tk-cell.active[data-cell='{B}:2']").count() == 1)
-            r3 = page.locator(f".tk-card.tk-reused[data-band='{B}'][data-take='{t[3]}']")
-            check("clip 3 taken over waits for clip 2 (↻ and + disabled)", await r3.locator(".tk-retake[disabled]").count() == 1 and await r3.locator(".tk-next[disabled]").count() == 1)
+            r3 = page.locator(f".tk-card[data-band='{B}'][data-take='{cp[3]}']")
+            check("the copy of clip 3 starts a scene: it does not wait for clip 2 (↻ and + free)", await r3.locator(".tk-retake:not([disabled])").count() == 1 and await r3.locator(".tk-next:not([disabled])").count() == 1)
             c2 = (await page.locator(f".tk-cell[data-cell='{B}:2']").bounding_box()); b3 = await r3.bounding_box()
-            check("clip 3 taken over comes right after the box of clip 2, on its row", abs(c2["y"] - b3["y"]) < 4 and b3["x"] > c2["x"], (c2, b3))
+            check("the copy of clip 3 comes right after the box of clip 2, on its row", abs(c2["y"] - b3["y"]) < 4 and b3["x"] > c2["x"], (c2, b3))
             # ---------------- its master plan: clips left free read-only
             await page.locator(f".tk-band-head[data-branch='{B}'] .tk-master").first.click(); await page.wait_for_timeout(1500)
             await page.locator(".clipitem").nth(1).click(); await page.wait_for_timeout(500)
             summ = page.locator('#editor textarea[data-sec="summary"]')
             check("clip 2 left free: editable like any clip of a master plan", await summ.count() == 1 and not await summ.evaluate("e => e.readOnly")
                   and await page.locator("#editor .locked-banner").count() == 0)
-            check("… but its length is locked", await page.locator("#editor select.ed-frames[disabled]").count() == 1)
+            check("… its length too (free mode: no moment to keep)", await page.locator("#editor select.ed-frames[disabled]").count() == 0)
             await summ.click(); await page.keyboard.press("Control+End"); await page.keyboard.type(" A red umbrella."); await page.wait_for_timeout(600)
             await page.click("#btnSave"); await page.wait_for_timeout(1200)
             m2 = call(S, P + f"/plan?branch={B}")["plan"]["clips"][1]
             check("… and its change is saved in the master plan", m2.get("summary", "").endswith("A red umbrella."), m2.get("summary"))
             await page.locator(".clipitem").nth(2).click(); await page.wait_for_timeout(500)
-            check("clip 3 taken over stays read-only", await page.locator("#editor .locked-banner").count() == 1)
+            check("the copy of clip 3 stays read-only", await page.locator("#editor .locked-banner").count() == 1)
             await takes_screen(page); await page.wait_for_timeout(1200)
             # ---------------- ▶▶ makes clips 2 and 4
             call(S, P + f"/branches/{B}/fill", {"dry_run": False, "assemble": False}); drain()
             await page.evaluate("H3Takes.rescan()"); await page.wait_for_timeout(2500)
             check("no box left in the band", await page.locator(f".tk-cell[data-cell^='{B}:']").count() == 0)
-            check("clip 3 taken over can be made again now", await r3.locator(".tk-retake:not([disabled])").count() == 1)
+            check("the copy of clip 3 can still be made again", await r3.locator(".tk-retake:not([disabled])").count() == 1)
             L = call(S, P + "/takes"); mine = {int(c["index"]): x["id"] for c in L["clips"] for x in c["takes"] if ((x.get("record") or x).get("studio") or {}).get("branch") == B}
             card2 = page.locator(f".tk-card[data-take='{mine[2]}']")
             await card2.hover(); await card2.locator(".tk-retake").click(); await page.wait_for_selector("#launchPanel"); await page.wait_for_timeout(1500)
-            check("a new take of clip 2: its length is locked", await page.locator("#launchPanel select.ed-frames[disabled]").count() == 1
-                  or await page.locator("#editor select.ed-frames[disabled]").count() == 1)
+            check("a new take of clip 2: its length free (free mode)", await page.locator("#launchPanel select.ed-frames[disabled]").count() == 0)
             await page.locator("#launchPanel button", has_text="Cancel").last.click(); await page.wait_for_timeout(500)
             check("no page error", not errs, errs)
             await b.close()

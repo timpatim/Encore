@@ -88,6 +88,8 @@ try:
             check("cut on the shots of 0-21 s: 3 clips that keep <Video 1>",
                   [[c["frames"], c["continue"]] for c in plan["clips"]] == [[209, False], [192, False], [175, True]]
                   and all("<Video 1>" in c["description"] for c in plan["clips"]), [[c["frames"], c["continue"]] for c in plan["clips"]])
+            check("0.53.2: their shots no longer ask to copy <Video 1> frame by frame",
+                  all(c["description"] == "[Shot 1] Everything the edit does not change stays as in <Video 1>." for c in plan["clips"]), plan["clips"][0]["description"])
             # the common instruction, from the settings line
             await page.locator(".start-video .sv-instr button").click(); await page.wait_for_timeout(600)
             await plan_screen(page)
@@ -104,6 +106,14 @@ try:
             check("…it says which clips use it and which subjects it names", "1–3" in info and "@fillette" in info, info)
             errors = await page.evaluate("H3.validate(H3Editor.state.plan).filter((m) => m.level === 'error').map((m) => m.text)")
             check("the plan is valid (fillette added to the clips by the instruction)", not errors, errors)
+            # 0.52.4: an edited clip reminds its common instruction, read-only, and says what its fields are for
+            await plan_screen(page)
+            await page.locator("#list .clipitem:not(.instr)").first.click(); await page.wait_for_timeout(600)
+            box = page.locator("#editor .sx-edit-instr")
+            check("0.52.4: an edited clip shows the common instruction (read-only)", await box.count() == 1 and "hand-drawn cartoon" in await box.inner_text(),
+                  await box.inner_text() if await box.count() else None)
+            hints = await page.locator("#editor .sx-box[data-field='summary'] .sx-hint, #editor .sx-box[data-field='description'] .sx-hint").all_inner_texts()
+            check("…and what its summary and shots are for in an edit", len(hints) == 2 and "besides the common instruction" in hints[0] and "shot by shot" in hints[1], hints)
             # a clip after the segment
             await plan_screen(page)
             await page.locator(".clipitem").nth(3).click(); await page.wait_for_timeout(300)
@@ -122,6 +132,20 @@ try:
             await page.screenshot(path="v38_plan.png")
             saved = call(S, P + "/plan", await page.evaluate("H3Editor.state.plan"), "PUT")
             check("plan saved (version 7) without error", saved.get("plan", {}).get("version") == 7 and not saved["validation"]["errors"], saved.get("validation"))
+            check("a clip after the segment has no common instruction", await page.evaluate(
+                "() => { const items = document.querySelectorAll('#list .clipitem:not(.instr)'); items[items.length - 1].click(); return true; }")
+                and (await page.wait_for_timeout(500) or await page.locator("#editor .sx-edit-instr").count() == 0))
+            # 0.52.4: every cell of the line not made yet shows the slice it edits; a generation waiting too
+            await takes_screen(page); await page.wait_for_timeout(6000)
+            cells = await page.eval_on_selector_all(".tk-cell", "e => e.map(x => [x.dataset.cell, x.classList.contains('has-src'), (x.querySelector('video.tk-src-thumb') || {dataset: {}}).dataset.state || null])")
+            check("0.52.4: every edited cell shows its slice of the video (not only the first)",
+                  [c[1] for c in cells] == [True, True, True, False] and [c[2] for c in cells[:3]] == ["ready"] * 3, cells)
+            j = call(S, P + "/generate", {"clip": 1, "branch": "b1", "random": True})
+            await page.evaluate("H3Takes.refresh()"); await page.wait_for_timeout(3000)
+            ghost = page.locator(f".tk-ghost[data-job='{j.get('id')}']")
+            check("…and a generation waiting: its slice, the hourglass in a corner", await ghost.count() == 1 and "has-src" in (await ghost.get_attribute("class") or "")
+                  and await ghost.locator("video.tk-src-thumb").count() == 1 and await ghost.locator(".tk-ghost-icon.small").count() == 1)
+            call(S, P + "/cancel", {"ids": [j.get("id")]})
             check("no page error", not errs, errs)
             await b.close()
     asyncio.run(main())

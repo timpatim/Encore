@@ -5,7 +5,7 @@ through its HTTP API at the address of the configuration.
 """
 from __future__ import annotations
 
-from . import i18n
+from . import i18n, log
 from .i18n import t as _t
 import argparse
 import json
@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import mdpage, engine as engine_mod, comfy_setup, downloads, exports
-from . import folders, latents, plan_core, plans, previews, projects, resources, takeplan, takes, trash
+from . import folders, latents, mobile, notify, plan_core, plans, previews, projects, resources, takeplan, takes, trash
 from .projects import StudioError
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
@@ -100,6 +100,10 @@ class Studio:
         self.host = "127.0.0.1"         # the address Encore listens on (main() sets it)
         migrate_from_h3studio(Path(config_path))
         self.config = projects.load_config(config_path)
+        log.setup(config_path)                  # 0.53.1: logs/encore.log beside config.json
+        projects.CONFIG = self.config           # 0.53.3: where ffmpeg is, for the length of the project's video
+        log.info(f"Encore {projects.STUDIO_VERSION} started", config=str(Path(config_path).resolve()),
+                 comfyui=self.config.get("comfy_url"), client=self.config.get("comfy_client_id"))
         i18n.set_language(self.config.get("language", "en"))
         mdpage.THEME[0] = self.config.get("theme", "dark")
         self._engine = None
@@ -160,11 +164,45 @@ class Studio:
             if code not in {x["code"] for x in i18n.languages()}:
                 raise StudioError(_t("server.unknown_language", code=code))
             config["language"] = i18n.set_language(code)
+        # 0.51: notifications on the phone (ntfy)
+        if "ntfy_enabled" in changes:
+            config["ntfy_enabled"] = bool(changes["ntfy_enabled"])
+        if "ntfy_server" in changes:
+            server = str(changes["ntfy_server"] or "").strip().rstrip("/")
+            if server and not re.match(r"^https?://", server):
+                raise StudioError(_t("notify.invalid_server"))
+            config["ntfy_server"] = server
+        if "ntfy_topic" in changes:
+            topic = str(changes["ntfy_topic"] or "").strip()
+            if topic and not re.match(r"^[A-Za-z0-9_-]{1,64}$", topic):
+                raise StudioError(_t("notify.invalid_topic"))
+            config["ntfy_topic"] = topic
+        if "ntfy_token" in changes:
+            config["ntfy_token"] = str(changes["ntfy_token"] or "").strip()
         for key in ("hf_token", "hf_endpoint"):
             if key in changes:
                 config[key] = str(changes[key] or "").strip()
+        # 0.57: the queue on a phone (local network, read only)
+        if "mobile_page" in changes:
+            config["mobile_page"] = bool(changes["mobile_page"])
+        if "mobile_port" in changes:
+            config["mobile_port"] = mobile.clean_port(changes["mobile_port"])
+        # 0.62.1: the refined faces blended at the cuts of an assembly
+        if "faces_blend" in changes:
+            try:
+                config["faces_blend"] = max(0, min(24, int(changes["faces_blend"])))
+            except (TypeError, ValueError) as exc:
+                raise StudioError(_t("faces.bad_blend")) from exc
+        if "faces_margin" in changes:
+            try:
+                config["faces_margin"] = max(0, min(256, int(changes["faces_margin"])))
+            except (TypeError, ValueError) as exc:
+                raise StudioError(_t("faces.bad_margin")) from exc
         projects.save_config(self.config_path, config)
         self.config = config
+        projects.CONFIG = config
+        if ("mobile_page" in changes or "mobile_port" in changes) and getattr(self, "mobile", None):
+            self.mobile.apply()
         return self.public_config()
 
     @property
@@ -186,7 +224,10 @@ class Studio:
 
     def public_config(self):
         return {**self.config, "root_exists": self.root.is_dir(), "studio_version": projects.STUDIO_VERSION,
-                "language": i18n.language(), "languages": i18n.languages()}
+                "language": i18n.language(), "languages": i18n.languages(), "ntfy_last": dict(notify.LAST),
+                "mobile": self.mobile.public() if getattr(self, "mobile", None) else None,
+                "faces_blend": engine_mod.assembler.faces_blend(self.config),
+                "faces_margin": engine_mod.faces.margin_of(self.config)}
 
     # ------------------------------------------------------------------ ComfyUI
     def comfy(self, path, timeout=20):
@@ -311,9 +352,13 @@ def make_handler(studio: Studio):
             errors, warnings = plan_core.validate(json.loads(json.dumps(twig["plan"])))
             out = dict(twig, branch=branch, leaf=leaf, takes={str(k): v for k, v in twig["takes"].items()},
                        validation={"errors": errors, "warnings": warnings})
-            if plans.holes_of(path, branch):
-                # 0.49: before the last clip taken over, the clips keep their length and their link
-                out["lock_length"] = list(range(1, max(plans.kept_of(path, branch))))
+            lock = set()
+            frozen = twig.get("frozen")
+            if not leaf and frozen and plans.timed(twig["plan"]):
+                # 0.53.6: in a timed plan, the free clips before the last one launched keep their length and link
+                lock |= {i for i in range(1, int(frozen["clips"])) if i not in frozen["launched"]}
+            if lock:
+                out["lock_length"] = sorted(lock)
             return out
 
         def takes_listing(self, name):
@@ -365,15 +410,41 @@ def make_handler(studio: Studio):
             parts = [urllib.parse.unquote(p) for p in url.path.split("/") if p]
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query).items()}
             try:
-                with _LOCK if method != "GET" else _NoLock():
+                with self._lock_for(method, parts):
                     return self.route(method, parts, query)
             except ConnectionError:
                 return None                     # the browser closed the connection: nothing to answer
             except StudioError as exc:
+                if method != "GET":             # 0.53.5: a change refused is in the log
+                    log.warning(f"refused: {method} {url.path}: {exc}", code=exc.code)
                 return self._answer_error({"error": str(exc), **({"code": exc.code} if exc.code else {})}, 400)
             except Exception as exc:  # noqa: BLE001
                 sys.stderr.write(_t("server.encore_internal_error", v0=f"{exc!r}"))
+                log.error(f"server: internal error on {method} {url.path}", exc=exc)
                 return self._answer_error({"error": _t("server.internal_error", exc=exc)}, 500)
+
+        # 0.53.5: a change of a project holds that project's lock (projects never wait for each other); other changes
+        # (configuration, defaults, a new project) the application's. Long transfers that only add their own new files
+        # (an upload, frames cut for retouching) take no lock.
+        LONG = (("resources",), ("retouch", "export"))
+
+        def _lock_for(self, method, parts):
+            if method == "GET":
+                return _NoLock()
+            api = parts[1:] if parts[:1] == ["api"] else parts
+            if len(api) >= 2 and api[0] == "projects":
+                if method == "POST" and tuple(api[2:]) in self.LONG:
+                    return _NoLock()
+                return projects.project_lock(api[1])
+            return _LOCK
+
+        def _stale(self, project, resource):
+            """0.53.5: a delayed save older than one already applied (same page): ignored, and logged."""
+            page, seq = self.headers.get("X-Encore-Page"), self.headers.get("X-Encore-Seq")
+            if projects.stale_save(project, resource, page, seq):
+                log.info("save ignored: a later one of the same page is already applied", project=project, what=resource, seq=seq)
+                return True
+            return False
 
         def _answer_error(self, data, status):
             try:
@@ -413,6 +484,10 @@ def make_handler(studio: Studio):
                 return self.send_json({"app": "encore", "version": projects.STUDIO_VERSION})
             if api == ["queue"] and method == "GET":
                 return self.send_json(dict(studio.engine.queue_state(), comfy=studio.watch.public()))
+            if api == ["log"] and method == "GET":      # 0.53.1: the error log (Installation screen)
+                folder = log.folder()
+                return self.send_json({"text": log.read(), "folder": str(folder) if folder else None,
+                                       "file": str(folder / log.FILE) if folder else None})
             if api == ["setup"] and method == "GET":
                 return self.send_json(studio.setup_status())
             if api == ["setup", "config"] and method == "PUT":
@@ -470,7 +545,17 @@ def make_handler(studio: Studio):
                     return self.send_json(studio.engine.queue_suspend(body.get("group"), bool(body.get("suspended", True))))
                 if action == "cancel":
                     return self.send_json(studio.engine.queue_cancel(list(body.get("ids") or [])))
+                if action == "clear-finished":          # 0.57: the finished list emptied
+                    return self.send_json(studio.engine.finished_clear())
                 raise StudioError(_t("server.unknown_queue_action"))
+            if api == ["notify", "test"] and method == "POST":
+                # 0.51: « Send a test »: sent now, even when notifications are off, with the state of the queue
+                q = studio.engine.queue_state()
+                waiting, running = q["waiting"], len(q["sent"])
+                result = notify.publish(studio.config, _t("notify.test_title"),
+                                        "\n".join([_t("notify.test_body"), notify.queue_line(waiting, running)]),
+                                        force=True, wait=True)
+                return self.send_json(dict(result or {}, last=dict(notify.LAST)))
             if api == ["config"]:
                 if method == "GET":
                     return self.send_json(studio.public_config())
@@ -484,7 +569,10 @@ def make_handler(studio: Studio):
                 if method == "GET":
                     return self.send_json(projects.load_defaults(studio.defaults_path))
                 if method == "PUT":
-                    return self.send_json(projects.save_defaults(studio.defaults_path, self.json_body()))
+                    body = self.json_body()
+                    if self._stale("", "defaults"):
+                        return self.send_json(dict(projects.load_defaults(studio.defaults_path), stale=True))
+                    return self.send_json(projects.save_defaults(studio.defaults_path, body))
             if api == ["comfy", "ping"]:
                 try:
                     stats = studio.comfy("/system_stats", timeout=5)
@@ -535,11 +623,15 @@ def make_handler(studio: Studio):
                     plan = dict(plan, project=projects.project_dir(root, name).name)
                     return self.send_json(plan_core.preview(plan))
                 if rest == ["settings"] and method == "PUT":
-                    return self.send_json(projects.save_settings(root, name, self.json_body()))
+                    body = self.json_body()
+                    if self._stale(name, "settings"):
+                        return self.send_json({"settings": projects.read_meta(projects.project_dir(root, name)).get("settings"), "stale": True})
+                    return self.send_json(projects.save_settings(root, name, body))
                 if rest == ["import-plan"] and method == "POST":
                     data = self.body()
                     filename = query.get("filename", "plan.json")
-                    out = projects.import_plan(root, name, data, filename, query.get("branch") or None)
+                    out = projects.import_plan(root, name, data, filename, query.get("branch") or None,
+                                               keep=query.get("keep", "1") != "0")
                     out["project"] = projects.read_project(root, name)
                     return self.send_json(out)
                 if rest == ["takes"] and method == "GET":
@@ -551,27 +643,46 @@ def make_handler(studio: Studio):
                     return self.send_json(takeplan.take_plan(root, name, int(rest[1]), rest[2]))
                 if rest == ["selection"] and method == "PUT":
                     path = projects.project_dir(root, name)
-                    takes.save_selection(path, None, (self.json_body() or {}).get("selection") or {}, fits=plans.fits_map(path),
+                    body = self.json_body() or {}
+                    if self._stale(name, "selection"):
+                        return self.send_json(dict(self.takes_listing(name), stale=True))
+                    takes.save_selection(path, None, body.get("selection") or {}, fits=plans.fits_map(path),
                                          pending=studio.engine._pending_takes(name))
                     return self.send_json(self.takes_listing(name))
                 if rest == ["generate"] and method == "POST":
                     body = self.json_body() or {}
-                    return self.send_json(studio.engine.generate(
+                    job = studio.engine.generate(
                         name, body.get("clip"), after=body.get("after"), plan_from=body.get("plan_from"), entry=body.get("entry"),
                         seed=body.get("seed"), branch=body.get("branch"), loras=body.get("loras"),
                         upscale_settings=body.get("upscale_settings"), edit_instruction=body.get("edit_instruction"),
-                        line=bool(body.get("line"))))
+                        line=bool(body.get("line")))
+                    # 0.59: a next clip the master plan has not: it becomes its next clip (the generation is queued anyway)
+                    if body.get("add_to_master") and not body.get("line") and isinstance(body.get("entry"), dict):
+                        try:
+                            master = projects.add_master_clip(studio.root, name, job.get("branch"), int(body.get("clip")), body["entry"])
+                        except StudioError as exc:
+                            log.warning("next clip not added to the master plan", project=name, error=str(exc))
+                            master, job = None, dict(job, master_error=str(exc))
+                        if master:
+                            job = dict(job, master_added=True, master_plan=master)
+                    return self.send_json(job)
                 if len(rest) == 3 and rest[0] == "branches" and rest[2] == "fill" and method == "POST":
                     body = self.json_body() or {}
                     return self.send_json(studio.engine.fill_twig(name, rest[1], leaf=body.get("leaf") or None,
                                                                   dry_run=bool(body.get("dry_run", True)),
                                                                   assemble=bool(body.get("assemble", True))))
+                if rest == ["retouch", "export"] and method == "POST":
+                    # 0.53: « Images à retoucher »: the frames of an edited video, in a folder of the project and a zip
+                    body = self.json_body() or {}
+                    from . import retouch
+                    return self.send_json(retouch.export(root, name, body.get("branch") or "", body.get("plan"), body.get("picks"),
+                                                         studio.config))
                 if rest == ["branches"] and method == "POST":
                     # « + nouvelle branche »: empty, from a plan file (?how=file&filename=…, the file as body), or a
                     # duplicate of a branch, with or without the clips of a twig ({how: copy|clips, source, leaf, upto | keep})
                     if query.get("how") == "file":
                         out = projects.new_branch(root, name, "file", data=self.body(), filename=query.get("filename", "plan.json"),
-                                                  label=query.get("name"))
+                                                  label=query.get("name"), keep_from=query.get("keep_from") or None)
                     else:
                         body = self.json_body() or {}
                         out = projects.new_branch(root, name, body.get("how") or "empty", source=body.get("source"),
@@ -580,6 +691,9 @@ def make_handler(studio: Studio):
                     return self.send_json(out)
                 if len(rest) == 2 and rest[0] == "branches" and method == "PUT":
                     body = self.json_body() or {}
+                    if self._stale(name, "branch:" + rest[1] + ":" + ",".join(sorted(body))):
+                        meta = projects.read_meta(projects.project_dir(root, name))
+                        return self.send_json({"branch": projects.find_branch(meta["branches"], rest[1]), "branches": meta["branches"], "stale": True})
                     if any(k in body for k in ("song", "width", "height", "ref_image_size")):
                         meta = projects.read_meta(projects.project_dir(root, name))
                         branch = projects.find_branch(meta["branches"], rest[1])
@@ -623,13 +737,36 @@ def make_handler(studio: Studio):
                         return self.send_json(studio.engine.assemble(name, None, None, job_id=body["job"]))
                     if not body.get("clip") or not body.get("take"):
                         raise StudioError(_t("server.assembly_give_the_last_take_of"))
-                    return self.send_json(studio.engine.assemble(name, body["clip"], body["take"], branch=body.get("branch")))
+                    return self.send_json(studio.engine.assemble(name, body["clip"], body["take"]))
                 if rest == ["convert-latents"]:
                     # 0.50: the takes' latents written by the plugin (.pt) rewritten in MultiRef's format, once
                     path = projects.project_dir(root, name)
                     return self.send_json(latents.start_conversion(path) if method == "POST" else latents.conversion(path))
+                if rest == ["exports"] and method == "DELETE":     # 0.53.1: an assembled video into the trash
+                    return self.send_json(dict(trash.delete_export(root, name, query.get("file", "")),
+                                               exports=exports.list_exports(projects.project_dir(root, name))))
                 if rest == ["exports"] and method == "GET":
                     return self.send_json({"exports": exports.list_exports(projects.project_dir(root, name))})
+                # 0.55: RelayVSR, a take or an assembled video made ×2 / ×4
+                if rest == ["vsr"] and method == "GET":
+                    return self.send_json(studio.engine.vsr_state(name))
+                if rest == ["vsr"] and method == "POST":
+                    body = self.json_body() or {}
+                    if body.get("export"):
+                        return self.send_json(studio.engine.vsr_export(name, body["export"], body.get("scale")))
+                    return self.send_json(studio.engine.vsr_take(name, str(body.get("take") or ""), body.get("scale")))
+                if rest == ["vsr"] and method == "DELETE":
+                    trash.delete_upscaled(root, name, query.get("take", ""), query.get("scale"))
+                    return self.send_json(studio.engine.vsr_state(name))
+                # 0.61: the faces of a take refined (FaceRefine)
+                if rest == ["faces"] and method == "GET":
+                    return self.send_json(studio.engine.faces_state(name))
+                if rest == ["faces"] and method == "POST":
+                    body = self.json_body() or {}
+                    return self.send_json(studio.engine.faces_take(name, str(body.get("take") or ""), body.get("faces")))
+                if rest == ["faces"] and method == "DELETE":
+                    trash.delete_faces(root, name, query.get("take", ""))
+                    return self.send_json(studio.engine.faces_state(name))
                 if rest == ["jobs"] and method == "GET":
                     projects.project_dir(root, name)
                     return self.send_json(studio.engine.list_jobs(name))
@@ -654,7 +791,8 @@ def make_handler(studio: Studio):
                     body = self.json_body() or {}
                     busy = set()
                     for j in studio.engine.active(name):
-                        busy.update(x for x in (j.get("take_id"), (j.get("studio") or {}).get("predecessor")) if x)
+                        # 0.54.2: a new scene waiting does not hold the take it was timed after (it needs nothing of it)
+                        busy.update(x for x in (j.get("take_id"), (j.get("studio") or {}).get("predecessor") if j.get("parentToken") else None) if x)
                     out = trash.delete_take(root, name, str(body.get("take") or ""), bool(body.get("confirm")), busy)
                     if out.get("deleted"):
                         out["project"] = projects.read_project(root, name)
@@ -685,6 +823,8 @@ def make_handler(studio: Studio):
                         return self.send_json(previews.start(root, name, rel, studio.config))
                     if method == "DELETE":
                         return self.send_json(previews.cancel(root, name, rel))
+                if rest == ["resources", "duration"] and method == "GET":  # 0.53.3: the length of a project video
+                    return self.send_json({"seconds": previews.video_duration(root, name, query.get("path", ""), studio.config)})
                 if rest == ["resources", "scenes"] and method == "GET":    # changes of shot in a segment
                     return self.send_json(previews.scene_cuts(root, name, query.get("path", ""), int(query.get("start") or 0),
                                                               int(query.get("end") or 0), studio.config))
@@ -694,6 +834,13 @@ def make_handler(studio: Studio):
                         return self.send_json(previews.thumb_status(root, name, rel, first, last))
                     if method == "POST":
                         return self.send_json(previews.thumb_start(root, name, rel, first, last, studio.config))
+                if rest == ["resources", "compare"]:    # 0.55.1: an edit take's original passage, at its size
+                    args = (query.get("path", ""), int(query.get("start") or 0), int(query.get("end") or 0),
+                            int(query.get("w") or 0), int(query.get("h") or 0))
+                    if method == "GET":
+                        return self.send_json(previews.compare_status(root, name, *args))
+                    if method == "POST":
+                        return self.send_json(previews.compare_start(root, name, *args, studio.config))
                 if rest == ["resources", "usage"] and method == "GET":
                     return self.send_json(resources.usage(root, name, query.get("path", ""), studio.engine.files_waiting(name)))
                 if rest == ["resources", "usages"] and method == "GET":     # every file: used, by takes only, unused
@@ -741,11 +888,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     studio = Studio(Path(args.config))
     studio.host = args.host
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(studio))
+    handler = make_handler(studio)
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+    studio.mobile = mobile.MobilePage(studio, handler)        # 0.57: the queue on a phone, when the setting is on
+    studio.mobile.apply()
     url = f"http://{args.host}:{args.port}/"
     print(f"Encore {projects.STUDIO_VERSION} : {url}")
     print(_t("server.projects_folder", root=studio.root))
     print(f"  ComfyUI : {studio.config['comfy_url']}")
+    for murl in (studio.mobile.public().get("urls") or []):
+        print(_t("mobile.console", url=murl))
+    if studio.mobile.error:
+        print(studio.mobile.error)
     print(_t("server.ctrl_c_to_stop"))
     try:
         studio.engine           # the queue left at the last run starts again

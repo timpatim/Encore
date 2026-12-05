@@ -67,10 +67,13 @@ def build_infos(project_dir: Path, job, report=""):
     rows = {r["index"]: r for r in plan_core.timeline(plan)} if plan else {}
     clips_by_index = {c["index"]: c for c in (plan or {}).get("clips", [])}
     fps = plan_core.FPS
+    portion = int(job.get("first") or 1)       # 0.53.9: a portion after a gap (clips portion..clips)
     first = plan_core.final_start(plan) if plan else 0     # a start video: times counted from the video's first frame
+    if plan and portion > 1:
+        first = rows.get(portion, {}).get("visible", first)
     out_clips = []
     chosen = {str(k): v for k, v in (job.get("takes") or {}).items()}
-    for index in range(1, int(job.get("clips") or 0) + 1):
+    for index in range(portion, int(job.get("clips") or 0) + 1):
         take_id = chosen.get(str(index))
         row, clip = rows.get(index, {}), clips_by_index.get(index, {})
         record = {}
@@ -80,6 +83,7 @@ def build_infos(project_dir: Path, job, report=""):
             pass
         studio = record.get("studio") or {}
         start = max(row.get("visible", 0), first) - first if (index > 1 or first or (plan or {}).get("start_video")) else 0
+        start = 0 if index == portion > 1 else start
         stop = (row.get("end") or 0) - first
         out_clips.append({
             "index": index, "name": clip.get("name") or row.get("name"),
@@ -93,6 +97,7 @@ def build_infos(project_dir: Path, job, report=""):
             "generation": {"width": record.get("width"), "height": record.get("height"),
                            "ref_image_size": studio.get("ref_image_size"), "models": studio.get("models"),
                            "upscale": studio.get("upscale"), "song": studio.get("song_file"),
+                           "tail_frames": int(studio.get("tail") or 0),
                            "extra_loras": studio.get("extra_loras") or [],
                            "references": {n: {"image": f.get("image"), "voice": f.get("voice"),
                                               "sha": (studio.get("refs") or {}).get(n)} for n, f in (studio.get("files") or {}).items()}},
@@ -102,11 +107,13 @@ def build_infos(project_dir: Path, job, report=""):
     size = job.get("size") or [None, None]
     end = (rows.get(int(job.get("clips") or 0), {}).get("end") or 0) - first
     created = time.strftime("%Y-%m-%d %H:%M:%S")
-    sv = (plan or {}).get("start_video")
+    sv = (plan or {}).get("start_video") if portion == 1 else None
     ev = (plan or {}).get("edit_video")
     data = {
         "video": {"file": f"{job['export']}.mp4", "project": job["project"], "created": created,
                   "studio_version": projects.STUDIO_VERSION, "clips": job.get("clips"),
+                  "first_clip": portion,
+                  **({"vsr": job["vsr"], "vsr_of": job.get("vsr_of")} if job.get("vsr") else {}),
                   "duration_s": round(end / fps, 3), "frames": end, "fps": fps, "size": size,
                   "crf": job.get("crf"), "comfy_prompt_id": job.get("prompt_id")},
         "branch": {"id": job.get("branch"), "name": job.get("branch_name"), "size": size,
@@ -125,7 +132,10 @@ def build_infos(project_dir: Path, job, report=""):
           _t("engine.project_branch", v0=job['project'], v1=job.get('branch_name')),
           _t("engine.assembled_on_encore", created=created, STUDIO_VERSION=projects.STUDIO_VERSION),
           _t("engine.clips_1_to_frames_at_fps", v0=job.get('clips'), v1=_fmt_time(end / fps), end=end, fps=fps, v4=size[0], v5=size[1], v6=job.get('crf')),
-          _t("engine.song_reference_size", v0=job.get('song_file') or '—', v1=job.get('ref_image_size') or '—'), ""]
+          _t("engine.song_reference_size", v0=job.get('song_file') or '—', v1=job.get('ref_image_size') or '—')]
+    if job.get("vsr"):
+        md.append(_t("vsr.infos_line", scale=job["vsr"], name=f"{job.get('vsr_of')}.mp4"))
+    md.append("")
     md += ["## Clips", "",
           _t("engine.clip_length_start_end_take_seed"),
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -148,7 +158,9 @@ def build_infos(project_dir: Path, job, report=""):
                _t("engine.take_seed_made_on", v0=c['take']['id'], v1=c['take']['seed'], v2=c['take']['saved'] or '—')
                + (_t("engine.following", v0=c['take']['parent']) if c["take"]["parent"] else ""),
                _t("engine.model_sigmashift_steps", v0=m.get('unet_name') or '—', v1=m.get('weight_dtype') or '—', v2=m.get('shift_video'), v3=m.get('shift_audio'), v4=m.get('sampler_name'), v5=m.get('scheduler'), v6=m.get('steps'))
-               + (" · LoRA " + ", ".join(f"{l.get('name')} ({l.get('strength')})" for l in m.get("loras")) if m.get("loras") else ""),
+               + (" · LoRA " + ", ".join(f"{l.get('name')} ({l.get('strength')})" for l in m.get("loras")) if m.get("loras") else "")
+               + (_t("engine.sigma_tail_used", steps=m["sigma_tail"].get("steps"), strength=m["sigma_tail"].get("strength")) if m.get("sigma_tail") else "")
+               + (_t("engine.geiru_used", frames=c["generation"]["tail_frames"]) if c["generation"].get("tail_frames") else ""),
                _t("engine.references") + (", ".join(f"{n} = {r.get('image') or '—'}" + (f" + {r['voice']}" if r.get("voice") else "")
                                               for n, r in c["generation"]["references"].items()) or "—")]
         if c["generation"].get("extra_loras"):
