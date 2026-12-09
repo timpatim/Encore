@@ -22,6 +22,7 @@ def with_video(**spec):
     raw["files"]["intro"] = {"kind": "video"}
     raw["start_video"] = {"ref": "intro", "start": 0.5, "end": 7.25, **spec}
     raw["clips"][0]["continue"] = True
+    raw["clips"][0]["frames"] = 204          # 0.64: a clip that continues has a visible length multiple of 17
     return raw
 
 
@@ -105,8 +106,46 @@ def voice_check():
     return bad
 
 
-def main():
+# 0.64: visible lengths: the same timing and the same verdict on both sides (a continuation 17k, a new scene 17k + 5)
+def timing(changes, **header):
+    raw = dict(copy.deepcopy(RAW), **header)
+    for index, values in changes.items():
+        raw["clips"][index - 1].update(values)
+    return raw
+
+
+TIMING_VARIANTS = [timing({}), timing({3: {"continue": False, "frames": 158}}),
+                   timing({2: {"frames": 175}}),                                  # a continuation of 17k + 5: refused
+                   timing({5: {"frames": 170}}),                                  # a new scene of 17k: refused
+                   timing({2: {"frames": 34}, 3: {"frames": 17}}),
+                   dict(with_video(), clips=[dict(RAW["clips"][0], frames=209, **{"continue": False})] + RAW["clips"][1:]),
+                   with_video(), timing({}, context_frames=90)]
+
+
+def timing_check():
     bad = 0
+    keys = ("context", "raw_start", "visible", "end", "frames")
+    for number, raw in enumerate(TIMING_VARIANTS, start=1):
+        errors, _w = plan_core.validate(copy.deepcopy(raw))
+        frame_errors = [e for e in errors if "'frames'" in e]
+        want = {"legal": not frame_errors}
+        if not frame_errors:
+            want["rows"] = [[r[k] for k in keys] for r in plan_core.timeline(plan_core.normalize(copy.deepcopy(raw)))]
+        got = json.loads(subprocess.run(["node", "-e", "const H3=require(process.argv[1]);let s='';process.stdin.on('data',d=>s+=d);"
+                                         "process.stdin.on('end',async()=>{const p=JSON.parse(s);const f={legal:H3.framesLegal(p)};"
+                                         "if(f.legal)f.rows=H3.timeline(p).map(r=>[r.context,r.raw_start,r.visible,r.end,r.frames]);"
+                                         "process.stdout.write(JSON.stringify(f))})",
+                                         os.path.join(ROOT, "ui", "plan_core.js")], input=json.dumps(raw), capture_output=True, text=True,
+                                        check=True).stdout)
+        if got != want:
+            bad += 1; print(f"FAIL timing variant {number}: js {got} / python {want} {frame_errors[:1]}")
+        else:
+            print(f"PASS timing variant {number} ({'legal' if want['legal'] else 'refused: ' + frame_errors[0]})")
+    return bad
+
+
+def main():
+    bad = timing_check()
     for number, raw in enumerate(VIDEO_VARIANTS, start=1):     # start video: fingerprints and timing
         normal = plan_core.normalize(copy.deepcopy(raw))
         want = {"final_start": plan_core.final_start(normal), "song_offset": plan_core.song_offset(normal)}
@@ -136,8 +175,8 @@ def main():
         else:
             print(f"PASS edit video variant {number}")
     bad += voice_check()
-    total = len(VIDEO_VARIANTS) + len(EDIT_VARIANTS) + len(VOICE_VARIANTS)
-    print(f"\n{total - bad}/{total} passed (start video {len(VIDEO_VARIANTS)} variants + edited video {len(EDIT_VARIANTS)} variants"
+    total = len(TIMING_VARIANTS) + len(VIDEO_VARIANTS) + len(EDIT_VARIANTS) + len(VOICE_VARIANTS)
+    print(f"\n{total - bad}/{total} passed (timing {len(TIMING_VARIANTS)} variants + start video {len(VIDEO_VARIANTS)} variants + edited video {len(EDIT_VARIANTS)} variants"
           f" + voices {len(VOICE_VARIANTS)} variants)")
     return 1 if bad else 0
 

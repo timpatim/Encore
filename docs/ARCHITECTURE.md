@@ -65,7 +65,7 @@ Parcours d'un assemblage :
 | `trash.py` | Supprimer une prise (avec les prises faites après elle) ou une branche (toutes ses prises ; ses copies ailleurs restent), une vidéo assemblée (0.53.1, `delete_export`, route `DELETE …/exports?file=`) ; la corbeille `trash/` : lister, restaurer, effacer. |
 | `plans.py` | `plans.json` : plan maître de chaque branche, suite de plan de chaque prise, ligne du plan maître (`line_of`) et plan maître figé (`frozen_of`, `freeze`, `master_frozen_problems`, qui laisse remplir un fichier sans chemin) ; composition du plan d'une brindille (`plan_of`, qui suit la sélection aux coupes ✂ ; 0.60 : `copy_suites` copie les suites de plan des prises copiées), prises ✂ compatibles (`cut_fits`, `fits_map`), portion figée d'une prise, en-tête figé (`frozen_problems`). |
 | `faces.py` | Visages lointains affinés (0.61) : disponibilité, passes (ajout / tout refaire), prompt de la prise recomposé, workflow FaceRefine + V2V MultiRef, fichiers `faces/`. |
-| `takes.py` | Prises d'un projet : fichiers, prédécesseur de chaque prise, sélection (une brindille), copie d'une prise dans une autre branche (`copy_take`, 0.60). |
+| `takes.py` | Prises d'un projet : fichiers, prédécesseur de chaque prise, sélection (une brindille), copie d'une prise dans une autre branche (`copy_take`, 0.60). 0.63.4 : `list_takes` garde les enregistrements en mémoire par dossier de clip et ne relit que ceux dont la date, la taille ou l'inode ont changé (`os.scandir`, `READS` compte les lectures) ; `has_file` répond depuis le dernier listage ; `read_text_cached` sert `plans.json` et `project.json` (`plans.load`, `projects._read_json`). Les enregistrements sont partagés : un appelant copie avant de modifier (`ENCORE_CACHE_CHECK=1` le vérifie). |
 | `takeplan.py` | Le ≡ d'une prise ou d'un job (portion figée, consigne, génération). |
 | `resources.py` | Fichiers importés (image, voix, chanson, vidéo) : état de chacun (`usages` : utilisé, seulement des prises, inutilisé), suppression d'un fichier, des inutilisés (`delete_unused`). |
 | `previews.py` | Copies lisibles par le navigateur des vidéos importées (H.264) ; 0.53.3 : durée d'une vidéo du projet (`video_duration`, `duration_of`, route `GET …/resources/duration`) et segment gardé dans la vidéo (`fit_segment`, appliqué par `projects.fit_video_segment(s)` à l'enregistrement du plan, au choix de la vidéo et au changement de réglages du projet). |
@@ -155,7 +155,42 @@ prise faite (clip, ou `source_take` d'un VSR / affinage) : `plans.plan_of` de la
 enregistrement ; génération en attente ou en cours sans prise : `spec.raw` et `studio` de la tâche. `_compose` refait
 `normalize` → `resolve_prompt` (voix en mode libre, décalage `<Audio>` si la vidéo éditée a du son, sondé) : prompt,
 légende `<Picture N>` / `<Audio N>`, modèles ; VSR : facteur ; visages : la liste de la tâche ou de la fiche.
-Page : bouton `.ibtn` par ligne, `#vinfo` et `#vpanel` dans le lecteur (`fillInfo`, `openInfo`). Fichiers : `faces/<prise>.mp4`, `.json` (visages, courbes), `_mask.mp4`, `_detect<n>.mp4` ; `video_of` (la version affinée
+Page : bouton `.ibtn` par ligne, `#vinfo` et `#vpanel` dans le lecteur (`fillInfo`, `openInfo`).
+
+0.63 — refaire en gardant la suite : `engine._retake_target` (suites par `takes.followers` : le `parent` de chaque
+enregistrement, ce qui s'arrête à une nouvelle scène ; contexte de fin = le plus grand de ses suites directes ; même
+durée dans le plan de la brindille d'avant, même « continue », même taille), `retake_info` / `retake` (routes
+`GET|POST /api/projects/<p>/retake`) → `_generate(…, retake=…)` : la longueur (tampon compris) de l'ancienne, pas de
+tampon muet, `spec.end_lock` + `spec.copy` (ids figés au lancement), `studio.retake_of`. `_dispatch_clip` :
+`prepare.video_piece` de la fin de l'ancienne (depuis `frames − contexte`), `prepare.lock_masks` (`lock_values` : un
+pas de latent / un pas de son par image, 0 = garder, fondus en demi-cosinus) → `workflows.clip_workflow` : `keep_end`
+(`VIDEO_CONTEXT` avec `insert_frame` ; en clip musical avant le nœud chanson, en libre après le contexte), puis
+`SET_AV_MASK` (nœuds 90–96) ; `add_upscale` : masques sur la passe 1 (97), fin remise avant la passe 2 (98–99) et
+masques dessus (100). `_harvest` : `_copy_followers` (`takes.copy_take(…, line=False)`, `plans.copy_suites` ancienne →
+nouvelle), puis la sélection sur la copie la plus loin de l'ancienne chaîne choisie. Page : `keepButton` /
+`retakeKeeping` (`H3Dialog.choose`), toast `takes.keep_done`, ⧉ « copie d'une prise qui suivait la prise refaite ».
+
+0.63.1 — coloration et usages : `H3Sections.highlight(texte, sujets, {h3})` (HTML : `hl-at hl-k-<genre>` /
+`hl-unknown`, `hl-speaker`, `hl-d` + `hl-tag` / `hl-lang`, `hl-shot`, `hl-time`, `hl-word` (`HL_WORDS`), `hl-ref` /
+`hl-section` pour le prompt H3) ; `colorize(textarea, sujets, opts)` : un `div.hl-back` sous la zone (police, marges,
+bordures, hauteur de ligne recopiées de son style calculé ; resynchronisé par `autosize` via `ta._hlSync`), texte de la
+zone transparent. Utilisé par les champs du clip, `renderH3`, et la fenêtre ≡ des prises (`clipDetails`). Usages :
+`H3Sections.usage(plan)` (par `H3.clipSubjects` de chaque clip), `usageLine` (plages, liens → `ctx.selectClip`), survol
+→ `ctx.lightClips` (classe `hl-uses` sur `#list .clipitem[data-clip]`).
+
+0.63.2 — page bloquée pendant une commande : `plan_studio.js` note le dernier clic / Entrée (`lastAction`, phase de
+capture) ; `api()` bloque une requête qui écrit (pas GET/HEAD, pas `keep`) partie moins de 1,2 s après :
+`busyStart` / `busyEnd` (compteur) posent `div.busy-block` (z-index 10000, avale souris et molette ; le clavier est
+avalé en capture), `.shown` à 0,3 s (assombri, indicateur, `.busy-src` sur le bouton), `.slow` à 2 s
+(`studio.busy_server`). `apiCall` est l'ancien `api`.
+
+0.63.3 — libellés par branche (`plan_takes_ui.js`) : `buildBands` réserve `LABELS_H` (46) au-dessus de chaque branche
+sauf la première et les repliées (`band.labelsY`) ; `render` pose par bande une `div.tk-band-labels` (`data-branch`,
+`bandLabels(branche, n)` sur `bandClips` : le plan de la sélection pour la branche choisie, sinon
+`T.masters[branche].clips`) et des `.tk-cut` sur la hauteur de la bande ; la ligne globale est
+`div.tk-head-labels` dans la couche du haut, remplie par `stickPanes` selon `headLabelsFor(top)` (dernière bande dont
+`labelsY` est passé sous l'en-tête ; `T.headBand`), la ligne en ligne de cette bande masquée. `planButton(…, {branch,
+head})` → `openClipPlan` avec `T.masters[branche]` hors sélection. Fichiers : `faces/<prise>.mp4`, `.json` (visages, courbes), `_mask.mp4`, `_detect<n>.mp4` ; `video_of` (la version affinée
 si elle existe) sert à `assembler.previews_of` et `_dispatch_vsr`. Moteur : jobs `kind: "faces"` (`faces_state`,
 `faces_take`, `_dispatch_faces`, `_harvest_faces` → `trash.upscaled_stale`). Corbeille : `delete_faces` (entrée
 `kind: "faces"`), `_move_faces` avec la prise. `takes.copy_take` copie les fichiers. Page : `facesBits`,
@@ -213,6 +248,21 @@ partial=True)` saute le trou par la sélection (`prefer`) ;
 `takes.save_selection`, `takes.select_chain` et `trash._clean_selection` gardent la partie après un trou quand elle
 repart d'une prise sans prédécesseur. Côté page : `twigResolve`, `firstTwig`, `portionStart`, `chainLabel`
 (`plan_takes_ui.js`) et la fenêtre « dupliquer » (`plan_branch.js`).
+0.63.5 : la vérification finale de `chain` accepte aussi une chaîne qui commence par une nouvelle scène dont la prise
+d'avant n'existe plus (ni dans `known` ni dans `pending`), comme `takes.lone` ; le lien enregistré n'est pas effacé
+(restaurer la prise d'avant rend la chaîne complète).
+
+**Durées visibles** (0.64, plan v8) : `frames` du plan brut est la durée visible. `plan_core.normalize` calcule pour
+chaque clip `context` (0 pour une nouvelle scène, `snap_context(context_frames, généré du précédent)` pour un clip
+qui continue), `visible_frames` et `frames` = généré (visible + contexte) : tout ce qui travaille sur le plan normalisé
+(engine, prepare, workflows, assembler) voit la longueur générée comme avant. `timeline` lit `context` du clip (plus
+d'amorce : une nouvelle scène commence à `end` du précédent). `compose_clip` décale les temps (`shift_times`, images
+clés) du contexte pour un clip qui continue. `is_visible_length` / `nearest_visible` / `snap_visible` (et
+`isVisible`… dans `plan_core.js`, dont `timeline` renvoie `frames` généré et `shown` visible). `plans.locked_entry`
+rend la durée visible d'une prise (`frames − studio.context`) ; `cut_fits` : une nouvelle scène commence à la fin de
+la prise d'avant. `plan_core.upgrade` convertit un plan v7 (import : `projects.read_plan_file`, `parse_plan`).
+`projects.PROJECT_FORMAT` (8) est écrit dans `project.json` ; `read_meta` refuse un projet plus ancien (`too_old`,
+la liste des projets le montre avec un message). Plus de `crossfade_frames`.
 
 **Duplication par copie** (0.60) : `projects.new_branch` (« clips ») passe à `create_branch` les prises gardées
 (`copy={index: prise}`) ; `takes.copy_take` donne à chacune un nouvel id (`new_take_id`), copie ses fichiers

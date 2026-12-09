@@ -3,7 +3,7 @@
 // Encore's server holds the takes and drives ComfyUI: this tab only asks it (see useStudio).
 // ---------------------------------------------------------------------------------------------
 (() => {
-    const COLW = 196, CARD_H = 158, TOP = 54, LEFT = 16;
+    const COLW = 196, CARD_H = 158, TOP = 54, LEFT = 16, LABELS_H = 46;
     const T = {
         takes: {}, fileSelection: {}, pick: {}, fingerprints: null, resolved: null, soundOnHover: false, loading: false,
         server: null, settings: null, jobs: [], previewInfo: {}, planFile: null, socketOpen: false, error: null,
@@ -211,28 +211,12 @@
     function spanOf(index, record) {
         const st = (record && record.studio) || {};
         const frames = Number(record && record.frames) || 0;
-        let ctx = st.context, xf = 0;
-        let p = null;
-        try { p = withSegment(branchPlan(branchOfRecord(record) || defBranch()), branchOfRecord(record) || defBranch()); } catch (_) { p = null; }
-        if (ctx === undefined || ctx === null) {        // a take made before 0.56: the context of the plan's clip
-            ctx = 0;
-            try {
-                const row = (p && H3.framesLegal(p) ? H3.timeline(p) : [])[index - 1];
-                const cont = ((st.portion || {}).clip || {}).continue;
-                if (row && Number(row.frames) === frames && (cont === undefined ? row.continue : cont)) ctx = Number(row.context) || 0;
-            } catch (_) { ctx = 0; }
-        }
-        ctx = Math.max(0, Math.min(Number(ctx) || 0, frames));
-        if (ctx && p) { const cf = Number(p.crossfade_frames) || 0; if (cf && ctx >= cf) xf = cf; }
-        return { context: ctx, frames, tail: Number(st.tail) || 0, crossfade: xf, start: ctx / FPS, end: frames / FPS };
+        const ctx = Math.max(0, Math.min(Number(st.context) || 0, frames));     // 0.64: 0 for a new scene
+        return { context: ctx, frames, tail: Number(st.tail) || 0, start: ctx / FPS, end: frames / FPS };
     }
     const FPS = 24;
-    // 0.57: the parts of a take from its record alone (a take of another project: no plan at hand, no crossfade)
-    function recordSpan(record) {
-        const st = record.studio || {}, frames = Number(record.frames) || 0;
-        const ctx = Math.max(0, Math.min(Number(st.context) || 0, frames));
-        return { context: ctx, frames, tail: Number(st.tail) || 0, crossfade: 0, start: ctx / FPS, end: frames / FPS };
-    }
+    // 0.57: the parts of a take from its record alone (a take of another project: no plan at hand)
+    function recordSpan(record) { return spanOf(0, record); }
     // the video loops inside span (start..end) while it plays; span null: the whole file
     function keepInSpan(video, span) {
         video.__span = span && span.end > span.start ? span : null;
@@ -271,8 +255,7 @@
         const controls = h("div", { class: "tk-inline tk-span-controls" }, play, mute, h("div", { class: "tk-span-track" }, zones, seek), time, full);
         const zoneOf = (t) => {
             const f = t * FPS;
-            if (f < span.context - span.crossfade) return "context";
-            if (f < span.context) return "crossfade";
+            if (f < span.context) return "context";
             if (f < span.frames) return "edit";
             return "tail";
         };
@@ -281,8 +264,7 @@
             if (!long) { zones.append(h("i", { class: "tk-zone-edit", style: "left:0;width:100%" })); return; }
             const T0 = span.frames + span.tail || 1;
             const part = (cls, a, b, label) => { if (b > a) zones.append(h("i", { class: cls, style: `left:${100 * a / T0}%;width:${100 * (b - a) / T0}%`, title: label })); };
-            part("tk-zone-context", 0, span.context - span.crossfade, _t("takes.span_zone_context"));
-            part("tk-zone-crossfade", span.context - span.crossfade, span.context, _t("takes.span_zone_crossfade"));
+            part("tk-zone-context", 0, span.context, _t("takes.span_zone_context"));
             part("tk-zone-edit", span.context, span.frames, _t("takes.span_zone_edit"));
             part("tk-zone-tail", span.frames, span.frames + span.tail, _t("takes.span_zone_tail"));
         };
@@ -749,7 +731,11 @@
             .filter(([, f]) => f).map(([label, f]) => h("div", { class: "tk-plan-refcell" }, refThumb(url(f), label), h("div", { class: "hint" }, label)));
         const text = (key) => {
             const mine = entry[key] || "", theirs = other ? other[key] || "" : mine;
-            return mine !== theirs ? diffNode(wordDiff(mine, theirs)) : h("div", { class: "tk-plan-text" }, mine || "—");
+            if (mine !== theirs) return diffNode(wordDiff(mine, theirs));
+            // 0.63.1: coloured like in the plan
+            const node = h("div", { class: "tk-plan-text" });
+            if (mine && window.H3Sections) node.innerHTML = H3Sections.highlight(mine, defs.subjects); else node.textContent = mine || "—";
+            return node;
         };
         return [
             planRow(_t("takes.plan_subjects"), subjects.length ? h("div", { class: "tk-plan-refs" }, subjects) : "—"),
@@ -758,7 +744,7 @@
                 ...[["summary", "sx.summary"], ["description", "sx.description"], ["soundscape", "sx.soundscape"], ["music", "sx.music"]].map(([k, label]) =>
                     h("div", { class: "tk-plan-sec" }, h("div", { class: "tk-plan-sec-name" }, _t(label)), text(k))),
                 entry.prompt_override ? h("div", { class: "tk-plan-sec changed" }, h("div", { class: "tk-plan-sec-name" }, _t("sx.override_title")),
-                    h("div", { class: "tk-plan-text" }, entry.prompt_override)) : null),
+                    (() => { const n = h("div", { class: "tk-plan-text" }); n.innerHTML = H3Sections.highlight(entry.prompt_override, defs.subjects, { h3: true }); return n; })()) : null),
         ];
     }
     // everything a generation used (a take, a generation in the queue) or would use now (a « generate » box): the
@@ -786,7 +772,9 @@
     }
     // read-only: the clip as it is in the plan now (from the header of its column)
     function openClipPlan(index, branchId) {
-        const p = plan();
+        // 0.63.3: the clip of that branch's plan (its master plan, unless it is the branch selected)
+        const master = branchId && !(T.resolved && T.resolved.branch === branchId) ? (T.masters || {})[branchId] : null;
+        const p = master && (master.clips || []).length ? withSegment({ ...plan(), ...master }, branchId) : plan();
         const clip = (p.clips || [])[index - 1];
         if (!clip) return;
         const free = H3.mode(p) === "free";
@@ -851,9 +839,9 @@
     }
     // ≡: on a take (the plan it was made with), on a queued or running generation (the plan it was launched with),
     // on a « generate » box or a column header (the plan of the clip now, read only)
-    function planButton(index, record, { job = null, branch = null } = {}) {
+    function planButton(index, record, { job = null, branch = null, head = false } = {}) {
         const open = () => (record ? openTakePlan(index, record) : job ? openJobPlan(job) : openClipPlan(index, branch));
-        return h("button", { class: record || job || branch ? "small tk-plan-btn" : "small tk-clipplan",
+        return h("button", { class: (record || job || branch) && !head ? "small tk-plan-btn" : "small tk-clipplan",
             title: record ? _t("takes.plan_of_take_title") : job ? _t("takes.plan_of_job_title") : _t("takes.plan_of_clip_title"),
             onclick: (e) => { e.stopPropagation(); open(); }, ondblclick: (e) => e.stopPropagation() }, "≡");
     }
@@ -933,22 +921,19 @@
             canvas.append(h("div", { class: `tk-band${band.folded ? " folded" : ""}`, style: `top:${band.y - (band.folded ? 2 : 8)}px;height:${band.h + (band.folded ? 4 : 16)}px;width:${graph.width - 8}px;border-left-color:${band.branch.color}` }));
             canvas.append(bandHeader(band, p));
         }
-        if (startCol()) {
-            const sv = H3.startVideo(p);
-            top.append(h("div", { class: "tk-col-head tk-col-start", style: `left:${colX(0)}px;width:${COLW}px` },
-                h("div", { class: "tk-col-name" }, h("b", {}, "▶ "), _t("takes.start_video_column")),
-                h("div", { class: "hint" }, `${startVideoName() || _t("takes.start_video_no_file")} · ${clipLength(sv.frames)}`)));
-        }
-        for (let index = 1; index <= n; index++) {
-            const clip = p.clips[index - 1] || { name: "", continue: true };
-            const res = T.resolved[index] || {};
-            const count = (T.takes[index] || []).length;
-            top.append(h("div", { class: "tk-col-head", style: `left:${colX(index)}px;width:${COLW}px` },
-                h("div", { class: "tk-col-name" }, p.clips[index - 1] ? planButton(index) : null, h("b", {}, `${index} `), (clip.continue ? "↪ " : "") + (clip.name || "")),
-                h("div", { class: "hint" }, _t("takes.take_s", { count }))));
-            if (index > 1 && !clip.continue) {
-                canvas.append(h("div", { class: "tk-cut", style: `left:${colX(index) - gapX() / 2}px;height:${graph.height - 10}px` }));
-                top.append(h("span", { class: "tk-cut-mark", style: `left:${colX(index) - gapX() / 2 - 7}px` }, "✂"));
+        // 0.63.3: the labels of the clips are each branch's (its master plan): a row above its cards (the first
+        // branch's are in the header), and the header shows those of the branch under it, like its pinned card
+        const headLabels = h("div", { class: "tk-head-labels" });
+        top.append(headLabels);
+        T.headBand = undefined;
+        for (const band of graph.bands) {
+            if (band.folded) continue;
+            if (band.labelsY !== null) canvas.append(h("div", { class: "tk-band-labels", "data-branch": band.branch.id, style: `top:${band.labelsY}px;width:${graph.width}px;height:${LABELS_H}px` },
+                ...bandLabels(band.branch.id, n)));
+            const clips = bandClips(band.branch.id);
+            for (let index = 2; index <= n; index++) {
+                if ((clips[index - 1] || { continue: true }).continue) continue;
+                canvas.append(h("div", { class: "tk-cut", style: `left:${colX(index) - gapX() / 2}px;top:${band.y}px;height:${band.h}px` }));
             }
         }
         for (const node of graph.nodes) canvas.append(node.kind === "take" ? takeCard(node, p) : node.kind === "export" ? exportCard(node)
@@ -1097,6 +1082,40 @@
             title: last ? _t("takes.cannot_fold_last_branch") : folded ? _t("takes.unfold_branch") : _t("takes.fold_branch"),
             onclick: (e) => { e.stopPropagation(); setFolded(br.id, !folded); } }, folded ? "▸" : "▾");
     }
+    // 0.63.3: the clips of a branch (its master plan; the selected twig's plan for the branch selected)
+    function bandClips(branchId) {
+        if (T.resolved && T.resolved.branch === branchId && plan()) return plan().clips || [];
+        return ((T.masters || {})[branchId] || {}).clips || [];
+    }
+    // the labels of a branch's columns: the start video, then each clip (number, ↪ / ✂, name, takes of the branch)
+    function bandLabels(branchId, n) {
+        const clips = bandClips(branchId), out = [];
+        if (startCol()) {
+            const sv = H3.startVideo(plan());
+            out.push(h("div", { class: "tk-col-head tk-col-start", style: `left:${colX(0)}px;width:${COLW}px` },
+                h("div", { class: "tk-col-name" }, h("b", {}, "▶ "), _t("takes.start_video_column")),
+                h("div", { class: "hint" }, `${startVideoName() || _t("takes.start_video_no_file")} · ${clipLength(sv.frames)}`)));
+        }
+        for (let index = 1; index <= n; index++) {
+            const clip = clips[index - 1];
+            const count = (T.takes[index] || []).filter((r) => branchOfRecord(r) === branchId).length;
+            out.push(h("div", { class: "tk-col-head", style: `left:${colX(index)}px;width:${COLW}px`, "data-clip": index },
+                h("div", { class: "tk-col-name" }, clip ? planButton(index, null, { branch: branchId, head: true }) : null, h("b", {}, `${index} `),
+                    clip ? (clip.continue ? "↪ " : index > 1 ? "✂ " : "") + (clip.name || "") : ""),
+                h("div", { class: "hint" }, _t("takes.take_s", { count }))));
+            if (index > 1 && clip && !clip.continue) out.push(h("span", { class: "tk-cut-mark", style: `left:${colX(index) - gapX() / 2 - 7}px` }, "✂"));
+        }
+        return out;
+    }
+    // the header shows the labels of the branch at the top of the view: the last one whose row went under it; its own row is hidden
+    // meanwhile (stickPanes), the header showing the same labels
+    function headLabelsFor(top) {
+        const bands = (T.graph && T.graph.bands || []).filter((b) => !b.folded);
+        if (!bands.length) return null;
+        let cur = bands[0];
+        for (const b of bands) if (b.labelsY !== null && b.labelsY < top) cur = b;
+        return cur;
+    }
     function bandHeader(band, p) {
         const br = band.branch;
         if (band.folded) {
@@ -1244,11 +1263,16 @@
         const nodes = [], edges = [], placeholders = [], bands = [], byKey = {}, slots = [], cells = [];
         const VG = gapY(), BAND_GAP = 44;
         let y = TOP;
+        let first = true;
         for (const br of branchesList()) {
+            // 0.63.3: the labels of its clips: the first branch's are in the header, each other one has its row
+            const labelsY = first || isFolded(br.id) ? null : y;
+            if (labelsY !== null) y += LABELS_H;
+            first = false;
             if (isFolded(br.id)) {        // folded: a thin band, nothing of its tree is drawn
                 const count = Object.values(T.takes || {}).flat().filter((r) => branchOfRecord(r) === br.id).length;
                 const running = T.jobs.filter((j) => j.kind === "clip" && ["queued", "running"].includes(j.status) && (j.branch || def) === br.id).length;
-                bands.push({ branch: br, y, h: FOLD_H, folded: true, count, running });
+                bands.push({ branch: br, y, h: FOLD_H, folded: true, count, running, labelsY: null });
                 y += FOLD_H + BAND_GAP;
                 continue;
             }
@@ -1378,7 +1402,8 @@
                 colBottom[index] = yy + CARD_H;
             }
             const bottom = Math.max(y + CARD_H + 40, ...Object.values(colBottom));
-            bands.push({ branch: br, y, h: bottom - y });
+            const top0 = labelsY === null ? y : labelsY;
+            bands.push({ branch: br, y: top0, h: bottom - top0, labelsY });
             for (const it of items) { it.band = br.id; if (it.kind === "slot") slots.push(it); else if (it.kind === "cell") cells.push(it); else nodes.push(it); byKey[it.key] = it; }
             y = bottom + BAND_GAP;
         }
@@ -1434,7 +1459,7 @@
             copyBadge(record),
             record.studio ? badges(record.studio.upscale, record.studio.upscale ? _t("takes.latent_upscale_summary", { summary: record.studio.upscale.summary }) : "", record.studio.extra_loras) : null,
             h("div", { class: "tk-thumb" }, hasPreview(record.id) ? video : h("span", { class: "hint" }, _t("takes.no_preview")),
-                h("span", { class: "tk-dur", title: _t("takes.clip_length") }, clipLength(record.frames || (clip || {}).frames)),
+                h("span", { class: "tk-dur", title: _t("takes.clip_length") }, clipLength(record.frames ? record.frames - (Number((record.studio || {}).context) || 0) : (clip || {}).frames)),   // 0.64: visible
                 node.line ? h("span", { class: "tk-line-tag", title: _t("takes.line_take_title") }, _t("takes.line_take_tag")) : null),
             h("div", { class: "tk-meta" }, h("span", { class: "tk-seedbox" }, chosen ? "✓ " : "", seedField(record, (seed) => {
                 // the same take again with another seed: same portion of plan, same settings
@@ -1445,8 +1470,32 @@
                 onclick: (e) => { e.stopPropagation(); window.H3Trash.deleteTake(index, record.id); } }, "🗑"),
             ...vsrBits(record),
             ...facesBits(record),
+            keepButton(index, record),
             planButton(index, record),
             leafButton(index, record));
+    }
+    // 0.63: « ↻ refaire en gardant la suite »: on a take that a take of the next clip continues
+    function keepButton(index, record) {
+        if (!hasPreview(record.id) || !(T.takes[index + 1] || []).some((r) => r.parent === record.id)) return null;
+        return h("button", { class: "small tk-keep-btn", title: _t("takes.keep_title"),
+            onclick: (e) => { e.stopPropagation(); retakeKeeping(index, record); }, ondblclick: (e) => e.stopPropagation() }, "↻⇥");
+    }
+    async function retakeKeeping(index, record) {
+        let info;
+        try { info = await T.studio.retakeInfo(record.id); } catch (e) { alert(e.message); return; }
+        if (!info.ok) { await H3Dialog.alert(_t("takes.keep_impossible", { reason: info.reason })); return; }
+        const choices = [{ value: "tree", label: _t("takes.keep_tree", { count: info.tree }) }];
+        if (info.line) choices.push({ value: "line", label: _t("takes.keep_line", { count: info.line }) });
+        const copy = await H3Dialog.choose(_t("takes.keep_ask", { index, frames: info.context }), choices);
+        if (!copy) return;
+        try {
+            const job = await T.studio.retake(record.id, copy);
+            if (!T.jobs.some((j) => j.id === job.id)) T.jobs.push(job);
+            studioPollSoon(300);
+            renderTakes();
+        } catch (e) {
+            alert(_t("takes.cannot_start_the_generation", { v0: e.message }));
+        }
     }
     // 0.60: a take copied into a duplicated branch: ⧉; hovering it lights the take it was copied from, clicking it
     // brings the view there (the copy has no link with it: it is a take of its own branch)
@@ -1455,7 +1504,9 @@
         if (!from || !from.take) return null;
         const original = recordAny(from.take);
         const name = (branchesList().find((b) => b.id === from.branch) || {}).name;
-        const title = original && name ? _t("takes.copy_of", { name }) : _t("takes.copy_of_deleted");
+        // 0.63: a copy in its own branch: made after a retake (« ↻ refaire en gardant la suite »)
+        const title = !original ? _t("takes.copy_of_deleted") : from.branch === branchOfRecord(record) ? _t("takes.copy_of_retake")
+            : name ? _t("takes.copy_of", { name }) : _t("takes.copy_of_deleted");
         const light = (on) => {
             for (const el of document.querySelectorAll(`#takesView .tk-card[data-take="${CSS.escape(from.take)}"]`)) el.classList.toggle("tk-origin", on);
         };
@@ -2091,6 +2142,15 @@
         // it does not jiggle); before and after, it is in the canvas at its place, or at the bottom of its band
         const top = vp.scrollTop / z + TOP + 4;
         const pin = vp.querySelector(".tk-pincanvas");
+        const head = vp.querySelector(".tk-head-labels");
+        const band = head ? headLabelsFor(vp.scrollTop / z + TOP - 6) : null;
+        if (head && band && T.headBand !== band.branch.id) {
+            T.headBand = band.branch.id;
+            head.replaceChildren(...bandLabels(band.branch.id, columnCount(plan())));
+            head.style.borderLeftColor = band.branch.color;
+        }
+        for (const row of c.querySelectorAll(".tk-band-labels"))
+            row.style.visibility = head && row.dataset.branch === T.headBand ? "hidden" : "";
         for (const el of [...c.querySelectorAll(".tk-stick-x"), ...vp.querySelectorAll(".tk-topcanvas .tk-stick-x"),
             ...(pin ? pin.querySelectorAll(".tk-stick-x") : [])]) {
             if (pin && el.dataset.y !== undefined && el.classList.contains("tk-band-head") && !el.contains(document.activeElement)) {
@@ -2559,6 +2619,14 @@
                 toast(_t("takes.assembled_video_2", { v0: built.map((j) => j.export).join(", ") }));
                 renderTakes();
                 return;
+            }
+            // 0.63: a retake made, the takes after the old one copied after it
+            T.seenRetake = T.seenRetake || new Set();
+            const retaken = T.jobs.filter((j) => j.retake_of && j.status === "done" && !T.seenRetake.has(j.id));
+            if (retaken.length) {
+                for (const j of retaken) T.seenRetake.add(j.id);
+                try { T.faces = await T.studio.facesState(); T.vsr = await T.studio.vsrState(); } catch (_) { /* next time */ }
+                for (const j of retaken) toast(_t("takes.keep_done", { clip: j.clip, count: j.copied || 0 }));
             }
             // 0.61: a take with its faces refined
             const refined = T.jobs.filter((j) => j.kind === "faces" && j.status === "done" && !T.seenDone.has(j.id));

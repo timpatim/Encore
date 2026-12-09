@@ -72,7 +72,7 @@ try:
     asyncio.run(main())
     # the user's case: a clip that continues the scene made first, while clips 1-4 still have no take
     m = call(S, P + "/plan?branch=b1")
-    six = json.loads(json.dumps(m["plan"]["clips"][4])); six.update(name="la_suite", frames=107, **{"continue": True})
+    six = json.loads(json.dumps(m["plan"]["clips"][4])); six.update(name="la_suite", frames=102, **{"continue": True})
     m["plan"]["clips"].append(six)
     r = call(S, P + "/plan", {"branch": "b1", "plan": m["plan"]}, "PUT")
     check("a clip 6 added after the scene (it continues it)", "HTTP" not in r, r)
@@ -92,7 +92,7 @@ try:
     part = call(S, P + "/exports")["exports"]
     pdur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
                                  f"{root}/projets/rue/{part[0]['file']}"], capture_output=True, text=True).stdout.strip() or 0) if part else 0
-    check("…its video holds clips 5 and 6 only", part and part[0].get("first") == 5 and abs(pdur - ((175 - 39) + (107 - 39)) / 24) < 0.3,
+    check("…its video holds clips 5 and 6 only", part and part[0].get("first") == 5 and abs(pdur - (175 + 102) / 24) < 0.3,
           (pdur, part[:1]))
     # ▶▶: clips 1-4, then the whole video with the scene made first
     dry = call(S, P + "/branches/b1/fill", {"dry_run": True})
@@ -103,9 +103,8 @@ try:
     exp = [e for e in call(S, P + "/exports")["exports"] if (e.get("first") or 1) == 1]
     dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
                                 f"{root}/projets/rue/{exp[0]['file']}"], capture_output=True, text=True).stdout.strip() or 0) if exp else 0
-    # the five clips one after the other, less 39 frames of context after clip 1 (continued, or the hidden lead-in
-    # of the new scene)
-    want = (209 + (209 - 39) + (209 - 39) + (175 - 39) + (175 - 39) + (107 - 39)) / 24
+    # 0.64: the visible lengths one after the other (a new scene has no lead-in)
+    want = (209 + 170 + 170 + 136 + 175 + 102) / 24
     check("…the video holds the six clips, clips 5 and 6 included", exp and abs(dur - want) < 0.3, (dur, want))
     rec = call(S, P + "/takes")
     check("the line: a take for every clip", sorted(int(c["index"]) for c in rec["clips"] if c["takes"]) == [1, 2, 3, 4, 5, 6])

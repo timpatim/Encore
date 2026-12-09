@@ -59,9 +59,9 @@ try:
     for c in plan["clips"][:2]:
         c["description"] = "[Shot 1] Everything the edit does not change stays as in <Video 1>."
     plan["clips"][0].update(frames=175, **{"continue": False})
-    plan["clips"][1].update(frames=209, **{"continue": True})
+    plan["clips"][1].update(frames=170, **{"continue": True})
     plan["clips"] = plan["clips"][:3]
-    plan["clips"][2].update(frames=175, **{"continue": True})
+    plan["clips"][2].update(frames=136, **{"continue": True})
     out = call(S, P + "/plan", plan, "PUT")
     call(S, P + "/start-video", {"file": "refs/videos/source.mp4"}, "PUT")
     t1 = call(S, P + "/generate", {"clip": 1, "branch": "b1", "line": True, "random": True}).get("take_id")

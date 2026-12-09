@@ -121,9 +121,21 @@ def clip_workflow(job):
         p["18"] = {"class_type": LOAD_LATENT, "inputs": {"latent_path": source["latent"], "clip_index": 0}}
     if source.get("video"):
         p["12"] = _load_video(source["video"])
+    end = job.get("end_lock")
+
+    def keep_end(into):
+        # 0.63: « refaire en gardant la suite »: the end of the take replaced, put back at its place and kept
+        p["90"] = _load_video(end["video"])
+        p["91"] = {"class_type": VIDEO_CONTEXT, "inputs": {"latent": into, "vae": ["6", 0], "audio_vae": ["8", 0],
+                                                           "source_frames": ["90", 0], "source_audio": ["90", 2], "source_fps": 24.0,
+                                                           "context_length": int(end["frames"]), "crop": "disabled",
+                                                           "audio_feather_ticks": int(job.get("feather", 8)),
+                                                           "insert_frame": int(end["insert"])}}
+        return ["91", 0]
     if not free:
         p["9"] = {"class_type": "LoadAudio", "inputs": {"audio": job["song"]}}
-        ctx = {"latent": ["20", 1], "audio_vae": ["8", 0], "master_audio": ["9", 0], "clip_start_seconds": round(float(job["clip_start"]), 6),
+        # the end kept first: the song node writes the whole sound (and the start) over it
+        ctx = {"latent": keep_end(["20", 1]) if end else ["20", 1], "audio_vae": ["8", 0], "master_audio": ["9", 0], "clip_start_seconds": round(float(job["clip_start"]), 6),
                "context_length": int(job["context"]) if source else 0, "source_fps": 24.0, "crop": "disabled"}
         if source.get("latent"):
             ctx["source_latent"] = ["18", 0]
@@ -141,6 +153,16 @@ def clip_workflow(job):
                                                            "context_length": int(job["context"]), "crop": "disabled",
                                                            "audio_feather_ticks": int(job.get("feather", 8))}}
         latent = ["19", 0]
+    if end:
+        if free:
+            latent = keep_end(latent)
+        # the masks of both ends (they replace those of the context nodes): one value per latent step / audio step
+        p["92"] = _load_video(end["video_mask"])
+        p["93"] = {"class_type": "ImageToMask", "inputs": {"image": ["92", 0], "channel": "red"}}
+        p["94"] = _load_video(end["audio_mask"])
+        p["95"] = {"class_type": "ImageToMask", "inputs": {"image": ["94", 0], "channel": "red"}}
+        p["96"] = {"class_type": SET_AV_MASK, "inputs": {"latent": latent, "video_mask": ["93", 0], "audio_mask": ["95", 0]}}
+        latent = ["96", 0]
     if silent:      # the sound's mask (it replaces the context's: the same release is in it): generate, then keep the silence
         p["84"] = _load_video(silent["mask"])
         p["85"] = {"class_type": "ImageToMask", "inputs": {"image": ["84", 0], "channel": "red"}}
@@ -326,6 +348,10 @@ def add_upscale(p, job, model):
         sigmas1 = ["64", 0]
     p["25"]["inputs"]["sigmas"] = sigmas1
     p["25"]["inputs"]["latent_image"] = ["62", 0]
+    end = job.get("end_lock")
+    if end:     # 0.63: the masks of both ends on the first pass too (the latent shrunk loses them)
+        p["97"] = {"class_type": SET_AV_MASK, "inputs": {"latent": ["62", 0], "video_mask": ["93", 0], "audio_mask": ["95", 0]}}
+        p["25"]["inputs"]["latent_image"] = ["97", 0]
     # the estimate of the clean video after the first pass, upscaled to the branch size
     p["66"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["25", 1]}}
     if up["upscaler"] == "builtin":
@@ -351,8 +377,19 @@ def add_upscale(p, job, model):
                                                          "amount": int(job["context_latent"])}}
         p["71"] = {"class_type": "ReplaceVideoLatentFrames", "inputs": {"destination": ["69", 0], "source": ["70", 0], "index": 0}}
         video = ["71", 0]
+    if end:
+        # 0.63: the end kept goes back as it was too
+        p["98"] = {"class_type": "LatentCut", "inputs": {"samples": ["60", 0], "dim": "t", "index": int(end["insert_step"]),
+                                                         "amount": int(end["steps"]) - int(end["insert_step"])}}
+        p["99"] = {"class_type": "ReplaceVideoLatentFrames", "inputs": {"destination": video, "source": ["98", 0],
+                                                                        "index": int(end["insert_step"])}}
+        video = ["99", 0]
     # sound: the song (music video) as prepared; in free mode, what the first pass made of it
     p["72"] = {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": video, "audio_latent": ["60", 1] if music else ["66", 1]}}
+    second = ["72", 0]
+    if end:
+        p["100"] = {"class_type": SET_AV_MASK, "inputs": {"latent": ["72", 0], "video_mask": ["93", 0], "audio_mask": ["95", 0]}}
+        second = ["100", 0]
     model2, guider2, sampler2 = model, ["22", 0], ["23", 0]
     if up.get("pass2_loras") is not None:
         model2 = _pass2_model(p, s, up["pass2_loras"])
@@ -367,14 +404,15 @@ def add_upscale(p, job, model):
         p["65"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": ", ".join(f"{v:g}" for v in up["pass2"]["sigmas"])}}
         sigmas2 = ["65", 0]
     p["75"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["21", 0], "guider": guider2, "sampler": sampler2,
-                                                                 "sigmas": sigmas2, "latent_image": ["72", 0]}}
+                                                                 "sigmas": sigmas2, "latent_image": second}}
     for node in ("26", "27", "29"):          # the latent saved and decoded: the one of the second pass
         if node in p:
             p[node]["inputs"]["latent" if node == "26" else "samples"] = ["75", 0]
     return p
 
 
-def missing_nodes(info, settings, music=False, upscale=None, video=False, voices=False, continues=False, silent_tail=False):
+def missing_nodes(info, settings, music=False, upscale=None, video=False, voices=False, continues=False, silent_tail=False,
+                  end_lock=False):
     """The nodes a generation needs that ComfyUI does not have (0.50: native, MultiRef and VHS nodes)."""
     need = list(NEEDED_NODES)
     if video:
@@ -389,6 +427,10 @@ def missing_nodes(info, settings, music=False, upscale=None, video=False, voices
         need += [LOAD_LATENT, FREE_CONTEXT if not music else SONG_CONTEXT]
     if silent_tail:
         need += SILENT_TAIL_NODES
+    if end_lock:        # 0.63
+        need += ["VHS_LoadVideo", VIDEO_CONTEXT, "ImageToMask", SET_AV_MASK]
+        if upscale:
+            need += ["LatentCut", "ReplaceVideoLatentFrames"]
     if upscale:
         need += UPSCALE_NODES + UPSCALER_NODES[upscale["upscaler"]]
         if upscale.get("pass2_loras"):

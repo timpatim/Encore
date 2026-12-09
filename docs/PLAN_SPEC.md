@@ -1,4 +1,4 @@
-# H3 Clip Plan — file format specification (version 7)
+# H3 Clip Plan — file format specification (version 8)
 
 This document is written for both people and language models. It defines the JSON file that
 Encore reads to make a video with MiniMax H3 in ComfyUI (the ComfyUI-H3-ClipPlan nodes read the same format). A machine-readable version is in
@@ -41,15 +41,14 @@ one) and sends the files to ComfyUI itself. The picture size is a setting of the
 
 | Key | Type | Required | Default | Meaning |
 |---|---|---|---|---|
-| `version` | integer | yes | | `7`. Older versions (prompts written with `{picture:NAME}`) are refused: rewrite them with subjects. |
+| `version` | integer | yes | | `8`. A version 7 plan (its `frames` counted the overlap) is converted when Encore imports it (section 4); older versions are refused. |
 | `project` | string | yes | | Short name (letters, digits, `_`, `-`). Output goes to `output/h3_clip_plan/<project>/`. |
 | `mode` | `"music_video"` or `"free"` | no | `"music_video"` | See section 1. |
 | `clips` | array | yes | | 1 to 64 clip objects, in playing order (section 3). |
 | `files` | object | no | `{}` | File label → `{"kind": "image" \| "voice" \| "video", "file": "path", "note": "..."}`. Labels use letters, digits, `_` and `-` and are unique across kinds (`robot` and `robot_voice`). `file` is optional (the path Encore uses); `note` says what the user must supply. |
 | `subjects` | object | no | `{}` | Subject name → definition (section 3.1). A name uses letters (any alphabet), digits, `_` and `-`; clips write it `@name`. |
 | `width`, `height` | integer | no | | Fallback picture size, multiples of 32, both or neither. Normally left out: Encore uses the size of the branch. |
-| `context_frames` | integer | no | `39` | Frames shared by a clip with the end of the previous one. Keep `39`. In `free` mode only 39, 90, 141, 192 or 243 are allowed (section 4). |
-| `crossfade_frames` | integer | no | `0` | `0` = hard cut at every seam. `1` to `context_frames` = linear picture blend over that many frames at every seam. |
+| `context_frames` | integer | no | `39` | Frames of the previous clip a `continue` clip is generated from (it is added before the clip, not counted in its `frames`). Keep `39`. In `free` mode only 39, 90, 141, 192 or 243 are allowed (section 4). |
 | `audio_feather_ticks` | integer | no | `8` | `free` mode only. Length, in 25 ms steps, of the soft release at the end of the sound copied from the previous clip. `8` = 0.2 s. |
 | `seed` | integer | no | | Base seed. Clip *i* uses `seed + i`. Without it, each clip gets a stable seed derived from the project name. |
 | `ref_image_size` | `"match"` or `"max"` | no | `"match"` | Passed to the H3 reference encoder. |
@@ -65,7 +64,7 @@ produces a warning.
 
 | Key | Type | Required | Default | Meaning |
 |---|---|---|---|---|
-| `frames` | integer | yes | | Raw clip length at 24 fps. Must be `17k + 5` and greater than `context_frames`. |
+| `frames` | integer | yes | | **Visible** clip length at 24 fps: what the clip adds to the video. `17k + 5` for the first clip and a new scene; a multiple of 17 for a `continue` clip (section 4). |
 | `summary` | string | | | One paragraph: what the clip shows. Names subjects with `@name`. |
 | `description` | string | | | Style sentences, then the shots: `[Shot 1] ...`, `[Shot 2] At 00:04.000, ...`. The words heard go in `<d>[Language] words</d>`, after their speaker (`@name`, section 6.1). Without `[Shot N]` the whole text is shot 1. At least `summary` or `description` is required (or `prompt_override`). |
 | `soundscape` | string | no | | Diegetic sounds (street, footsteps, room tone). In `free` mode, what H3 makes audible. |
@@ -113,59 +112,68 @@ produces a warning.
 ### 3.3 Anchors
 
 `first` and `last` are the first and last frame of the clip; a keyframe is matched `at` seconds from the
-start of the clip (strictly inside it), in the shot that contains that time. The labels are images of
+visible start of the clip (strictly inside it), in the shot that contains that time. The labels are images of
 `files`. A clip that continues the previous one (`continue: true`) cannot have a `first` anchor: its first
 frames are those of the previous clip.
 
-Legal values of `frames` up to about ten seconds:
+Legal values of `frames` (visible length) up to about ten seconds:
 
-| frames | seconds | | frames | seconds |
+| new scene (17k + 5) | seconds | | `continue` (17k) | seconds |
 |---|---|---|---|---|
-| 56 | 2.333 | | 158 | 6.583 |
-| 73 | 3.042 | | 175 | 7.292 |
-| 90 | 3.750 | | 192 | 8.000 |
-| 107 | 4.458 | | 209 | 8.708 |
-| 124 | 5.167 | | 226 | 9.417 |
-| 141 | 5.875 | | 243 | 10.125 |
+| 56 | 2.333 | | 51 | 2.125 |
+| 90 | 3.750 | | 85 | 3.542 |
+| 124 | 5.167 | | 119 | 4.958 |
+| 158 | 6.583 | | 153 | 6.375 |
+| 192 | 8.000 | | 187 | 7.792 |
+| 226 | 9.417 | | 221 | 9.208 |
 
-Longer clips are accepted (260, 277, …) but are slow to generate; a checker warns above 243.
+Every 17 frames (0.708 s) in between is legal too. Longer clips are accepted but are slow to generate; a checker
+warns when the generated length (a `continue` clip: `frames` + context) passes 243.
 
 ## 4. Timing rules
 
 All times are in frames at 24 fps; divide by 24 for seconds. The rules are the same in both modes.
 
-Every clip except the first overlaps the end of the previous clip by `context` frames, where
-`context` is the largest value of the form `17k + 5` that is ≤ `context_frames`, ≤ the previous
-clip's length and < the clip's own length. With the default settings this is always 39.
+`frames` is the visible length: a clip adds exactly `frames` frames to the video. The overlap a continuation
+needs is Encore's business:
+
+- A **new scene** (`continue: false`, and the first clip) is generated as it is, `frames` frames, and starts right
+  at the end of the previous clip. Nothing is cut at assembly.
+- A **`continue` clip** is generated with `context` frames before it: the last frames of the previous clip, copied
+  (and, in `free` mode, their sound). `context` is the largest value of the form `17k + 5` that is ≤
+  `context_frames` and ≤ the previous clip's generated length: 39 with the default settings. Its generated length
+  is `frames + context` (a `17k + 5`, as H3 wants); the context is dropped at assembly.
 
 ```
-raw_start[1] = 0                                context[1] = 0
-raw_start[i] = raw_start[i-1] + frames[i-1] - context[i]
-visible[i]   = raw_start[i] + context[i]        (= end[i-1])
-end[i]       = raw_start[i] + frames[i]
+context[i]   = 0 (new scene)  or  largest 17k + 5 ≤ min(context_frames, generated[i-1])   (continue)
+generated[i] = frames[i] + context[i]
+raw_start[i] = end[i-1] - context[i]           (raw_start[1] = 0)
+visible[i]   = end[i-1]                         (= raw_start[i] + context[i])
+end[i]       = visible[i] + frames[i]
 ```
 
-- `raw_start` is where the clip begins on the timeline (in `music_video` mode, on the song).
-- `visible` is the first frame of the clip that reaches the final video. The overlap before it
-  is dropped at assembly (or blended, if `crossfade_frames` > 0).
-- The final video lasts `end` of the last clip.
+- `raw_start` is where the generated clip begins on the timeline (in `music_video` mode, on the song).
+- `visible` is the first frame of the clip that reaches the final video.
+- The final video lasts the sum of the `frames`.
 
 Consequences that matter when planning:
 
-1. **A clip shows `frames - 39` new frames**, except the first clip, which shows all of them.
-   A 243-frame clip adds 204 frames (8.5 s) to the video.
-2. **Cuts fall on a fixed grid.** If the first clip has `17a + 5` frames, every later clip ends
-   at `(5 + 17n) / 24` seconds for some integer `n`: 0.208, 0.917, 1.625, … one step every
-   0.708 s. A desired cut time `t` snaps to `n = round((24·t − 5) / 17)`.
+1. **Times in a clip's texts count from its visible start**: `[Shot 2] At 00:03.000` is 3 s after the clip
+   appears in the video. Encore adds the context to them for a `continue` clip when it composes the prompt (H3
+   counts from the first generated frame). A hand-written `prompt_override` is sent as it is.
+2. **Where a cut can fall.** Clip ends are the sums of the lengths: a new scene moves by 17k + 5 frames, a
+   continuation by 17k. A desired cut time `t` is reached within ±0.35 s by choosing the nearest legal length.
 3. **`music_video`: the last clip must end inside the song**: `end[last] / 24 ≤ song duration`.
-4. **A clip with `continue: false` still has an overlap.** Its first 39 frames (1.625 s) are
-   generated and then discarded: a hidden lead-in. It should show its scene fully established
-   from its very first frame. In `music_video` mode its prompt covers the song from `raw_start`.
-   In `free` mode nobody should speak during the lead-in: start the dialogue after it.
+4. **A new scene has no hidden part**: it shows from its first frame. In `music_video` mode its prompt covers the
+   song from its start.
 5. **`free` mode: the context must fall on the sound grid too.** H3's sound is cut into 25 ms
    steps and a frame lasts 41.7 ms; the two only line up every 3 frames. A `continue` clip copies
    the previous clip's last `context` frames *and* the matching sound, so `context_frames` must be
    both `17k + 5` and a multiple of 3: 39, 90, 141, 192, 243. Use 39.
+
+**Converting a version 7 plan** (Encore does it when it imports one): a `continue` clip loses its context from
+`frames` (`frames - context`, usually `frames - 39`); a new scene keeps its `frames`, which become its visible
+length (it had a hidden lead-in of 39 frames, now gone); `crossfade_frames` is dropped.
 
 ## 5. `continue`: same shot or new scene
 
@@ -173,7 +181,7 @@ Consequences that matter when planning:
 |---|---|---|
 | Starts from | the last 39 frames of the previous clip, copied exactly (and, in `free` mode, the matching 1.625 s of sound) | nothing |
 | Use for | the same shot going on: same place, same framing, same character state | a new place, a new subject, a cut |
-| Seam in the final video | invisible, and inaudible in `free` mode | a cut (or a picture blend if `crossfade_frames` > 0) |
+| Seam in the final video | invisible, and inaudible in `free` mode | a cut |
 | References | should be the same set as the previous clip | free |
 | Regeneration | must be rendered again whenever the previous clip is rendered again | independent |
 
@@ -258,7 +266,7 @@ reference model. Only the files of the clip count, and they are numbered for eac
 | `subject_definitions:` | One line per subject: `<Subject 1> is a character: the girl; in this clip: wears a cap; face and hair from <Picture 1>, red coat from <Picture 2>.` One line per anchor: `<Picture 3> is the first frame of [Shot 1].`, `... is a keyframe of [Shot 2] at 00:04.500.`, `... is the last frame of [Shot 2].` With an edited video: `<Video 1> is the source video for the target video edit.` and, when it has a sound, `<Audio 1> is the synchronized audio track of <Video 1> and is reused in the target video.` One line per voice: `<Audio 2> is the voice-timbre reference for <Subject 1> (S1).` A picture that only defines a subject gets no line of its own. |
 | `summary:` | The task prefix, then the clip's summary. The prefix joins, in this order: `video editing`, `video continuation` (a `continue` clip), `keyframe completion` (anchors), `reference generation` (subjects with pictures), `audio reference` (voices), `audio reuse` (the edited video's sound): `[video continuation + reference generation]`. An edited clip opens with `The target video is an edited version of <Video 1>.` and the instruction. |
 | `retention_analysis:` | One line per subject: `<Subject 1> (appears in [Shot 1], [Shot 2]): partially_preserved - <note>` (the shots are those that mention it). One line per anchor: `<Picture 3> ([Shot 1] first frame): fully_preserved - ...`. The edited video and its sound, then one line per voice: `<Audio 2>: reference - <Subject 1> speaks with this voice.` |
-| `detailed_description:` | The clip's description, with `@name` turned into `<Subject N>`. `[Shot 1]` opens with the continuation sentence of a `continue` clip, or the hidden lead-in sentence of a new scene that is not the first clip (section 4, point 4); then `The shot begins from <Picture N>.` for a first-frame anchor. A keyframe adds `At MM:SS.mmm, the shot's keyframe corresponds to <Picture N>.` to its shot, the last-frame anchor `The shot ends on <Picture N>.` to the last shot. |
+| `detailed_description:` | The clip's description, with `@name` turned into `<Subject N>`. `[Shot 1]` opens with the continuation sentence of a `continue` clip; its times (`At MM:SS.mmm`) are moved by the context for a `continue` clip (section 4, point 1); then `The shot begins from <Picture N>.` for a first-frame anchor. A keyframe adds `At MM:SS.mmm, the shot's keyframe corresponds to <Picture N>.` to its shot, the last-frame anchor `The shot ends on <Picture N>.` to the last shot. |
 | `overall_soundscape:` | The soundscape. |
 | `non_diegetic_music:` | The music; `None.` in `free` mode when empty. |
 
@@ -304,10 +312,10 @@ picture, H3 rushes or cuts lines; the checker warns. Leave room for reactions an
 
 A plan is valid when all of these hold:
 
-1. It is one JSON object with `version` 7 and a legal `project`.
+1. It is one JSON object with `version` 8 and a legal `project`.
 2. `width` and `height`, when present, are both given and are multiples of 32.
-3. Every `frames` is `17k + 5` and greater than `context_frames`; in `free` mode `context_frames`
-   is 39, 90, 141, 192 or 243.
+3. Every `frames` is `17k + 5` (first clip, new scene) or a multiple of 17 (`continue` clip); in `free` mode
+   `context_frames` is 39, 90, 141, 192 or 243.
 4. The first clip has `continue: false` (unless `start_video`).
 5. Every file has a kind; every subject has a known kind, its pictures are images of `files`, its voice a voice.
 6. Every `@name` of a clip (and of the edit instruction) is a subject; every subject setting names a subject,
@@ -326,7 +334,7 @@ its timing table.
 
 ```json
 {
-  "version": 7,
+  "version": 8,
   "project": "demo",
   "mode": "music_video",
   "files": {
@@ -350,7 +358,7 @@ its timing table.
     },
     {
       "name": "street_b",
-      "frames": 158,
+      "frames": 119,
       "continue": true,
       "lyrics": "second line of the song.",
       "summary": "Continue the same unbroken shot: @singer keeps walking and finishes the phrase.",
@@ -362,8 +370,8 @@ its timing table.
 }
 ```
 
-Timing: clip 1 covers 0 → 8.708 s. Clip 2 has `raw_start` 170 frames (7.083 s), is visible from
-8.708 s and ends at 13.667 s, inside the 14-second song. The composed prompt of clip 2 starts with
+Timing: clip 1 covers 0 → 8.708 s. Clip 2 is generated from 170 frames (7.083 s) with the last 39 frames of
+clip 1 before it, is visible from 8.708 s and ends at 13.667 s, inside the 14-second song. The composed prompt of clip 2 starts with
 `<Subject 1> is a character: the singer; face, hair and clothing from <Picture 1>.` and its summary
 with `[video continuation + reference generation]`.
 
@@ -371,7 +379,7 @@ with `[video continuation + reference generation]`.
 
 ```json
 {
-  "version": 7,
+  "version": 8,
   "project": "kitchen",
   "mode": "free",
   "files": {

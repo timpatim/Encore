@@ -43,7 +43,7 @@ plan = json.load(open(fixture("rue_test_v1.plan.json")))
 cont = [False, True, True, False, True, True, False, True]          # scenes 1-3 | 4-6 | 7-8
 clips = []
 for k, c in enumerate(cont):
-    x = json.loads(json.dumps(plan["clips"][k % len(plan["clips"])])); x["name"] = f"c{k + 1}"; x["continue"] = c; x["frames"] = 124; clips.append(x)
+    x = json.loads(json.dumps(plan["clips"][k % len(plan["clips"])])); x["name"] = f"c{k + 1}"; x["continue"] = c; x["frames"] = 119 if c else 124; clips.append(x)   # 0.64: visible lengths
 plan["clips"] = clips
 try:
     call(S, "/api/projects", {"name": "rue", "mode": "free"})

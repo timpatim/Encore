@@ -606,8 +606,12 @@ class Engine:
                                        "error", "take", "created", "seed", "preview", "previewMime", "branch",
                                        "clips", "first", "export", "eta", "start_in", "takes", "upscale", "suspended", "take_id", "leaf",
                                        "frames", "loras", "lot", "waitFor", "comfy_ahead", "at_least",
-                                       "vsr", "vsr_of", "source_take", "lot_label")}
+                                       "vsr", "vsr_of", "source_take", "lot_label", "copied")}
         out["dispatched"] = bool(job.get("dispatched"))
+        retake = ((job.get("spec") or {}).get("end_lock") or {}).get("take")
+        if retake:          # 0.63: ↻ refaire en gardant la suite
+            out["retake_of"] = retake
+            out["retake_copies"] = len(((job.get("spec") or {}).get("copy") or {}).get("ids") or [])
         if job.get("kind") == "faces":
             out["faces"] = len(job.get("faces") or [])
         out["predecessor"] = (job.get("studio") or {}).get("predecessor")
@@ -615,7 +619,7 @@ class Engine:
             # the take this generation will make, as far as it is known: ↻ « new take » works before it is finished
             st = job.get("studio") or {}
             out["record"] = {"id": job["take_id"], "seed": job.get("seed"), "pending": True,
-                             "studio": {k: st.get(k) for k in ("branch", "portion", "predecessor", "extra_loras", "upscale", "line")
+                             "studio": {k: st.get(k) for k in ("branch", "portion", "predecessor", "extra_loras", "upscale", "line", "retake_of")
                                         if st.get(k) is not None}}
         if job.get("pending"):
             out["waiting_for"] = _t("engine.waiting_for_clips", count=len(job["pending"]), clips=_ranges(sorted(int(k) for k in job["pending"])))
@@ -698,6 +702,80 @@ class Engine:
             return self._generate(name, int(clip_index), (after or "").strip() or None, (plan_from or "").strip() or None,
                                   entry, None if seed in (None, "") else int(seed), branch or None, loras,
                                   upscale_settings, edit_instruction, line=bool(line))
+
+    # ------------------------------------------------------------------ 0.63: ↻ refaire en gardant la suite
+    def _retake_target(self, name, take_id):
+        """What a retake of take_id keeps: {"index", "record", "branch", "after", "children", "tree", "line", "context",
+        "tail", "frames"} or raises StudioError with the reason it cannot be made (the button says it)."""
+        path = self._project(name)
+        known = plans.records_by_id(path)
+        if take_id not in known:
+            raise StudioError(_t("engine.retake_unknown", take=take_id))
+        index, record = known[take_id]
+        st = record.get("studio") or {}
+        branch_id = takes.take_branch(record, None) or st.get("branch")
+        tree = takes.followers(known, take_id)
+        children = [t for i, t in tree if i == index + 1]
+        if not children:
+            raise StudioError(_t("engine.retake_no_follower"))
+        context_end = max(int((known[t][1].get("studio") or {}).get("context") or 0) for t in children)
+        tail = int(st.get("tail") or 0)
+        frames = int(record.get("frames") or 0)
+        if not context_end or (frames - context_end) % 17:
+            raise StudioError(_t("engine.retake_grid", frames=frames, context=context_end))
+        # the selected chain after it: the selection, as long as each one continues the one before
+        sel, line, cur = takes.read_selection(path), [], take_id
+        for k in range(index + 1, index + 1 + len(tree)):
+            nxt = sel.get(k)
+            if not nxt or nxt not in known or known[nxt][1].get("parent") != cur:
+                break
+            line.append((k, nxt))
+            cur = nxt
+        # the clip as it would be made now: the plan of the twig it follows (the master plan for clip 1 / the line)
+        after = plans.predecessor_of(record)
+        pending = self._pending_takes(name)
+        try:
+            src = plans.plan_of(path, branch_id, after or None, known, pending, project_name=name)["plan"]
+        except StudioError as exc:
+            raise StudioError(_t("engine.retake_plan", error=str(exc))) from exc
+        clips = src.get("clips") or []
+        if len(clips) < index:
+            raise StudioError(_t("engine.the_plan_has_no_clip", index=index))
+        clip = clips[index - 1]
+        shown = frames - int(st.get("context") or 0)          # 0.64: the plan counts visible frames
+        if int(clip.get("frames") or 0) != shown:
+            raise StudioError(_t("engine.retake_frames", frames=shown, now=int(clip.get("frames") or 0)))
+        was_continued = bool(st.get("context")) or bool(record.get("parent"))
+        if index > 1 and bool(clip.get("continue", True)) != was_continued:
+            raise StudioError(_t("engine.retake_continue"))
+        branch = projects.find_branch(projects.read_meta(path)["branches"], branch_id)
+        if (int(branch.get("width") or 960), int(branch.get("height") or 544)) != (int(record.get("width") or 0), int(record.get("height") or 0)):
+            raise StudioError(_t("engine.retake_size", w=record.get("width"), h=record.get("height")))
+        return {"index": index, "record": record, "branch": branch_id, "after": after, "children": children, "tree": tree,
+                "line": line, "context": context_end, "tail": tail, "frames": frames}
+
+    def retake_info(self, name, take_id):
+        """For the button and its window: whether take_id can be made again keeping what follows it, and what would be
+        copied (the whole tree, or the selected chain)."""
+        try:
+            with self.launch_lock:
+                target = self._retake_target(name, take_id)
+        except StudioError as exc:
+            return {"ok": False, "reason": str(exc)}
+        return {"ok": True, "clip": target["index"], "tree": len(target["tree"]), "line": len(target["line"]),
+                "context": target["context"], "frames": target["frames"]}
+
+    def retake(self, name, take_id, copy="tree", seed=None):
+        """« ↻ Refaire en gardant la suite »: a new take of the clip of take_id, sister of it, kept at both ends (its
+        start continues the same take, its end is the end of take_id); once made, the takes that continued take_id
+        (copy: "tree", all of them up to the first new scene, or "line": the selected chain) are copied after it."""
+        with self.launch_lock:
+            target = self._retake_target(name, take_id)
+            ids = [t for _i, t in (target["line"] if copy == "line" else target["tree"])]
+            retake = {"take": take_id, "context": target["context"], "tail": target["tail"], "frames": target["frames"],
+                      "copy": {"mode": "line" if copy == "line" else "tree", "ids": ids}}
+            return self._generate(name, target["index"], target["after"], None, None, None if seed in (None, "") else int(seed),
+                                  target["branch"], None, None, None, retake=retake)
 
     # ------------------------------------------------------------------ ▶▶ compléter: the rest of a twig's plan
     def fill_twig(self, name, branch_id, leaf=None, dry_run=True, assemble=True):
@@ -1318,7 +1396,7 @@ class Engine:
 
     # ------------------------------------------------------------------ launching
     def _generate(self, name, index, after, plan_from, entry, forced_seed, branch_id, take_loras, upscale_settings,
-                  edit_instruction, lot=None, lot_label=None, line=False):
+                  edit_instruction, lot=None, lot_label=None, line=False, retake=None):
         path = self._project(name)
         project = projects.read_project(self.studio.root, name)
         settings, branches = project["settings"], project["branches"]
@@ -1421,7 +1499,9 @@ class Engine:
         # 0.56: « tampon de fin » (Geiru drop): the clip is generated GEIRU_FRAMES longer (not a clip that edits a
         # video: it follows the source; not past the longest length)
         tail, tail_note = 0, None
-        if projects.geiru_of(branch):
+        if retake:          # 0.63: the length of the take it replaces (its end is kept, buffer included)
+            tail = int(retake["tail"])
+        elif projects.geiru_of(branch):
             if plan_core.edit_slice(plan, index):
                 tail_note = _t("engine.geiru_not_on_edit")
             elif int(clip["frames"]) + projects.GEIRU_FRAMES > plan_core.HARD_MAX_FRAMES:
@@ -1454,7 +1534,8 @@ class Engine:
             raise StudioError(str(exc)) from exc
         missing = missing_nodes(info, settings, music=not free, upscale=upscale,
                                 video=any(r.get("video") for r in refs), voices=free and any(r.get("voice") for r in refs),
-                                continues=bool(clip["continue"] and index > 1), silent_tail=bool(free and tail))
+                                continues=bool(clip["continue"] and index > 1), silent_tail=bool(free and tail and not retake),
+                                end_lock=bool(retake))
         if missing:
             raise StudioError(_t("engine.nodes_missing_from_comfyui") + ", ".join(missing)
                               + (_t("engine.kjnodes_preview_install_comfyui_kjnodes_or")
@@ -1490,7 +1571,8 @@ class Engine:
                 "song": None if free else branch["song"], "song_sha": song_sha,
                 "parent_take": after if cont and after in known else None,
                 "settings": settings, "upscale": upscale, "context_latent": context_latent, "sigmas": manual_sigmas,
-                "tail": tail, "tail_note": tail_note}
+                "tail": tail, "tail_note": tail_note,
+                **({"end_lock": {k: retake[k] for k in ("take", "context", "tail", "frames")}, "copy": retake["copy"]} if retake else {})}
 
         studio_info = {
             "branch": branch_id,
@@ -1517,6 +1599,7 @@ class Engine:
             "context": int(plan_core.timeline(plan)[index - 1]["context"]) if clip["continue"] else 0,
             **({"tail": tail} if tail else {}),
             **({"line": True} if line else {}),
+            **({"retake_of": retake["take"]} if retake else {}),
         }
         if upscale:
             studio_info["upscale"] = {k: upscale[k] for k in ("summary", "upscaler", "model", "w0", "h0", "start_mp", "steps",
@@ -1622,12 +1705,28 @@ class Engine:
             source = {"latent": self._send_latent(client, path, name, index - 1, parent, job)}
         # 0.58: free mode, end buffer: its sound kept silent (a silence encoded, a mask), so the lines end in time
         silent = None
-        if free and int(spec.get("tail") or 0):
+        if free and int(spec.get("tail") or 0) and not spec.get("end_lock"):
             context = int(row["context"]) if source else 0
             wav, mask = prepare.silent_tail(ffmpeg, path, int(entry["frames"]), context, int(spec["tail"]),
                                             feather=int(plan.get("audio_feather_ticks", 8)))
             silent = {"silence": self._send_input(client, wav, takes.file_sha(wav), "", prefix=root_prefix, job=job),
                       "mask": self._send_input(client, mask, takes.file_sha(mask), "", prefix=root_prefix, job=job)}
+        end_lock = None
+        if spec.get("end_lock"):
+            # 0.63: the end of the take it replaces (its frames after `insert`, buffer included) and the masks of both ends
+            el = spec["end_lock"]
+            _l, _m, old_mp4 = takes.take_files(path, index, el["take"])
+            if not old_mp4.is_file():
+                raise StudioError(_t("engine.retake_video_missing", take=el["take"]))
+            total = int(el["frames"]) + int(el["tail"])
+            insert = int(el["frames"]) - int(el["context"])
+            piece = prepare.video_piece(ffmpeg, path, old_mp4, takes.file_sha(old_mp4), insert, total - insert, width, height, sound=True)
+            vmask, amask = prepare.lock_masks(ffmpeg, path, total, int(row["context"]) if source else 0, insert, free,
+                                              int(plan.get("audio_feather_ticks", 8)))
+            end_lock = {"video": self._send_input(client, piece, takes.file_sha(piece), "", prefix=root_prefix, job=job),
+                        "video_mask": self._send_input(client, vmask, takes.file_sha(vmask), "", prefix=root_prefix, job=job),
+                        "audio_mask": self._send_input(client, amask, takes.file_sha(amask), "", prefix=root_prefix, job=job),
+                        "frames": total - insert, "insert": insert, "steps": latent_frames(total), "insert_step": insert // 17 * 5}
         edit = None
         if edit_spec:
             first, count = plan_core.edit_slice(plan, index)
@@ -1648,7 +1747,7 @@ class Engine:
             "feather": int(plan.get("audio_feather_ticks", 8)), "source": source, "edit": edit,
             "save_prefix": save_prefix, "preview_prefix": f"{here}/previews/{take_id}", "names": ref_inputs(info),
             "upscale": spec.get("upscale"), "context_latent": spec.get("context_latent") or 0,
-            "sigmas": spec.get("sigmas"), "silent_tail": silent,
+            "sigmas": spec.get("sigmas"), "silent_tail": silent, "end_lock": end_lock,
         })
         missing = sorted({n["class_type"] for n in workflow.values() if n["class_type"] not in info})
         if missing:
@@ -2321,10 +2420,18 @@ class Engine:
                 tmp = meta.with_suffix(".json.tmp")
                 tmp.write_text(json.dumps(record, indent=1, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp, meta)
+                # 0.63: a retake: the takes that continued the one it replaces are copied after it
+                renamed = self._copy_followers(path, job, take_id) if (job.get("spec") or {}).get("copy") else {}
                 try:
-                    # the new take is chosen (with its twig), unless the selection is in another branch
-                    if takes.read_selection(path).get("branch") in (None, branch):
-                        takes.select_chain(path, None, job["clip"], take_id, branch=branch, fits=plans.fits_map(path))
+                    # the new take is chosen (with its twig), unless the selection is in another branch; after a retake,
+                    # the copies of the chain that was chosen after the old take
+                    old = takes.read_selection(path)
+                    if old.get("branch") in (None, branch):
+                        at, chosen = job["clip"], take_id
+                        for k in sorted(i for i in old if isinstance(i, int) and i > job["clip"]):
+                            if old[k] in renamed:
+                                at, chosen = k, renamed[old[k]]
+                        takes.select_chain(path, None, at, chosen, branch=branch, fits=plans.fits_map(path))
                 except (ValueError, IndexError, KeyError, StudioError):
                     pass
             with self.lock:
@@ -2345,6 +2452,27 @@ class Engine:
                 job["harvest_tries"] = job.get("harvest_tries", 0) + 1
                 if job["harvest_tries"] >= 3:
                     job["status"], job["error"] = "error", _t("engine.cannot_collect_the_take", exc=exc)
+
+    def _copy_followers(self, path, job, new_id):
+        """0.63: after a retake, its copies of the takes that continued the take it replaces (chosen at the launch:
+        the tree or the selected chain), each after the copy before it, with their versions and the plans after them
+        (the old take's goes to the new one). Returns {old id: copy id} (the old take: the new one)."""
+        spec = job.get("spec") or {}
+        old_id = (spec.get("end_lock") or {}).get("take")
+        branch = _branch(job)
+        known = plans.records_by_id(path)
+        renamed = {old_id: new_id}
+        for tid in (spec.get("copy") or {}).get("ids") or []:
+            if tid not in known or known[tid][1].get("parent") not in renamed:
+                continue            # deleted since, or what it continued was not copied
+            try:
+                renamed[tid] = takes.copy_take(path, known[tid][0], tid, branch, renamed, line=False)
+            except (OSError, ValueError) as exc:
+                log.error(f"retake: copy of {tid} failed: {exc}", exc=exc, **self._log_fields(job))
+        plans.copy_suites(path, renamed)
+        with self.lock:
+            job["copied"] = len(renamed) - 1
+        return {k: v for k, v in renamed.items() if k != old_id}
 
     def _purge_if_idle(self, client, name, branch=None):
         """When no generation of the project is waiting any more, what it left in ComfyUI's output folder (its takes,

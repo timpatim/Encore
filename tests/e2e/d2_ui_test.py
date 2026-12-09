@@ -97,7 +97,7 @@ try:
             check("a clip can be added at the end", len(await page.evaluate("H3Editor.state.plan.clips")) == N + 1)
             await page.click("#btnSave"); await page.wait_for_timeout(1500)
             check("… and saved", len(call(S, P + "/plan?branch=b1")["plan"]["clips"]) == N + 1, call(S, P + "/plan?branch=b1").get("error"))
-            check("after saving, the plan shown is still version 7, without error (0.48.1)", await page.evaluate("H3Editor.state.plan.version") == 7
+            check("after saving, the plan shown is still version 8, without error (0.48.1)", await page.evaluate("H3Editor.state.plan.version") == 8
                   and "version" not in (await page.text_content("#side") or ""))
             await takes_screen(page); await page.wait_for_timeout(1500)
             check("the added clip is a new cell of the master line", await page.locator(f".tk-cell.active[data-cell='b1:{N + 1}']").count() == 1)

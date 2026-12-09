@@ -64,7 +64,7 @@ def bare_clips(clips):
 
 def load(path: Path):
     try:
-        data = json.loads((path / FILE).read_text(encoding="utf-8"))
+        data = json.loads(takes.read_text_cached(path / FILE))
     except (OSError, ValueError):
         data = {}
     data.setdefault("masters", {})
@@ -102,11 +102,12 @@ def branch_of(record, default=None):
 
 def locked_entry(portion, record):
     """The clip entry of a generated take, as it was made (its 'defs' hold the subjects, files and edit
-    instruction it used), with the frames of the take and no seed (it is in the record)."""
+    instruction it used), with the visible frames of the take (0.64: generated minus its context) and no seed (it
+    is in the record)."""
     entry = _copy(portion["clip"])
     entry.pop("seed", None)
     if record and record.get("frames"):
-        entry["frames"] = int(record["frames"])
+        entry["frames"] = int(record["frames"]) - int(((record.get("studio") or {}).get("context")) or 0)
     return entry
 
 
@@ -147,9 +148,7 @@ def cut_fits(header, record, prev_record):
     _pstart, pend = _start_end(prev_record)
     if start is None or pend is None:
         return False
-    context = plan_core.snap_context(int((header or {}).get("context_frames", plan_core.DEFAULT_CONTEXT)),
-                                     int(prev_record["frames"]), int(record["frames"]))
-    return pend - context == start
+    return pend == start            # 0.64: a new scene starts right at the end of the clip before (no lead-in)
 
 
 def fits_map(path: Path, known=None, pending=None):
@@ -240,7 +239,10 @@ def chain(path: Path, leaf_id, known=None, pending=None, prefer=None, partial=Fa
                 nxt = alt
         take_id = nxt
     out.reverse()
-    if out and out[0][0] != 1 and not (partial and is_cut(out[0][0], out[0][2]) and not predecessor_of(out[0][2])):
+    # 0.63.5: a new scene whose take before was deleted starts the chain too (alone, as in the walk above)
+    first_pred = predecessor_of(out[0][2]) if out else None
+    if out and out[0][0] != 1 and not (partial and is_cut(out[0][0], out[0][2])
+                                       and (not first_pred or (first_pred not in known and first_pred not in pending))):
         raise StudioError(_t("plans.chain_broken", take_id=out[0][1]))
     return out
 

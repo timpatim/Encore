@@ -166,6 +166,10 @@ def n_free_ctx(i):
     CAP["ctx"] = [int(i["context_length"]), int(i["audio_feather_ticks"]), src["file"]]
     return [dict(i["latent"], context=int(i["context_length"])), int(i["context_length"])]
 def n_video_ctx(i):
+    if int(i.get("insert_frame") or 0):        # 0.63: the end of a take kept (a retake), not a context
+        CAP["end_lock"] = {"insert": int(i["insert_frame"]), "frames": int(i["context_length"]), "shape": i["source_frames"]["shape"],
+                           "sound": bool(i.get("source_audio")), "after_song": "song" in (i["latent"] or {})}
+        return [dict(i["latent"], end=int(i["insert_frame"])), 0, int(i["insert_frame"]), int(i["context_length"])]
     CAP.setdefault("video_encoded", []).append(i["source_frames"]["shape"])
     CAP["ctx"] = [int(i["context_length"]), int(i["audio_feather_ticks"]), i["source_frames"]["shape"]]
     return [dict(i["latent"], context=int(i["context_length"])), int(i["context_length"]), 0, int(i["context_length"])]
@@ -208,6 +212,12 @@ def n_image_to_mask(i):
     return [{"mask_of": i["image"]}]
 def n_set_mask(i):
     lat = i["latent"]; m = (i.get("audio_mask") or {}).get("mask_of") or {}
+    if i.get("video_mask") is not None:        # 0.63: the masks of a retake (both ends kept)
+        v = (i["video_mask"] or {}).get("mask_of") or {}
+        CAP.setdefault("lock_masks", []).append({"video": (v.get("shape") or [0])[0], "audio": (m.get("shape") or [0])[0],
+                                                 "end": (lat or {}).get("end") if isinstance(lat, dict) else None,
+                                                 "context": (lat or {}).get("context") if isinstance(lat, dict) else None})
+        return [dict(lat) if isinstance(lat, dict) else lat]
     CAP["silent_tail"] = {"silence": ((lat or {}).get("audio") or {}).get("encoded") if isinstance(lat, dict) else None,
                           "mask": m.get("video"), "mask_frames": (m.get("shape") or [0])[0],
                           "after_context": isinstance(lat, dict) and "context" in lat}
@@ -252,11 +262,11 @@ def clip_of(pid):
         return 1
 def execute(pid, prompt):
     nodes = prompt
-    CAP.pop("loaded", None); CAP.pop("silent_tail", None)
+    CAP.pop("loaded", None); CAP.pop("silent_tail", None); CAP.pop("end_lock", None); CAP.pop("lock_masks", None)
     try:
         done = run_graph(nodes)
         CAP["clip_info"] = {"r2v": CAP.get("r2v"), "ctx": CAP.get("ctx"), "song_ctx": CAP.get("song_ctx"), "loaded": CAP.get("loaded"),
-                            "silent_tail": CAP.get("silent_tail")}
+                            "silent_tail": CAP.get("silent_tail"), "end_lock": CAP.get("end_lock"), "lock_masks": CAP.get("lock_masks")}
         combine = next((k for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"), None)
         outputs = {}
         if any(n["class_type"] == "H3FaceTrackCrop" for n in nodes.values()):

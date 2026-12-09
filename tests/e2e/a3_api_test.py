@@ -100,7 +100,7 @@ try:
     out = call(S, P + f"/trash/{tr[0]['id']}", method="DELETE")
     check("erased: gone from the trash and the disk", out.get("entries") == [] and not os.path.isdir(f"{root_p}/trash/{tr[0]['id']}") and not on_disk(t2b, 2), out)
     # 0.54.2: a clip that continues t5 (a new scene after it would not need it)
-    entry = dict(call(S, P + f"/plan?branch={B2}&leaf={t5}")["plan"]["clips"][4], name="clip_006", **{"continue": True})
+    entry = dict(call(S, P + f"/plan?branch={B2}&leaf={t5}")["plan"]["clips"][4], name="clip_006", frames=170, **{"continue": True})
     j6 = call(S, P + "/generate", {"clip": 6, "after": t5, "branch": B2, "entry": entry})
     out = call(S, P + "/takes/delete", {"take": t5, "confirm": True})
     check("refused while a generation needs it", j6.get("status") == "queued" and out.get("HTTP") == 400 and on_disk(t5, 5), (j6.get("error"), out.get("error")))

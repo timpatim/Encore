@@ -758,6 +758,13 @@ def make_handler(studio: Studio):
                 if rest == ["vsr"] and method == "DELETE":
                     trash.delete_upscaled(root, name, query.get("take", ""), query.get("scale"))
                     return self.send_json(studio.engine.vsr_state(name))
+                # 0.63: ↻ refaire en gardant la suite
+                if rest == ["retake"] and method == "GET":
+                    return self.send_json(studio.engine.retake_info(name, query.get("take", "")))
+                if rest == ["retake"] and method == "POST":
+                    body = self.json_body() or {}
+                    return self.send_json(studio.engine.retake(name, str(body.get("take") or ""), body.get("copy") or "tree",
+                                                               body.get("seed")))
                 # 0.61: the faces of a take refined (FaceRefine)
                 if rest == ["faces"] and method == "GET":
                     return self.send_json(studio.engine.faces_state(name))

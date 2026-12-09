@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------------------------
-// H3 Clip Plan - plan logic (pure functions, port of core.py v7: timing and checks; the H3 prompt itself is composed by
+// H3 Clip Plan - plan logic (pure functions, port of core.py v8: timing and checks; the H3 prompt itself is composed by
 // the server, POST /plan/compose). No DOM access in this part.
 // ---------------------------------------------------------------------------------------------
 const H3 = (() => {
@@ -13,13 +13,13 @@ const H3 = (() => {
         "overall_soundscape:", "non_diegetic_music:"];
     const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
     const PLAN_KEYS = new Set(["version", "project", "mode", "files", "subjects", "width", "height", "context_frames",
-        "crossfade_frames", "audio_feather_ticks", "seed", "ref_image_size", "song", "clips", "notes", "start_video", "edit_video"]);
+        "audio_feather_ticks", "seed", "ref_image_size", "song", "clips", "notes", "start_video", "edit_video"]);
     const START_VIDEO_KEYS = new Set(["ref", "start", "end", "in_assembly", "song"]);
     const START_SONG_CHOICES = ["with_video", "after_video"];
     const EDIT_VIDEO_KEYS = new Set(["ref", "start", "end", "sound", "instruction"]);
     const EDIT_SOUND_CHOICES = ["original", "h3"];
     const EDIT_MIN_FRAMES = 48, EDIT_MAX_FRAMES = 360;    // a reference video lasts 2 to 15 s
-    const PLAN_VERSION = 7;
+    const PLAN_VERSION = 8;      // 0.64: 'frames' is the visible length
     const CLIP_KEYS = new Set(["name", "frames", "continue", "anchors", "subjects", "summary", "description", "soundscape", "music",
         "prompt_override", "defs", "seed", "lyrics", "dialogue", "notes"]);
     const FILE_KINDS = ["image", "voice", "video"];
@@ -37,7 +37,12 @@ const H3 = (() => {
     const isRun = (f) => isInt(f) && f >= 5 && (f - 5) % 17 === 0;
     const largestRun = (f) => (f < 5 ? 0 : 5 + Math.floor((f - 5) / 17) * 17);
     const nearestRuns = (f) => { const low = Math.max(5, largestRun(f)); return [low, low + 17]; };
-    const snapContext = (req, prev, f) => largestRun(Math.min(req, prev, f - 1));
+    const snapContext = (req, prev) => largestRun(Math.min(req, prev));      // 0.64: core.snap_context
+    // 0.64 (core.is_visible_length / nearest_visible / snap_visible): 17k + 5 for clip 1 and a new scene, a multiple
+    // of 17 for a clip that continues the previous one (generated with its context before it)
+    const isVisible = (f, continues) => isInt(f) && (continues ? f >= 17 && f % 17 === 0 : isRun(f));
+    const nearestVisible = (f, continues) => { if (!continues) return nearestRuns(f); const low = Math.max(17, Math.floor(f / 17) * 17); return [low, low + 17]; };
+    const snapVisible = (f, continues) => { const [lo, hi] = nearestVisible(f, continues); return Math.abs(f - lo) <= Math.abs(hi - f) ? lo : hi; };
     const isAvBoundary = (f) => (f * 40) % FPS === 0;
     const avContextValues = () => { const out = []; for (let n = 5; n <= 243; n += 17) if (isAvBoundary(n)) out.push(n); return out; };
     const mode = (plan) => (plan && MODES.includes(plan.mode) ? plan.mode : "music_video");
@@ -166,37 +171,39 @@ const H3 = (() => {
         const row = timeline(plan)[index - 1];
         return row && row.end <= ev.frames ? [ev.start_frame + row.raw_start, row.frames] : null;
     }
-    // Clips that cover an edited segment of `segFrames` frames: a new scene at each cut of the video (frames from the
-    // start of the segment, put on the 17k + 5 grid where clips can end), a shot longer than a clip split in equal
-    // parts that continue each other. Every clip lasts at most maxFrames (and 2 s at least). [{frames, continue}]
+    // Clips that cover an edited segment of `segFrames` frames: a new scene at each cut of the video (cuts: frames from
+    // the start of the segment), a shot longer than a clip split in parts that continue each other. 0.64: visible
+    // lengths: a new scene 17k + 5, a part that continues a multiple of 17 (generated with `context` before it); every
+    // clip is generated with maxFrames at most and 2 s at least. Never past the end of the segment. [{frames, continue}]
     function editCuts(segFrames, cuts, context, maxFrames) {
-        const grid = (x) => 5 + 17 * Math.round((x - 5) / 17);
-        const end = largestRun(segFrames);
         const MIN_FIRST = 56, MIN_SECTION = 34;
-        if (end < MIN_FIRST) return [];
-        const bounds = [0];
+        const end = segFrames;
+        if (largestRun(end) < MIN_FIRST) return [];
+        const marks = [];
+        let last = 0;
         for (const c of [...cuts].sort((a, b) => a - b)) {
-            const b = grid(c);
-            const last = bounds[bounds.length - 1];
-            if (b < (last === 0 ? MIN_FIRST : last + MIN_SECTION) || b > end - MIN_SECTION) continue;
-            bounds.push(b);
+            if (c < (last === 0 ? MIN_FIRST : last + MIN_SECTION) || c > end - MIN_SECTION) continue;
+            marks.push(c); last = c;
         }
-        bounds.push(end);
+        marks.push(end);
         const out = [];
-        for (let i = 0; i + 1 < bounds.length; i++) {
-            const a = bounds[i], b = bounds[i + 1];
+        let pos = 0;
+        for (const mark of marks) {
+            const room = end - pos;
             for (let parts = 1; parts < 400; parts++) {
-                const marks = [a];
-                for (let j = 1; j < parts; j++) marks.push(grid(a + (b - a) * j / parts));
-                marks.push(b);
-                const clips = [];
-                let ok = true;
-                for (let j = 0; j + 1 < marks.length; j++) {
-                    const frames = marks[j] === 0 ? marks[j + 1] : marks[j + 1] - marks[j] + context;
-                    if (marks[j + 1] <= marks[j] || frames > maxFrames || frames < EDIT_MIN_FRAMES || frames <= context) { ok = false; break; }
-                    clips.push({ frames, continue: j > 0 });
-                }
-                if (ok) { out.push(...clips); break; }
+                const want = Math.min(mark - pos, room);
+                const each = want / parts;
+                const nearestRun = (f) => { const [lo, hi] = nearestRuns(f); return Math.abs(f - lo) <= Math.abs(hi - f) ? lo : hi; };
+                let first = Math.max(5, nearestRun(each)), next = Math.max(17, Math.round(each / 17) * 17);
+                let total = first + (parts - 1) * next;
+                while (total > room && parts > 1 && next > 17) { next -= 17; total = first + (parts - 1) * next; }
+                while (total > room && first > 5) { first -= 17; total = first + (parts - 1) * next; }
+                if (total > room || first < EDIT_MIN_FRAMES) { if (parts === 1 && out.length) return out; break; }
+                if (first > maxFrames || (parts > 1 && (next + context > maxFrames || next + context < EDIT_MIN_FRAMES))) continue;
+                out.push({ frames: first, continue: false });
+                for (let k = 1; k < parts; k++) out.push({ frames: next, continue: true });
+                pos += total;
+                break;
             }
         }
         return out;
@@ -235,20 +242,20 @@ const H3 = (() => {
         return isRun(c) ? c : DEFAULT_CONTEXT;
     }
 
-    // Per-clip timing. Only meaningful when every frames value is legal.
+    // Per-clip timing (core.normalize + core.timeline). Only meaningful when every frames value is legal. 0.64: the
+    // plan's frames are visible; a clip that continues is generated with its context before it (frames: generated,
+    // shown: visible), a new scene as it is, right after the clip before it.
     function timeline(plan) {
         const rows = [];
         let prev = startRow(plan);   // the start video segment acts as the clip before clip 1
         const ctx = contextOf(plan);
         (plan.clips || []).forEach((clip, i) => {
-            const frames = clip.frames;
-            let context = 0, rawStart = 0;
-            if (prev) {
-                context = snapContext(ctx, prev.frames, frames);
-                rawStart = prev.end - context;
-            }
+            const shown = clip.frames;
+            const context = prev && clip.continue ? snapContext(ctx, prev.frames) : 0;
+            const frames = shown + context;
+            const rawStart = prev ? prev.end - context : 0;
             const row = {
-                index: i + 1, name: clip.name || `clip_${String(i + 1).padStart(3, "0")}`, frames,
+                index: i + 1, name: clip.name || `clip_${String(i + 1).padStart(3, "0")}`, frames, shown,
                 continue: !!clip.continue, context, raw_start: rawStart, visible: rawStart + context, end: rawStart + frames,
             };
             rows.push(row);
@@ -258,9 +265,9 @@ const H3 = (() => {
     }
 
     function framesLegal(plan) {
-        const ctx = contextOf(plan);
+        const sv = startVideo(plan);
         return Array.isArray(plan.clips) && plan.clips.length > 0 &&
-            plan.clips.every((c) => c && isRun(c.frames) && c.frames > ctx && c.frames <= HARD_MAX_FRAMES);
+            plan.clips.every((c, i) => c && isVisible(c.frames, !!c.continue && (i > 0 || !!sv)) && c.frames <= HARD_MAX_FRAMES);
     }
 
     function checkFiles(files, err, n) {
@@ -344,7 +351,7 @@ const H3 = (() => {
             if (!PLAN_KEYS.has(key) && !key.startsWith("_")) warn(_t("check.unknown_key_ignored", { key }));
         }
         const version = plan.version;
-        if (version !== PLAN_VERSION) err(_t("check.version_must_be_7"));
+        if (version !== PLAN_VERSION) err(_t("check.version_must_be_8"));
         if ("mode" in plan && !MODES.includes(plan.mode)) err(_t("check.mode_must_be_music_video_or", { v0: JSON.stringify(plan.mode) }));
         const free = mode(plan) === "free";
         if (typeof plan.project !== "string" || !NAME_RE.test(plan.project)) err(_t("check.project_a_short_name_made_of"));
@@ -361,8 +368,6 @@ const H3 = (() => {
             err(_t("check.in_free_mode_context_frames_must", { v0: avContextValues().join(", "), context }));
             context = DEFAULT_CONTEXT;
         }
-        const crossfade = plan.crossfade_frames ?? 0;
-        if (!isInt(crossfade) || crossfade < 0 || crossfade > context) err(_t("check.crossfade_frames_an_integer_from_0", { context }));
         if ("audio_feather_ticks" in plan) {
             if (!free) warn(_t("check.audio_feather_ticks_is_only_used"));
             const f = plan.audio_feather_ticks;
@@ -442,22 +447,22 @@ const H3 = (() => {
             else if (names.has(name)) err(_t("check.name_already_used", { name }), n);
             names.add(name);
 
-            const frames = clip.frames;
-            if (!isRun(frames)) {
-                framesOk = false;
-                if (isInt(frames) && frames > 0) {
-                    const [lo, hi] = nearestRuns(frames);
-                    err(_t("check.frames_must_be_17k_5_found", { frames, lo, hi }), n);
-                } else err(_t("check.frames_must_be_an_integer_of", { v0: JSON.stringify(frames) }), n);
-            } else {
-                if (frames <= context) { err(_t("check.frames_must_be_more_than_context", { frames, context }), n); framesOk = false; }
-                if (frames > HARD_MAX_FRAMES) err(_t("check.frames_is_far_too_large", { frames }), n);
-                else if (frames > SOFT_MAX_FRAMES) warn(_t("check.frames_s_more_than_frames_slow", { frames, v1: (frames / FPS).toFixed(1), SOFT_MAX_FRAMES }), n);
-            }
-
             const cont = clip.continue ?? false;
             if (typeof cont !== "boolean") err(_t("check.continue_must_be_true_or_false"), n);
             else if (cont && n === 1 && (sv === undefined || sv === null)) err(_t("check.clip_1_cannot_be_a_continuation"));
+
+            const frames = clip.frames;
+            const continues = cont === true && (n > 1 || (sv !== undefined && sv !== null));
+            if (!isVisible(frames, continues)) {
+                framesOk = false;
+                if (isInt(frames) && frames > 0) {
+                    const [lo, hi] = nearestVisible(frames, continues);
+                    err(_t(continues ? "check.frames_must_be_17k_continue" : "check.frames_must_be_17k_5_found", { frames, lo, hi }), n);
+                } else err(_t(continues ? "check.frames_must_be_an_integer_17k" : "check.frames_must_be_an_integer_of", { v0: JSON.stringify(frames) }), n);
+            } else {
+                if (frames > HARD_MAX_FRAMES) err(_t("check.frames_is_far_too_large", { frames }), n);
+                else if (frames + (continues ? context : 0) > SOFT_MAX_FRAMES) warn(_t("check.frames_s_more_than_frames_slow", { frames, v1: (frames / FPS).toFixed(1), SOFT_MAX_FRAMES }), n);
+            }
 
             checkClip(plan, clip, n, filesMap, subjectsMap, free, err, warn);
 
@@ -477,8 +482,8 @@ const H3 = (() => {
                 if (!squash(said).includes(squash(line.text))) warn(_t("check.this_text_is_not_in_the", { where }), n);
                 if ("language" in line && typeof line.language !== "string") err(_t("check.language_must_be_a_text_for", { where }), n);
             });
-            if (words && isRun(frames) && frames > context) {
-                const speaking = (frames - (n > 1 ? context : 0)) / FPS;
+            if (words && isInt(frames) && frames > 0) {
+                const speaking = frames / FPS;
                 const rate = words / speaking;
                 if (rate > MAX_WORDS_PER_SECOND) warn(_t("check.words_in_s_of_new_picture", { words, v1: speaking.toFixed(1), v2: rate.toFixed(1) }), n);
             }
@@ -517,8 +522,6 @@ const H3 = (() => {
 
     const CONTINUE_SENTENCE = "The incoming performer motion, camera trajectory, body momentum, facial state, lighting, environment and object state continue uninterrupted from the protected video context.";
     const FREE_CONTINUE_SUFFIX = " The protected sound continues too; nothing in that context is repeated.";
-    const HIDDEN_LEADIN_FREE = "Hidden lead-in for the first 1.6 seconds: the scene is already fully established, nobody speaks.";
-    const HIDDEN_LEADIN_MUSIC = "The first second and a half of this clip is a lead-in that overlaps the end of the previous song phrase; the scene is already fully established from the first frame.";
 
     // the branch of a take (record.studio.branch)
     function takeBranch(r, def) { return (r.studio && r.studio.branch) || def || null; }
@@ -530,8 +533,8 @@ const H3 = (() => {
 
     return {
         FPS, MAX_CLIPS, SOFT_MAX_FRAMES, DEFAULT_CONTEXT, DEFAULT_FEATHER, SECTIONS, NAME_RE, MODES,
-        CONTINUE_SENTENCE, FREE_CONTINUE_SUFFIX, HIDDEN_LEADIN_FREE, HIDDEN_LEADIN_MUSIC,
-        isRun, largestRun, isAvBoundary, avContextValues, mode, timeline, framesLegal, validate,
+        CONTINUE_SENTENCE, FREE_CONTINUE_SUFFIX,
+        isRun, largestRun, isVisible, nearestVisible, snapVisible, snapContext, isAvBoundary, avContextValues, mode, timeline, framesLegal, validate,
         PLAN_VERSION, startVideo, startRow, fitSegment, finalStart, songOffset, pyRound, editVideo, editSlice, editCuts, EDIT_MAX_FRAMES, editClipCount,
         contextOf, squash, mentions, mentionRe, definitions, clipSubjects, clipFiles, speakersOf, instructionOf,
         FILE_KINDS, SUBJECT_KINDS, KEEPS, VOICE_KEEPS, VOICE_USES, TEXT_KEYS, SUBJECT_NAME_RE, MAX_REFS, MAX_VOICES, MAX_REF_FILES,

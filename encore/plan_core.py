@@ -10,8 +10,8 @@ import json
 import re
 
 FPS = 24
-PLAN_VERSION = 7
-ACCEPTED_VERSIONS = (7,)   # no older format: a plan without subjects must be rewritten
+PLAN_VERSION = 8
+ACCEPTED_VERSIONS = (8,)   # 0.64: 'frames' is the visible length; a v7 plan is converted (upgrade)
 MODES = ("music_video", "free")
 MAX_CLIPS = 64          # limit of the final assembler node
 MAX_REFS = 9            # MiniMax H3 accepts at most 9 reference images
@@ -34,7 +34,7 @@ _PROMPT_SECTIONS = (
 )
 _PLAN_KEYS = {
     "version", "project", "mode", "files", "subjects", "width", "height", "context_frames",
-    "crossfade_frames", "audio_feather_ticks", "seed", "ref_image_size", "song", "clips", "notes", "start_video",
+    "audio_feather_ticks", "seed", "ref_image_size", "song", "clips", "notes", "start_video",
     "edit_video",
 }
 FILE_KINDS = ("image", "voice", "video")
@@ -76,9 +76,6 @@ SHOT_RE = re.compile(r"\[Shot (\d+)\]")
 CONTINUE_SENTENCE = ("The incoming performer motion, camera trajectory, body momentum, facial state, lighting, environment "
                      "and object state continue uninterrupted from the protected video context.")
 FREE_CONTINUE_SUFFIX = " The protected sound continues too; nothing in that context is repeated."
-HIDDEN_LEADIN_FREE = "Hidden lead-in for the first 1.6 seconds: the scene is already fully established, nobody speaks."
-HIDDEN_LEADIN_MUSIC = ("The first second and a half of this clip is a lead-in that overlaps the end of the previous song "
-                       "phrase; the scene is already fully established from the first frame.")
 
 
 class PlanError(ValueError):
@@ -111,9 +108,33 @@ def pixel_frames(latent_steps: int) -> int:
     return sum(pattern[k % 5] for k in range(int(latent_steps)))
 
 
-def snap_context(requested: int, previous_frames: int, frames: int) -> int:
-    """Overlap really used between two clips (same rule as the assembler)."""
-    return largest_h3_run(min(int(requested), int(previous_frames), int(frames) - 1))
+def snap_context(requested: int, previous_frames: int) -> int:
+    """0.64: overlap of a clip that continues the previous one (generated frames ``previous_frames``): the
+    requested context, shortened to what the previous clip has. A new scene has none."""
+    return largest_h3_run(min(int(requested), int(previous_frames)))
+
+
+def is_visible_length(frames, continues: bool) -> bool:
+    """0.64: legal visible length of a clip: 17k + 5 for clip 1 and a new scene (generated as it is), a multiple
+    of 17 for a clip that continues the previous one (generated with its context, 17j + 5, before it)."""
+    if not isinstance(frames, int) or isinstance(frames, bool):
+        return False
+    return frames >= 17 and frames % 17 == 0 if continues else is_h3_run(frames)
+
+
+def nearest_visible(frames: int, continues: bool):
+    """The two legal visible lengths around ``frames``."""
+    frames = int(frames)
+    if continues:
+        low = max(17, frames // 17 * 17)
+        return low, low + 17
+    return nearest_h3_runs(frames)
+
+
+def snap_visible(frames: int, continues: bool) -> int:
+    """The nearest legal visible length."""
+    low, high = nearest_visible(frames, continues)
+    return low if abs(frames - low) <= abs(high - frames) else high
 
 
 def is_av_boundary(frames: int) -> bool:
@@ -126,12 +147,37 @@ def av_context_values(limit: int = 243):
     return [n for n in range(5, limit + 1, 17) if is_av_boundary(n)]
 
 
-def cut_grid_seconds(count: int = 200):
-    """Times at which a clip can end when clip 1 starts at 0: (5 + 17n) / 24."""
-    return [(5 + 17 * n) / FPS for n in range(count)]
-
-
 # --------------------------------------------------------------------------- loading
+def upgrade(plan):
+    """0.64: a version 7 plan (its 'frames' counted the overlap with the clip before) as a version 8 plan (visible
+    frames): a clip that continues loses its context, a new scene keeps its length (it had a hidden lead-in, now
+    gone); 'crossfade_frames' is dropped. Anything else is returned as it is."""
+    if not isinstance(plan, dict) or plan.get("version") != 7 or not isinstance(plan.get("clips"), list):
+        return plan
+    out = json.loads(json.dumps(plan))
+    out["version"] = PLAN_VERSION
+    out.pop("crossfade_frames", None)
+    requested = out.get("context_frames", DEFAULT_CONTEXT)
+    requested = requested if _is_int(requested) else DEFAULT_CONTEXT
+    previous = None
+    spec = out.get("start_video")
+    if isinstance(spec, dict) and isinstance(spec.get("end"), (int, float)):
+        try:
+            previous = start_video_frames(spec)
+        except (TypeError, ValueError):
+            previous = None
+    for clip in out["clips"]:
+        if not isinstance(clip, dict) or not _is_int(clip.get("frames")):
+            previous = None
+            continue
+        frames = clip["frames"]
+        if clip.get("continue") and previous:
+            context = largest_h3_run(min(requested, previous, frames - 1))
+            clip["frames"] = frames - context
+        previous = frames
+    return out
+
+
 def parse_plan(text):
     """Parse JSON text (or accept an already parsed dict) and validate it."""
     if isinstance(text, (bytes, bytearray)):
@@ -143,6 +189,7 @@ def parse_plan(text):
             raise PlanError([f"not valid JSON: {exc}"]) from exc
     else:
         plan = text
+    plan = upgrade(plan)
     errors, _warnings = validate(plan)
     if errors:
         raise PlanError(errors)
@@ -197,9 +244,6 @@ def validate(plan, song_duration: float | None = None):
             f"(got {context}): the copied picture and sound must end on the same instant; use 39"
         )
         context = DEFAULT_CONTEXT
-    crossfade = plan.get("crossfade_frames", 0)
-    if not _is_int(crossfade) or not 0 <= crossfade <= context:
-        errors.append(f"'crossfade_frames' must be an integer from 0 to context_frames (got {crossfade!r})")
     if "audio_feather_ticks" in plan:
         feather = plan["audio_feather_ticks"]
         if not free:
@@ -263,28 +307,28 @@ def validate(plan, song_duration: float | None = None):
             errors.append(f"{label}: duplicate name '{name}'")
         names.add(name)
 
-        frames = clip.get("frames")
-        if not is_h3_run(frames):
-            frames_ok = False
-            if _is_int(frames) and frames > 0:
-                low, high = nearest_h3_runs(frames)
-                errors.append(f"{label}: 'frames' must be 17k + 5 (got {frames}; nearest legal values {low} and {high})")
-            else:
-                errors.append(f"{label}: 'frames' must be an integer of the form 17k + 5 (got {frames!r})")
-        else:
-            if frames <= context:
-                errors.append(f"{label}: 'frames' ({frames}) must be greater than context_frames ({context})")
-                frames_ok = False
-            if frames > HARD_MAX_FRAMES:
-                errors.append(f"{label}: 'frames' ({frames}) is unreasonably long")
-            elif frames > SOFT_MAX_FRAMES:
-                warnings.append(f"{label}: {frames} frames ({frames / FPS:.1f} s) is longer than {SOFT_MAX_FRAMES} frames; generation will be slow")
-
         cont = clip.get("continue", False)
         if not isinstance(cont, bool):
             errors.append(f"{label}: 'continue' must be true or false")
         elif cont and index == 1 and start_video is None:
             errors.append("clip 1: 'continue' must be false, there is no previous clip (or set 'start_video')")
+
+        frames = clip.get("frames")
+        continues = cont is True and (index > 1 or start_video is not None)
+        if not is_visible_length(frames, continues):
+            frames_ok = False
+            rule = "a multiple of 17 (it continues the previous clip)" if continues else "17k + 5"
+            if _is_int(frames) and frames > 0:
+                low, high = nearest_visible(frames, continues)
+                errors.append(f"{label}: 'frames' (visible length) must be {rule} (got {frames}; nearest legal values {low} and {high})")
+            else:
+                errors.append(f"{label}: 'frames' (visible length) must be an integer, {rule} (got {frames!r})")
+        else:
+            if frames > HARD_MAX_FRAMES:
+                errors.append(f"{label}: 'frames' ({frames}) is unreasonably long")
+            elif frames + (context if continues else 0) > SOFT_MAX_FRAMES:
+                warnings.append(f"{label}: {frames} visible frames ({frames / FPS:.1f} s){' plus the context' if continues else ''} "
+                                f"is longer than {SOFT_MAX_FRAMES} frames; generation will be slow")
 
         _check_clip_fields(clip, label, files_map, subjects_map, errors, warnings)
         lyrics = clip.get("lyrics", "")
@@ -317,8 +361,8 @@ def validate(plan, song_duration: float | None = None):
                 warnings.append(f"{where}: this text is not found in the prompt; H3 only says what the prompt contains")
             if "language" in line and not isinstance(line["language"], str):
                 errors.append(f"{where}: 'language' must be a string such as 'French'")
-        if words and _is_int(frames) and is_h3_run(frames) and frames > context:
-            speaking = (frames - (context if index > 1 else 0)) / FPS
+        if words and _is_int(frames) and frames > 0:
+            speaking = frames / FPS
             rate = words / speaking
             if rate > MAX_WORDS_PER_SECOND:
                 warnings.append(
@@ -643,7 +687,6 @@ def normalize(plan):
         "width": int(plan["width"]) if plan.get("width") is not None else None,
         "height": int(plan["height"]) if plan.get("height") is not None else None,
         "context_frames": int(plan.get("context_frames", DEFAULT_CONTEXT)),
-        "crossfade_frames": int(plan.get("crossfade_frames", 0)),
         "audio_feather_ticks": int(plan.get("audio_feather_ticks", DEFAULT_FEATHER)),
         "ref_image_size": plan.get("ref_image_size", "match"),
         "song": dict(plan.get("song", {})),
@@ -675,14 +718,23 @@ def normalize(plan):
             "song": spec.get("song", "with_video"),
         }
     base_seed = plan.get("seed")
+    previous = out["start_video"]["frames"] if out["start_video"] else None
     for index, clip in enumerate(plan["clips"], start=1):
         seed = clip.get("seed")
         if seed is None:
             seed = (int(base_seed) + index) if base_seed is not None else stable_seed(plan["project"], index)
+        # 0.64: 'frames' of the plan is the visible length; a clip that continues the previous one is generated
+        # with its context before it (the end of that clip), a new scene as it is
+        visible = int(clip["frames"])
+        continues = bool(clip.get("continue", False)) and previous is not None
+        context = snap_context(out["context_frames"], previous) if continues else 0
+        previous = visible + context
         out["clips"].append({
             "index": index,
             "name": clip.get("name", f"clip_{index:03d}"),
-            "frames": int(clip["frames"]),
+            "frames": visible + context,              # generated
+            "visible_frames": visible,
+            "context": context,
             "continue": bool(clip.get("continue", False)),
             "seed": int(seed),
             "lyrics": clip.get("lyrics", ""),
@@ -704,6 +756,17 @@ def _seconds_text(seconds: float) -> str:
 def _shot_start(body: str) -> float:
     match = re.match(r"\s*At (\d+):(\d+(?:\.\d+)?)", body)
     return int(match.group(1)) * 60 + float(match.group(2)) if match else 0.0
+
+
+TIME_RE = re.compile(r"\b([Aa]t) (\d{1,2}):(\d{2}(?:\.\d+)?)")
+
+
+def shift_times(text: str, seconds: float) -> str:
+    """0.64: the times of a clip's texts (« At MM:SS.mmm ») count from its first visible frame; H3 counts from the
+    first generated one, the context of a clip that continues included: they are moved by ``seconds``."""
+    if not seconds:
+        return text
+    return TIME_RE.sub(lambda m: f"{m.group(1)} {_seconds_text(int(m.group(2)) * 60 + float(m.group(3)) + seconds)}", str(text or ""))
 
 
 def split_shots(text: str):
@@ -856,6 +919,10 @@ def compose_clip(plan, raw, index):
     ids = {}                     # speakers: S1, S2… in the order they first speak (the shots, then the summary)
     dialogue = raw.get("dialogue") or []
     marked = {k: mark_speakers(raw.get(k) or "", number, dialogue, ids) for k in ("description", "summary")}
+    lead = 0.0
+    if continues and index - 1 < len(plan.get("clips") or []):
+        lead = int(plan["clips"][index - 1].get("context", 0)) / FPS
+    marked["description"] = shift_times(marked["description"], lead)
 
     def mention(text):
         return mention_text(text, number, ids)
@@ -867,7 +934,8 @@ def compose_clip(plan, raw, index):
                 pictures.append(pic["file"])
     anchors = raw.get("anchors") or {}
     first, last = anchors.get("first"), anchors.get("last")
-    keyframes = sorted((k for k in anchors.get("keyframes") or [] if isinstance(k, dict)), key=lambda k: k.get("at", 0))
+    keyframes = sorted(({**k, "at": (float(k["at"]) if isinstance(k.get("at"), (int, float)) else 0.0) + lead} for k in anchors.get("keyframes") or [] if isinstance(k, dict)),
+                       key=lambda k: k.get("at", 0))
     if first and continues:
         errors.append("a clip that continues the previous one cannot have a first-frame anchor: its first frames "
                       "are those of the previous clip")
@@ -909,8 +977,6 @@ def compose_clip(plan, raw, index):
     opening = ""
     if continues:
         opening = CONTINUE_SENTENCE + (FREE_CONTINUE_SUFFIX if free else "")
-    elif index > 1 or plan.get("start_video") is not None:
-        opening = HIDDEN_LEADIN_FREE if free else HIDDEN_LEADIN_MUSIC
     head = " ".join(x for x in (opening, f"The shot begins from {{picture:{first}}}." if first else "") if x)
     if head:
         shots[0] = (head + " " + shots[0]).strip()
@@ -1111,11 +1177,8 @@ def timeline(plan):
     previous = start_row(plan)   # the start video segment acts as the clip before clip 1
     for clip in plan["clips"]:
         frames = clip["frames"]
-        if previous is None:
-            context, raw_start = 0, 0
-        else:
-            context = snap_context(plan["context_frames"], previous["frames"], frames)
-            raw_start = previous["end"] - context
+        context = int(clip.get("context", 0))    # 0.64: set by normalize (0 for a new scene: no lead-in)
+        raw_start = 0 if previous is None else previous["end"] - context
         row = {
             "index": clip["index"],
             "name": clip["name"],
@@ -1146,7 +1209,7 @@ def final_start(plan) -> int:
     """First timeline frame of the assembled video.
 
     With a start video kept out of the assembly, the video starts where clip 1 starts: its first
-    frames are the regenerated end of the segment (or the lead-in of a new scene).
+    frames are the regenerated end of the segment (a clip 1 that continues it).
     """
     spec = plan.get("start_video")
     if not spec or spec["in_assembly"]:
@@ -1208,7 +1271,7 @@ def format_timeline(plan) -> str:
     lines = [
         f"project {plan['project']} - {plan.get('mode', 'music_video')} mode - {len(plan['clips'])} clips - "
         f"{'%dx%d' % (plan['width'], plan['height']) if plan['width'] else 'size set in the workflow'} - "
-        f"context {plan['context_frames']} frames - crossfade {plan['crossfade_frames']} frames",
+        f"context {plan['context_frames']} frames",
         "clip  name                      frames  raw start  visible     end     shown  type      refs",
     ]
     spec = plan.get("start_video")

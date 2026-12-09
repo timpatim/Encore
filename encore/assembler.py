@@ -1,12 +1,12 @@
 """The final video made by Encore itself with ffmpeg, from the takes' previews (no new decoding of the latents,
 no wait in ComfyUI's queue). It follows the plugin's assembly (H3 Plan - Assemble Final Video):
 
-- picture: each clip after the first loses its first frames (the overlap with the clip before it: a copy of its end
-  for a « continue » clip, a hidden lead-in for a new scene), or they are blended over ``crossfade_frames``;
+- picture: a « continue » clip loses its first frames (its context: a copy of the end of the clip before it); a new
+  scene starts right after the clip before it (0.64: no lead-in, nothing cut);
   a start video « in the assembly » comes first, cut from its file and fitted to the size of the clips;
 - sound: music video, the song on the timeline (the start video's own sound under it with « after the video »);
   free mode, the sound of each take joined like the picture (a « continue » clip keeps its own version of the
-  overlap, a new scene keeps the previous clip's sound under its lead-in); an edited video with its original sound
+  overlap); an edited video with its original sound
   keeps that sound over the edited part.
 
 Every take needs its preview, and ffmpeg (0.50: the plugin's assembly is not used any more).
@@ -108,7 +108,6 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
     first_frame = plan_core.final_start(plan) if first == 1 else rows[0]["visible"]
     end_frame = rows[-1]["end"]
     total = end_frame - first_frame
-    crossfade = int(plan.get("crossfade_frames") or 0)
     report = [f"assembled clips {first} to {count} of {len(plan['clips'])} with ffmpeg, from the takes' previews; takes: "
               + ", ".join(f"{i}={job['takes'][str(i)]}" for i in range(first, count + 1))]
 
@@ -127,12 +126,10 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
         pieces.append((len(inputs) - 1, skip, row["frames"], False))
     # 0.62.1: the faces blended at the cuts between clips that follow on (piece k: its first frames blended)
     offset = 1 if start_spec else 0
-    blend = {} if crossfade else _faces_blends(project, job, rows, pieces, offset, faces_blend())
+    blend = _faces_blends(project, job, rows, pieces, offset, faces_blend())
     fit_size = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
     graph, labels = [], []
     for k, (inp, a, b, fit) in enumerate(pieces):
-        if k and crossfade and a >= crossfade:
-            a -= crossfade                      # shown earlier, blended with the end of the piece before
         head = f"fps={FPS}," if fit else ""
         cut = blend.get(k + 1, (0,))[0]
         graph.append(f"[{inp}:v]{head}{fit_size},"
@@ -164,23 +161,8 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
             labels.append((f"t{k}", n))
     if blend:
         report.append("faces blended over " + ", ".join(f"{n} frames before clip {rows[k - offset]['index']}" for k, (n, _m) in sorted(blend.items())))
-    if crossfade:
-        current, length = labels[0]
-        for k, (label, frames) in enumerate(labels[1:], start=1):
-            blended = pieces[k][1] >= crossfade
-            if blended:
-                graph.append(f"[{current}][{label}]xfade=transition=fade:duration={crossfade / FPS:.6f}:"
-                             f"offset={(length - crossfade) / FPS:.6f}[x{k}]")
-                length += frames - crossfade
-            else:
-                graph.append(f"[{current}][{label}]concat=n=2:v=1:a=0[x{k}]")
-                length += frames
-            current = f"x{k}"
-        video_out = current
-        report.append(f"crossfades of {crossfade} frames")
-    else:
-        graph.append("".join(f"[{label}]" for label, _n in labels) + f"concat=n={len(labels)}:v=1:a=0[vout]")
-        video_out = "vout"
+    graph.append("".join(f"[{label}]" for label, _n in labels) + f"concat=n={len(labels)}:v=1:a=0[vout]")
+    video_out = "vout"
 
     # ---- sound, at RATE, over the timeline from first_frame
     if plan["mode"] == "free":
@@ -195,11 +177,7 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
             own = _fit(_pcm(ffmpeg, mp4), end - begin)
             if row["index"] == 1 and start_sound is not None:
                 _put(buffer, 0, start_sound)
-            if row["context"] and not row["continue"]:
-                skip = _at(row["visible"]) - begin
-                _put(buffer, begin + skip, own[2 * skip:])
-            else:
-                _put(buffer, begin, own)
+            _put(buffer, begin, own)
         sound = buffer[2 * _at(first_frame):]
         edit = plan.get("edit_video")
         if edit and spec.get("edit_video"):

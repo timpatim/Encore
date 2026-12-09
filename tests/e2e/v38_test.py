@@ -86,7 +86,7 @@ try:
                 await page.wait_for_timeout(200)
             plan = await page.evaluate("H3Editor.state.plan")
             check("cut on the shots of 0-21 s: 3 clips that keep <Video 1>",
-                  [[c["frames"], c["continue"]] for c in plan["clips"]] == [[209, False], [192, False], [175, True]]
+                  [[c["frames"], c["continue"]] for c in plan["clips"]] == [[209, False], [141, False], [153, True]]
                   and all("<Video 1>" in c["description"] for c in plan["clips"]), [[c["frames"], c["continue"]] for c in plan["clips"]])
             check("0.53.2: their shots no longer ask to copy <Video 1> frame by frame",
                   all(c["description"] == "[Shot 1] Everything the edit does not change stays as in <Video 1>." for c in plan["clips"]), plan["clips"][0]["description"])
@@ -131,7 +131,7 @@ try:
             await page.locator(".tk-box-head button", has_text="Close").last.click()
             await page.screenshot(path="v38_plan.png")
             saved = call(S, P + "/plan", await page.evaluate("H3Editor.state.plan"), "PUT")
-            check("plan saved (version 7) without error", saved.get("plan", {}).get("version") == 7 and not saved["validation"]["errors"], saved.get("validation"))
+            check("plan saved (version 8) without error", saved.get("plan", {}).get("version") == 8 and not saved["validation"]["errors"], saved.get("validation"))
             check("a clip after the segment has no common instruction", await page.evaluate(
                 "() => { const items = document.querySelectorAll('#list .clipitem:not(.instr)'); items[items.length - 1].click(); return true; }")
                 and (await page.wait_for_timeout(500) or await page.locator("#editor .sx-edit-instr").count() == 0))

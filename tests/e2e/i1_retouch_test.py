@@ -57,7 +57,7 @@ try:
     call(S, P + "/branches/b1", {"width": 1024, "height": 576}, "PUT")
     base = call(S, P)["plan"]; base["files"]["source"] = {"kind": "video"}
     call(S, P + "/start-video", {"file": "refs/videos/source.mp4"}, "PUT")
-    plan1 = cut(base, 0, 21.0, [(209, False), (192, False), (175, True)])
+    plan1 = cut(base, 0, 21.0, [(209, False), (192, False), (102, True)])
     r = call(S, P + "/plan", {"branch": "b1", "plan": plan1}, "PUT")
     check("an edited video, 3 clips (the 3rd continues the 2nd)", not r["validation"]["errors"], r["validation"])
     # a duplicate of the branch, cut again on another segment (9-28 s)
@@ -65,7 +65,7 @@ try:
     call(S, P + "/plan", {"branch": b2, "plan": cut(base, 9.0, 28.0, [(107, False), (175, False), (158, False)])}, "PUT")
     lines = call(S, P).get("lines") or {}
     check("0.53: the project gives each branch's clip lengths", [c["frames"] for c in lines.get(b2, [])] == [107, 175, 158]
-          and [c["frames"] for c in lines.get("b1", [])] == [209, 192, 175], lines)
+          and [c["frames"] for c in lines.get("b1", [])] == [209, 192, 102], lines)
 
     # ---- the API: the frames cut, exact, at the branch size, in a folder and a zip
     picks = [{"clip": 1, "kind": "first"}, {"clip": 1, "kind": "last"}, {"clip": 2, "kind": "key", "at": 4.625}, {"clip": 3, "kind": "last"}]
@@ -77,9 +77,10 @@ try:
           ex.get("folder", "").startswith("retouche/") and sorted(os.listdir(folder)) == sorted(names)
           and sorted(zipfile.ZipFile(os.path.join(PDIR, ex["zip"])).namelist()) == sorted(names), ex)
     check("…at the branch size", all(Image.open(os.path.join(folder, n)).size == (1024, 576) for n in names))
-    # the frames H3 gets: the slice of clip 2 starts at 209 - 39 = 170; its keyframe at 4.625 s is frame 170 + 111
+    # the frames H3 gets (0.64): clip 2, a new scene, starts at 209 (no lead-in); its keyframe at 4.625 s is frame 209 + 111;
+    # clip 3 continues it: generated from 401 - 39 = 362, 102 + 39 frames, its last frame 502
     want = {f["name"]: f["frame"] for f in ex["files"]}
-    check("…the frames of the file: 0, 208, 281 and 497", [want[n] for n in names] == [0, 208, 281, 497], want)
+    check("…the frames of the file: 0, 208, 320 and 502", [want[n] for n in names] == [0, 208, 320, 502], want)
     ffmpeg = shutil.which("ffmpeg")
     diffs = []
     for n in names:
@@ -109,8 +110,8 @@ try:
             # the slices of the duplicated branch, with its own lengths (b1 open)
             await takes_screen(page); await page.wait_for_timeout(5000)
             thumbs = sorted(os.path.basename(f) for f in glob.glob(PDIR + "/**/thumbs/**/*.mp4", recursive=True))
-            check("0.53: each branch's cells cut its own clips (b2: 216-323, 323-459, 459-578)",
-                  {"source.mp4_216_323.mp4", "source.mp4_323_459.mp4", "source.mp4_459_578.mp4", "source.mp4_0_209.mp4", "source.mp4_209_362.mp4"} <= set(thumbs), thumbs)
+            check("0.53: each branch's cells cut its own clips (b2: 216-323, 323-498, 498-656; 0.64: new scenes, no lead-in)",
+                  {"source.mp4_216_323.mp4", "source.mp4_323_498.mp4", "source.mp4_498_656.mp4", "source.mp4_0_209.mp4", "source.mp4_209_401.mp4"} <= set(thumbs), thumbs)
             # the window, from the common instruction entry
             await plan_screen(page)
             await page.locator(".clipitem.instr").click(); await page.wait_for_timeout(500)

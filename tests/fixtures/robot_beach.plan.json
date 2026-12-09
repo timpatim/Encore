@@ -1,5 +1,5 @@
 {
- "version": 7,
+ "version": 8,
  "project": "robot_beach",
  "mode": "music_video",
  "notes": "Example plan: a 20-second instrumental music video. Two images (robot, beach) and the song robot_beach_song.mp3, all in examples/.",
@@ -34,7 +34,6 @@
   }
  },
  "context_frames": 39,
- "crossfade_frames": 0,
  "song": {
   "file": "robot_beach_song.mp3",
   "duration_seconds": 20.0
@@ -51,7 +50,7 @@
   },
   {
    "name": "beach_dance",
-   "frames": 209,
+   "frames": 170,
    "continue": true,
    "summary": "Same unbroken shot: the beat drops and the robot dances on the sand in the sunset light.",
    "description": "The target video is a colourful stylized 3D animated short in the style of a family animated film, with soft toy-like materials, clean shapes and colours matching the references, gentle physically grounded camera movement, no on-screen text.\n[Shot 1] @robot puts its foot down on the first beat of the drums and breaks into a cheerful robot dance: side steps, arms swinging in rhythm, a little spin on the spot, its antenna bulb blinking on every beat. @robot never sings or speaks; its mouth light stays a steady thin line. The camera circles slowly around it at waist height, the sea and the palm tree passing behind. Sand flicks up around its feet. End mid-move, arms raised. Setting: @beach.",

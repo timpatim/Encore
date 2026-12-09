@@ -64,7 +64,7 @@ async def main():
         check("the panel offers a new clip 2", "nouveau clip" in (msg or "").lower() and await page.evaluate("H3Editor.state.plan.clips.length") == 2, msg)
         c1, c2 = await page.evaluate("[H3Editor.state.plan.clips[0], H3Editor.state.plan.clips[1]]")
         check("…a copy of clip 1 that continues it", c2["continue"] is True and c2["name"] == "clip_002" and c2.get("summary") == c1.get("summary")
-              and c2.get("dialogue") == c1.get("dialogue") and c2["frames"] == c1["frames"] and "defs" not in c2, c2.get("name"))
+              and c2.get("dialogue") == c1.get("dialogue") and c2["frames"] == c1["frames"] - 5 and "defs" not in c2, c2.get("name"))   # 0.64: 209 → 204 (17k)
         await launch_go(page); drain(); await page.wait_for_timeout(2500)
         sel = {c["index"]: c["selected"] for c in call(S, P + "/takes")["clips"]}
         check("clip 2 made after clip 1", bool(sel.get(2)), sel)

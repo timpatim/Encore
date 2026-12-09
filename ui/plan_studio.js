@@ -63,7 +63,61 @@
     // (keep: true) are not refused: their queue goes on.
     const projectOf = (path) => { const m = /^\/api\/projects\/([^/?]+)/.exec(String(path)); return m ? decodeURIComponent(m[1]) : null; };
     const otherProject = () => Object.assign(new Error(""), { code: "other_project", silent: true });
+    // 0.63.2: a command the user just gave (a click, or Enter) blocks the whole page until the server answers: nothing
+    // can be clicked, typed or changed meanwhile (no command sent twice, no value changed under it). Seen after 0.3 s
+    // (the page dimmed, a spinner, the button clicked marked), with « the server is working » and the time after 2 s.
+    // The saves made while typing (keep) and the reads (GET) do not block.
+    let lastAction = { t: 0, el: null };
+    // a command: a click on a button, a link, a box to tick; Enter in a one-line field (a dialog's « OK »). A click in
+    // a text field or Enter in a textarea is typing: what it sends afterwards (a preview, a save) does not block
+    for (const type of ["click", "keydown"]) {
+        document.addEventListener(type, (e) => {
+            const t = e.target && e.target.closest ? e.target : null;
+            if (!t) return;
+            let el = null;
+            if (type === "keydown") {
+                if (e.key !== "Enter" || t.tagName !== "INPUT" || /^(checkbox|radio|range|color|file)$/i.test(t.type)) return;
+                el = t;
+            } else {
+                el = t.closest("button, a, [role=button], input[type=checkbox], input[type=radio], .tk-card, .clipitem");
+                if (!el) return;
+            }
+            lastAction = { t: performance.now(), el };
+        }, true);
+    }
+    const busy = { count: 0, block: null, timers: [], el: null };
+    function busyStart() {
+        if (busy.count++) return;
+        const msg = document.createElement("div"); msg.className = "busy-msg";
+        const block = document.createElement("div"); block.className = "busy-block"; block.append(document.createElement("i"), msg);
+        for (const type of ["mousedown", "click", "dblclick", "wheel", "contextmenu"]) block.addEventListener(type, (e) => { e.preventDefault(); e.stopPropagation(); });
+        document.body.append(block);
+        busy.block = block;
+        busy.el = lastAction.el;
+        const start = performance.now();
+        busy.timers = [setTimeout(() => { block.classList.add("shown"); if (busy.el) busy.el.classList.add("busy-src"); }, 300),
+            setInterval(() => {
+                const secs = Math.floor((performance.now() - start) / 1000);
+                if (secs >= 2) { block.classList.add("slow"); msg.textContent = _t("studio.busy_server", { secs }); }
+            }, 250)];
+    }
+    function busyEnd() {
+        if (--busy.count > 0) return;
+        busy.count = 0;
+        for (const t of busy.timers) { clearTimeout(t); clearInterval(t); }
+        if (busy.el) busy.el.classList.remove("busy-src");
+        if (busy.block) busy.block.remove();
+        busy.block = busy.el = null;
+    }
+    document.addEventListener("keydown", (e) => { if (busy.count) { e.preventDefault(); e.stopPropagation(); } }, true);
     async function api(path, options = {}) {
+        const method = String(options.method || "GET").toUpperCase();
+        const blocking = !options.keep && method !== "GET" && method !== "HEAD" && performance.now() - lastAction.t < 1200;
+        if (!blocking) return apiCall(path, options);
+        busyStart();
+        try { return await apiCall(path, options); } finally { busyEnd(); }
+    }
+    async function apiCall(path, options = {}) {
         const owner = projectOf(path), shown = P.name;
         const { keep, ...fetchOptions } = options;
         const away = () => !keep && owner && shown === owner && P.name !== owner;
@@ -2116,6 +2170,9 @@
             vsrState: () => api(`${base()}/vsr`),
             vsrTake: (take, scale) => api(`${base()}/vsr`, { method: "POST", body: JSON.stringify({ take, scale }) }),
             vsrExport: (file, scale) => api(`${base()}/vsr`, { method: "POST", body: JSON.stringify({ export: file, scale }) }),
+            // 0.63: ↻ refaire en gardant la suite
+            retakeInfo: (take) => api(`${base()}/retake?take=${encodeURIComponent(take)}`),
+            retake: (take, copy) => api(`${base()}/retake`, { method: "POST", body: JSON.stringify({ take, copy }) }),
             facesState: () => api(`${base()}/faces`),
             facesTake: (take, faces) => api(`${base()}/faces`, { method: "POST", body: JSON.stringify({ take, faces }) }),
             facesDelete: (take) => api(`${base()}/faces?take=${encodeURIComponent(take)}`, { method: "DELETE" }),

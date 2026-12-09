@@ -52,7 +52,7 @@ try:
     for f in (fixture("fillette.png"), fixture("rue.png"), fixture("v20_beach.png")):
         call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
     plan = call(S, P + "/plan?branch=b1")["plan"]
-    check("the plan is a v7 plan", plan.get("version") == 7 and "fillette" in plan["subjects"] and "refs" not in plan, list(plan))
+    check("the plan is a v8 plan", plan.get("version") == 8 and "fillette" in plan["subjects"] and "refs" not in plan, list(plan))
 
     # ---- a first-frame anchor, a retention, a note: the composed prompt
     plan["files"]["start"] = {"kind": "image", "file": "refs/images/rue.png"}

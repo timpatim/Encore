@@ -1,5 +1,5 @@
 {
- "version": 7,
+ "version": 8,
  "project": "rue_test_v1",
  "mode": "free",
  "notes": "Free-mode test: POV of a father picking his daughter up from school. Tests voices on a 3-continuation chain and a new scene after a hard cut. No voice sample: H3 picks the voices.",
@@ -41,7 +41,6 @@
   }
  },
  "context_frames": 39,
- "crossfade_frames": 0,
  "clips": [
   {
    "name": "sortie_ecole",
@@ -66,7 +65,7 @@
   },
   {
    "name": "la_dictee",
-   "frames": 209,
+   "frames": 170,
    "continue": true,
    "dialogue": [
     {
@@ -87,7 +86,7 @@
   },
   {
    "name": "le_plan",
-   "frames": 209,
+   "frames": 170,
    "continue": true,
    "dialogue": [
     {
@@ -108,7 +107,7 @@
   },
   {
    "name": "s_il_te_plait",
-   "frames": 175,
+   "frames": 136,
    "continue": true,
    "dialogue": [
     {

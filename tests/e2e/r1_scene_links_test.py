@@ -45,7 +45,7 @@ try:
     for f in (fixture("fillette.png"), fixture("rue.png")):
         call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
     m = call(S, P + "/plan?branch=b1")
-    six = json.loads(json.dumps(m["plan"]["clips"][4])); six.update(name="la_suite", frames=107, **{"continue": True})
+    six = json.loads(json.dumps(m["plan"]["clips"][4])); six.update(name="la_suite", frames=102, **{"continue": True})
     m["plan"]["clips"].append(six)
     call(S, P + "/plan", {"branch": "b1", "plan": m["plan"]}, "PUT")
     # the line: 1 ↪ 2 ↪ 3 ↪ 4, 5 a new scene timed after 4, 6 ↪ 5

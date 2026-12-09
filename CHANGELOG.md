@@ -3,6 +3,83 @@
 Versions of Encore (called H3 Studio up to 0.16). Each version is delivered as `Encore_vX.Y.zip`.
 Since 0.50, Encore no longer needs the ComfyUI plugin ComfyUI-H3-ClipPlan (up to 0.49: 4.0 or newer).
 
+## 0.64.0
+
+- **Clip lengths are the visible lengths.** A clip's length, in the plan and in the editor, is what it adds to the
+  video. The overlap of a clip that continues the previous one (39 frames by default) is added and removed by Encore
+  alone: it shows nowhere any more (editor, timeline, take cells). Possible lengths: 17k + 5 frames for the first clip
+  and a new scene, a multiple of 17 for a clip that continues; ticking or unticking « continues » brings the length
+  to the nearest allowed value.
+- **No hidden lead-in any more.** A new scene (✂) starts right after the clip before it and shows from its first
+  frame: no more 1.6 s generated then thrown away, no « hidden lead-in » sentence in the prompt (H3 did not follow it:
+  the scene started at frame 0 and its beginning was cut).
+- **Times in the texts count from the visible start** (`[Shot 2] At 00:03.000`, keyframes, frames to retouch): for a
+  clip that continues, Encore adds the context to them when it composes the prompt.
+- **Crossfade removed** (the plan's « Crossfade at seams » setting): hard cuts everywhere. The blend of refined faces
+  at the seams stays.
+- **Plan format v8.** An imported v7 plan is converted: a clip that continues loses its context from its length, a new
+  scene keeps its own. **Projects made before 0.64 no longer open** (a message says so): make them again by importing
+  their plan.
+- The `h3-clip-plan` skill, the plan specification, its schema and the LLM system prompt follow format v8.
+
+## 0.63.5
+
+- **Fix: « the chain of takes is broken » after a deletion.** A new scene (✂) whose take before was deleted stays
+  alone: the selection and the tree already treated it so, but the chain check refused it when nothing chosen before
+  it took over. Launching a clip after it on the master line, or assembling from the end, then failed. It now starts
+  the chain. Its link to the deleted take is kept: with that take restored from the trash, the whole chain is back.
+
+## 0.63.4
+
+- **Faster with many branches and takes.** The server read every take file of the project from disk several times per
+  request (once per branch for the Takes screen): with 30 clips and 4 branches, a change took seconds. The takes now
+  stay in memory; on each request, Encore only lists the clip folders and reads again the files added or changed.
+  `plans.json` and `project.json` the same. A take added, moved or deleted by hand in the folder is seen at the next
+  request.
+
+## 0.63.3
+
+- **Clip labels per branch.** On the Takes screen, each branch has its own row of labels (number, clip name, ↪ or ✂,
+  the branch's take count, ≡) above its takes, from its master plan: two branches with different plans no longer
+  show the selection's names and cuts. The row pinned at the top of the screen is the visible branch's; it changes
+  when another branch's row goes under it (that row then hidden, so it does not show twice). The dashed cut lines
+  run only along their branch's height, at its own cuts. ≡ on a branch's label shows the clip of its plan.
+
+## 0.63.2
+
+- **A command running blocks the page.** When a click (or Enter) sends a command to the server — launch, delete,
+  save… —, the whole page is blocked until the answer: no click, no typing, no value can change, and the command
+  cannot leave twice. After 0.3 s the screen dims with a spinner (the button clicked outlined if still there); after
+  2 s, « The server is working on it… N s ». Reads and the saves made while typing do not block.
+
+## 0.63.1
+
+- **The plan coloured.** The clip's fields (summary, description, sound, music) and the H3 prompt tab colour their
+  text: the `@subjects` by kind (an unknown `@name` red and underlined), the speaker mark `(S)`, the lines `<d>…</d>`
+  on a light background (their `[Language]` dimmed), `[Shot N]` and the times (`At 00:03.600`), the words of the trade
+  (shot sizes, camera moves, « Instrumental », « No music at all », « The shot ends with »…), and in the H3 prompt its
+  `<Picture N>` / `<Audio N>` and section names. The fields stay real fields (@ completion, drops, caret): the
+  coloured text is drawn under them, the same. The ≡ plan window of a take colours its texts too.
+- **The clips of a subject.** Each subject of the plan's list says the clips it is used in (« In 4 clip(s): 2, 5,
+  7–9 »: its @mentions, the dialogue's speakers, the clip's subject settings); a number opens the clip, hovering lights
+  those clips in the list on the left. The same line in the subject's ✎ window.
+
+## 0.63.0
+
+- **Make again keeping what follows (↻⇥).** A take the next clip continues can be made again without losing what
+  follows it: a new take of the same clip, sister of the old one, with the clip's current plan and a new seed, **kept
+  at both ends**. Its start continues the same take as the old one; its end is the old one's end (the frames what
+  follows took as context, re-encoded and put back at their place by MultiRef's existing-video node); H3 makes the
+  middle only. The sound of both ends is kept in free mode (released over 8 steps on each side), the whole song in a
+  music video; with the latent upscale, both passes keep both ends. Tested by hand: the middle changes (even with
+  another gesture in the text) and joins the end kept naturally.
+- Once the take is made, **the takes that followed the old one are copied after it**, up to the first new scene: the
+  whole tree (default) or only the selected chain, chosen in the window. The copies keep their files, their versions
+  made larger, their faces refined and the plan after them, and are marked ⧉ like branch copies. The old take and what
+  follows it stay; the selection goes to the new one and the copy of the chain chosen before.
+- Refused, with the reason, when nothing continues the take, when the clip's length changed in the plan, when its
+  « continue » setting changed or the branch is no longer at the take's size.
+
 ## 0.62.6
 
 - **Mobile page: the generation info.** An **ⓘ** button on every line of the queue (running, waiting, finished) and in

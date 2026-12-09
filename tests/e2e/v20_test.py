@@ -75,10 +75,10 @@ async def main():
         print("description after toggle", (await page.evaluate("H3Editor.state.plan.clips[1].description"))[:60])
         # song card
         print("song range", await page.locator(".song-range").text_content())
-        await page.click("button[data-kind=new]"); await page.wait_for_timeout(1200)
+        await page.click("button[data-kind=all]"); await page.wait_for_timeout(1200)   # 0.64: a new scene has no overlap: no « new part »
         print("playing", await page.evaluate("document.querySelector('.song-head').style.display"), await page.locator(".song-clock").text_content())
         await page.screenshot(path="v20_song.png")
-        await page.click("button[data-kind=new]")
+        await page.click("button[data-kind=all]")
         # add clip: inherits the subject settings and the style
         await page.click(".listbar button:has-text('+ clip')"); await page.wait_for_timeout(500)
         print("new clip", await page.evaluate("[H3Editor.state.plan.clips.length, H3Editor.state.plan.clips[2].continue, H3Editor.state.plan.clips[2].subjects, H3Editor.state.plan.clips[2].description, H3Editor.state.plan.clips[2].music]"))

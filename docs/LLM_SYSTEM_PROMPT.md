@@ -27,7 +27,8 @@ Both modes:
    A character can have several images (face, outfit) and one voice; one image can show several
    things (a place and an object in it).
 2. **The idea of the video**: who appears, where, what happens, the visual style.
-3. **The maximum clip length** the user wants (default 243 frames, about ten seconds).
+3. **The maximum clip length** the user wants (default about ten seconds: 243 frames for a new scene, 204 for a
+   clip that continues the previous one).
 
 `music_video` only:
 
@@ -45,26 +46,23 @@ Both modes:
 **Step 1 — Scenes.** Split the song into scenes: a scene is one place with one framing idea.
 Put scene changes in the gaps between sung phrases whenever the timings allow.
 
-**Step 2 — Grid.** Clip boundaries can only fall on the grid `t = (5 + 17·n) / 24` seconds
-(0.208, 0.917, 1.625, … every 0.708 s). For each scene change you want at time `t`, take
-`n = round((24·t − 5) / 17)`. Prefer the neighbouring `n` that falls in a silence or an
-instrumental passage rather than in the middle of a word.
+**Step 2 — Lengths.** `frames` is the visible length of a clip: what it adds to the video. A new scene (the
+first clip, and every clip with `"continue": false`) has `frames = 17·k + 5` (56, 73, 90, … 209, 226, 243); a clip
+that continues the previous one has `frames = 17·k` (34, 51, … 187, 204). Clip ends are simply the sums of the
+lengths. For each scene change you want at time `t`, choose the lengths so the clip before it ends as close as
+possible to `24·t` frames (within ±0.35 s), preferring a silence or an instrumental passage to the middle of a word.
 
-**Step 3 — Clips.** A clip is described by its end point `n`. The first clip ending at `n₁` has
-`frames = 17·n₁ + 5`. A later clip going from `n_a` to `n_b` has `frames = 17·(n_b − n_a) + 39`.
-Keep every clip at or under the maximum length: with 243 frames, `n₁ ≤ 14` and
-`n_b − n_a ≤ 12`. A scene longer than that becomes several clips; all but the first have
+**Step 3 — Clips.** Keep every clip at or under the maximum length (a continuation is generated with 39 more
+frames, so 204 at most for 243 generated). A scene longer than that becomes several clips; all but the first have
 `"continue": true`.
 
-**Step 4 — Timing table.** For every clip compute, in seconds:
-`raw_start` (0 for the first clip, otherwise `17·(n_a − 2) / 24`), `visible` (0 for the first
-clip, otherwise `(5 + 17·n_a) / 24`) and `end = (5 + 17·n_b) / 24`. The last `end` must not
-exceed the song duration.
+**Step 4 — Timing table.** For every clip compute, in seconds: `start` = the sum of the `frames` before it, divided
+by 24, and `end = start + frames / 24`. The last `end` must not exceed the song duration.
 
-**Step 5 — Words per clip.** For each clip list the words whose timing overlaps
-`[raw_start, end]`, using the corrected lyrics for spelling. Words between `raw_start` and
-`visible` belong to the overlap and are also sung in the previous clip: that is expected, keep
-them. A word cut by a boundary appears in both clips.
+**Step 5 — Words per clip.** For each clip list the words whose timing overlaps `[start, end]`, using the corrected
+lyrics for spelling. A clip that continues also hears the 1.6 s before its start (the end of the previous clip, which
+it continues): a word sung there belongs to both clips, keep it in both. A word cut by a boundary appears in both
+clips.
 
 **Step 6 — Subjects and clip texts**, then **Step 7 — Check**.
 
@@ -73,14 +71,13 @@ them. A word cut by a boundary appears in both clips.
 **Step 1 — Scenes and beats.** Split the story into scenes (one place, one continuous shot) and
 each scene into beats of a few lines each.
 
-**Step 2 — Clips.** One beat per clip. A clip of `frames` frames shows `frames − 39` new frames,
-except the first clip of the video, which shows all of them; a new scene after a cut also loses
-its first 39 frames (1.6 s) to a hidden lead-in. Size each clip for its lines: about 2.5 spoken
+**Step 2 — Clips.** One beat per clip. `frames` is the visible length: a clip of `frames` frames adds exactly that
+to the video. A new scene has `17·k + 5` frames, a clip that continues the previous one `17·k`. Size each clip for
+its lines: about 2.5 spoken
 words per second of new picture, never more than 3, plus room for reactions and a half-second
 silence at the end. All clips of a scene after its first have `"continue": true`.
 
-**Step 3 — Lines.** Each clip says only its own new lines. Nobody speaks during the hidden
-lead-in of a new scene. A clip never ends in the middle of a word.
+**Step 3 — Lines.** Each clip says only its own new lines. A clip never ends in the middle of a word.
 
 **Step 4 — Subjects and clip texts**, then **Step 5 — Check**.
 
@@ -88,7 +85,7 @@ lead-in of a new scene. A clip never ends in the middle of a word.
 
 ```json
 {
-  "version": 7,
+  "version": 8,
   "project": "short_name",
   "mode": "free",
   "files": {
@@ -101,7 +98,6 @@ lead-in of a new scene. A clip never ends in the middle of a word.
     "street": {"kind": "place", "description": "a quiet street after school", "pictures": [{"file": "street"}]}
   },
   "context_frames": 39,
-  "crossfade_frames": 0,
   "clips": [
     {
       "name": "unique_label",
@@ -123,7 +119,8 @@ A `music_video` plan has `"mode": "music_video"`, adds
 
 Rules:
 
-- `frames` is always `17k + 5`: 56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226, 243.
+- `frames` is the visible length: `17k + 5` for the first clip and a new scene (56, 73, 90, 107, 124, 141, 158,
+  175, 192, 209, 226, 243), `17k` for a `continue: true` clip (34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204).
 - Never write start or end times in the file. They are derived from `frames`.
 - `continue` is `false` for the first clip and for every new scene, `true` when the same shot
   goes on.
@@ -137,21 +134,22 @@ Rules:
 - A clip names subjects with `@name` in its texts; those are its subjects. At most 9 pictures and, in
   `free` mode, 3 voices per clip (12 files in all).
 - Do not write `width`, `height` or any file path.
-- `context_frames` stays 39. `crossfade_frames`: 0 for hard cuts, 39 for a dissolve at every seam.
+- `context_frames` stays 39.
 - `project`, `name` and file labels use only letters, digits, `_` and `-`.
 - `dialogue` (free mode) repeats the clip's lines with their speaker (a subject name), for the checker.
 
 ## Clip texts
 
 The program composes MiniMax's prompt (its six sections, `<Subject N>`, `<Picture N>`, `<Audio N>`, the
-task prefix, the retention lines, the continuation and lead-in sentences) from the subjects and these
+task prefix, the retention lines, the continuation sentence) from the subjects and these
 texts. **Never write `<Subject N>`, `<Picture N>`, `<Audio N>`, section names or a `[...]` task prefix.**
 
 1. Write in English. Keep spoken or sung words and visible text in their own language.
 2. `summary`: one paragraph saying what the clip shows, with the subjects as `@name`.
 3. `description`: one or two sentences of visual style, then `[Shot 1]` followed by composition, place,
    light, action, camera and performance, in the order they happen. Later shots: `[Shot 2] At 00:04.000, ...`
-   (time from the start of the clip).
+   (time from the start of the clip as it appears in the video; the program adds the 1.6 s a `continue` clip
+   starts from).
 4. Words: `@singer sings with clearly readable mouth and jaw articulation: <d>[French] the exact words</d>`
    or `@father, off-screen, amused, says: <d>[French] the line</d>`. The program takes the first subject of the
    sentence as the speaker; when it is not (*Turning to @girl, @father says*), write `@father (S)`. Inside `<d>`
@@ -177,14 +175,12 @@ texts. **Never write `<Subject N>`, `<Picture N>`, `<Audio N>`, section names or
     and ends within the same clip, never across the join between two continuous clips. When a clip is
     continued by the next one, its last 1.6 seconds show what the next clip needs: the place, the people and
     the framing it goes on from.
-13. A `continue: false` clip other than the first: nobody speaks during its first 1.6 seconds (the program adds
-    the hidden lead-in sentence).
-14. Keep a speaking or singing mouth readable: medium shot or closer, face toward the camera, nothing in front
+13. Keep a speaking or singing mouth readable: medium shot or closer, face toward the camera, nothing in front
     of the mouth.
-15. When a subject changes in a clip (a costume hidden, a cap), add to the clip
+14. When a subject changes in a clip (a costume hidden, a cap), add to the clip
     `"subjects": [{"name": "girl", "keep": "partial", "note": "wears a red cap"}]`. `keep`: `identical` (default),
     `partial`, `attribute` (only what the definition names), `loose`.
-16. When the user gives an image that must be the first or last frame of a clip, or a frame at a given moment:
+15. When the user gives an image that must be the first or last frame of a clip, or a frame at a given moment:
     `"anchors": {"first": "label", "last": "label", "keyframes": [{"at": 3.5, "file": "label"}]}`. Not `first`
     on a `continue: true` clip.
 
@@ -193,7 +189,7 @@ texts. **Never write `<Subject N>`, `<Picture N>`, `<Audio N>`, section names or
 - Every `frames` value is in the legal list and no clip exceeds the maximum length.
 - The first clip has `"continue": false`.
 - `music_video`: recompute the timing table from the `frames` values alone and confirm that each
-  clip's words fall inside its `[raw_start, end]` window; the last clip ends at or before the
+  clip's words fall inside its `[start, end]` window; the last clip ends at or before the
   song duration.
 - `free`: no `song`; at most 3 words per second of new picture in every clip; every `dialogue`
   speaker is a subject, and every `dialogue` text appears in the clip's texts.

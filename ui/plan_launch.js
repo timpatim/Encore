@@ -150,6 +150,7 @@
         while (names.has(name)) name = `${base}_${n++}`;
         c.name = name;
         c.continue = true;
+        if (Number.isInteger(c.frames)) c.frames = H3.snapVisible(c.frames, true);     // 0.64: a continuation is 17k
         delete c.defs;                         // the plan's subjects as they are now
         if (c.anchors) { delete c.anchors.first; if (!Object.keys(c.anchors).length) delete c.anchors; }   // its first frames are the previous clip's
         return c;

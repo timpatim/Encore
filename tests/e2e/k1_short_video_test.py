@@ -93,11 +93,11 @@ try:
                 return { ev: p.edit_video.end, clips: p.clips.map((c, i) => [c.frames, !!c.continue, H3.editSlice(p, i + 1)]) }; }""")
             slices = [c[2] for c in got["clips"] if c[2]]
             check("cut on the shots: only inside the 5 s of the video", slices and all(s[0] + s[1] <= 120 for s in slices), got)
-            check("…a new scene at the change of shot (2.5 s), and nothing after", [[c[0], c[1]] for c in got["clips"]] == [[56, False], [90, False]], got)
+            check("…a new scene at the change of shot (2.5 s), and nothing after", [[c[0], c[1]] for c in got["clips"]] == [[56, False], [56, False]], got)   # 0.64: no lead-in
             note = await box.locator(".sv-fitted").inner_text()
-            check("0.53.4: the segment ends where the clips end (4.458 s), and it is said", abs(got["ev"] - 107 / 24) < 1e-4 and "4.46" in note and "0.54" in note, (got["ev"], note))
+            check("0.53.4: the segment ends where the clips end (4.667 s), and it is said", abs(got["ev"] - 112 / 24) < 1e-4 and "4.67" in note and "0.33" in note, (got["ev"], note))
             # a clip added after the segment, then a new cut: kept when asked
-            await page.evaluate("H3Editor.state.plan.clips.push({ ...H3Editor.state.plan.clips[1], name: 'after', frames: 107, continue: true })")
+            await page.evaluate("H3Editor.state.plan.clips.push({ ...H3Editor.state.plan.clips[1], name: 'after', frames: 102, continue: true })")
             await box.locator(".ev-split").click(); await page.wait_for_timeout(500)
             await dlg.locator(".h3-dlg-check input").check()
             await page.keyboard.press("Enter"); await page.wait_for_timeout(1500)

@@ -176,6 +176,63 @@ def silent_tail(ffmpeg, project: Path, frames: int, context: int, tail: int, fea
     return silence, mask
 
 
+def lock_values(total, context, insert, free, feather=8):
+    """0.63 (« refaire en gardant la suite »): the denoise masks of a take kept at both ends (0 = keep, 1 = generate):
+    (video: one value per latent step, audio: one value per audio step). total: frames of the take (tail included),
+    context: frames continued at its start (0: none), insert: the frame where the end kept starts. The sound: the
+    start's context released along a half-cosine over its last ``feather`` steps (as MultiRef does), the end kept
+    after a mirrored release; a music video keeps all its sound (the song)."""
+    import math
+    from .workflows import latent_frames
+    steps = latent_frames(int(total))
+    start = latent_frames(int(context)) if context else 0
+    end = int(insert) // 17 * 5
+    video = [0.0 if (k < start or k >= end) else 1.0 for k in range(steps)]
+    count = int(round(int(total) / FPS * AUDIO_HZ))
+    if not free:
+        return video, [0.0] * count
+    ctx = int(round(int(context) / FPS * AUDIO_HZ)) if context else 0
+    ins = int(round(int(insert) / FPS * AUDIO_HZ))
+    f_start, f_end = max(0, min(int(feather), ctx)), max(0, min(int(feather), count - ins))
+    audio = []
+    for t in range(count):
+        if t < ctx - f_start:
+            v = 0.0
+        elif t < ctx:
+            v = 0.5 - 0.5 * math.cos(math.pi * (t - (ctx - f_start) + 1) / f_start)
+        elif t >= ins + f_end:
+            v = 0.0
+        elif t >= ins:
+            v = 0.5 + 0.5 * math.cos(math.pi * (t - ins + 1) / f_end)
+        else:
+            v = 1.0
+        audio.append(v)
+    return video, audio
+
+
+def lock_masks(ffmpeg, project: Path, total, context, insert, free, feather=8):
+    """0.63: lock_values as two small videos, one picture per value (MultiRef's mask node resamples a mask to the
+    stream's length: the same length leaves it as it is): (video mask, audio mask)."""
+    video, audio = lock_values(total, context, insert, free, feather)
+    out = []
+    for kind, values in (("video", video), ("audio", audio)):
+        mask = _cache(project, ("lock_mask", kind, [round(v, 4) for v in values]), ".mp4")
+        if not mask.is_file():
+            need_ffmpeg(ffmpeg, _t("prepare.what_mask"))
+            side = 16
+            pictures = b"".join(bytes([int(round(255 * v))]) * (side * side * 3) for v in values)
+            tmp = mask.with_suffix(".part.mp4")
+            proc = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{side}x{side}", "-r", "24",
+                                   "-i", "-", "-c:v", "libx264rgb", "-crf", "0", "-pix_fmt", "rgb24", str(tmp)],
+                                  input=pictures, capture_output=True)
+            if proc.returncode != 0 or not tmp.is_file():
+                raise StudioError(_t("prepare.ffmpeg_failed", what=_t("prepare.what_mask"),
+                                     error=proc.stderr.decode("utf-8", "replace")[-400:]))
+            tmp.replace(mask)
+        out.append(mask)
+    return out[0], out[1]
+
+
 def video_piece(ffmpeg, project: Path, video: Path, sha, start_frame: int, frames: int, width: int, height: int,
                 sound: bool):
     """frames pictures of a video from start_frame (24 fps timeline), resized to cover width x height and cropped in

@@ -44,15 +44,15 @@ time.sleep(1.5)
 P = "/api/projects/rue"
 # lengths: 1 = 209, 2 = 209, 3 = 209, 4 = 175, 5 = 175 (new scene), 6 = 107 (continues 5); 39 frames of context
 PART12 = (209 + (209 - 39)) / 24
-PART56 = ((175 - 39) + (107 - 39)) / 24
-WHOLE = (209 + (209 - 39) + (209 - 39) + (175 - 39) + (175 - 39) + (107 - 39)) / 24
+PART56 = (175 + 102) / 24                 # 0.64: visible lengths, a new scene without lead-in
+WHOLE = (209 + 170 + 170 + 136 + 175 + 102) / 24
 try:
     call(S, "/api/projects", {"name": "rue", "mode": "free"})
     call(S, P + "/import-plan?filename=rue.json", raw=open(fixture("rue_test_v1.plan.json"), "rb").read(), method="POST")
     for f in (fixture("fillette.png"), fixture("rue.png")):
         call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
     m = call(S, P + "/plan?branch=b1")
-    six = json.loads(json.dumps(m["plan"]["clips"][4])); six.update(name="la_suite", frames=107, **{"continue": True})
+    six = json.loads(json.dumps(m["plan"]["clips"][4])); six.update(name="la_suite", frames=102, **{"continue": True})
     m["plan"]["clips"].append(six)
     call(S, P + "/plan", {"branch": "b1", "plan": m["plan"]}, "PUT")
     # the gap: 1 → 2, nothing for 3-4, then 5 (a new scene made alone) → 6

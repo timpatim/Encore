@@ -21,11 +21,10 @@ def take(raw_start, frames, cont=False, pred=None):
 
 
 music = {"mode": "music", "context_frames": 39}
-ctx = plan_core.snap_context(39, 121, 97)
 t2a = take(82, 121)                       # clip 2 made after a clip 1: ends at 203
 t2b = take(82, 121)                       # same length: ends at 203 too
 t2c = take(82, 169)                       # longer: ends at 251
-t3 = take(203 - ctx, 97, pred="2a")       # new scene timed after 2a
+t3 = take(203, 97, pred="2a")             # new scene timed after 2a: 0.64, right at its end (no lead-in)
 
 check("is_cut: a new scene", plans.is_cut(3, t3))
 check("is_cut: a continuation is not", not plans.is_cut(3, take(0, 97, cont=True, pred="2a")))

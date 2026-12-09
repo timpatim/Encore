@@ -127,7 +127,7 @@
     }
 
     function newPlan(mode) {
-        const plan = { version: H3.PLAN_VERSION, project: "nouveau_projet", mode, files: {}, subjects: {}, context_frames: 39, crossfade_frames: 0, clips: [] };
+        const plan = { version: H3.PLAN_VERSION, project: "nouveau_projet", mode, files: {}, subjects: {}, context_frames: 39, clips: [] };
         if (mode === "music_video") plan.song = { file: "chanson.mp3", duration_seconds: 60 };
         plan.clips.push(newClip(1, plan));
         return plan;
@@ -138,7 +138,7 @@
         let k = index, name;
         do { name = `clip_${String(k).padStart(3, "0")}`; k++; } while (names.has(name));
         const free = H3.mode(plan) === "free";
-        const clip = { name, frames: after ? after.frames : 209, continue: !!after, summary: "", description: "[Shot 1] " };
+        const clip = { name, frames: after ? H3.snapVisible(after.frames, true) : 209, continue: !!after, summary: "", description: "[Shot 1] " };
         if (free) clip.dialogue = [];
         // a clip added after another keeps its subject settings, style, soundscape and music
         if (after && typeof H3Sections !== "undefined") H3Sections.inheritedClip(after, clip);
@@ -356,18 +356,17 @@
             const block = h("div", {
                 class: `block${i === S.sel ? " sel" : ""}${st.e ? " has-err" : ""}${st.w ? " has-warn" : ""}`,
                 style: `left:${left}px;width:${w}px;background:${SCENE_COLORS[scenes[i] % SCENE_COLORS.length]}`,
-                title: `#${r.index} ${r.name}\n${r.continue ? _t("plan.continuation") : r.index === 1 ? _t("plan.start") : _t("plan.new_scene_cut")}\nvisible ${sec(r.visible)} → ${sec(r.end)}\n${r.frames} images`,
+                title: `#${r.index} ${r.name}\n${r.continue ? _t("plan.continuation") : r.index === 1 ? _t("plan.start") : _t("plan.new_scene_cut")}\n${sec(r.visible)} → ${sec(r.end)}\n${_t("plan.n_frames", { n: r.shown })}`,
                 onclick: () => select(i),
             }, h("span", { class: "n" }, r.index), i < editedTl ? h("span", { title: _t("plan.edits_the_video_hint") }, "🎞 ") : null, h("span", {}, r.name), " ", h("span", { class: "d" }, secv((r.end - r.visible) / FPS)));
             tl.append(block);
             if (r.context) {
                 tl.append(h("div", {
-                    class: `lead ${r.continue ? "ctx" : "hidden"}`,
+                    class: "lead ctx",
                     style: `left:${x(r.raw_start)}px;width:${x(r.visible) - x(r.raw_start)}px`,
-                    title: r.continue ? _t("plan.context_taken_from_the_previous_clip") + (isFree() ? _t("plan.and_sound") : "") + ")" : _t("plan.hidden_lead_in_generated_then_removed"),
+                    title: _t("plan.context_taken_from_the_previous_clip") + (isFree() ? _t("plan.and_sound") : "") + ")",
                 }));
-                if (!r.continue) tl.append(h("div", { class: "seam cut", style: `left:${x(r.visible) - 1}px`, title: _t("plan.cut") }, h("span", {}, "✂")));
-            }
+            } else if (i > 0 || sv) tl.append(h("div", { class: "seam cut", style: `left:${x(r.visible) - 1}px`, title: _t("plan.cut") }, h("span", {}, "✂")));
         });
         if (songDur !== null) tl.append(h("div", { class: "songend", style: `left:${(songDur + songAt) * pps}px` }, h("span", {}, _t("plan.end_of_the_song"))));
         const evt = H3.editVideo(S.plan);
@@ -377,7 +376,6 @@
         box.append(h("div", { class: "tl-legend" },
             h("span", {}, h("i", { style: "background:#3a6ea5" }), _t("plan.one_color_per_scene")),
             h("span", {}, h("i", { class: "", style: `background:repeating-linear-gradient(90deg,${H3Theme.c("rgba(255,255,255,.35)")} 0 2px,transparent 2px 5px)` }), _t("plan.context_taken_over_continuation")),
-            h("span", {}, h("i", { style: "background:repeating-linear-gradient(135deg,rgba(240,180,76,.7) 0 3px,transparent 3px 7px)" }), _t("plan.hidden_lead_in_new_scene")),
             h("span", {}, "✂ " + _t("plan.cut"))));
         const selBlock = tl.querySelector(".block.sel");
         if (selBlock) {
@@ -417,6 +415,9 @@
             editCommon: () => { S.sel = INSTR - 1; select(INSTR); },
             // 0.53: « Images à retoucher »: frames of the original to retouch outside Encore, given back as anchors
             retouch: retouchable() ? () => openRetouch(S.sel + 1) : null,
+            // 0.63.1: a subject's clips: go to one, light them in the list on hover
+            selectClip: (k) => select(k - 1),
+            lightClips: (list) => { for (const el of document.querySelectorAll("#list .clipitem[data-clip]")) el.classList.toggle("hl-uses", list.includes(Number(el.dataset.clip))); },
         };
     }
     // "⚙ Réglages du plan": what used to fill the left column (project fields, references, conversions)
@@ -450,8 +451,6 @@
                     h("option", { value: "music_video", selected: !free }, _t("plan.music_video")))),
                 studio ? null : field(_t("plan.context"), h("select", { onchange: (e) => { p.context_frames = +e.target.value; changed(true); } },
                     ctxValues.map((v) => h("option", { value: v, selected: v === ctx }, `${v} images (${sec(v, 3)})${v === 39 ? _t("plan.recommended") : ""}`)))),
-                field(_t("plan.crossfade_at_seams"), h("input", { type: "number", min: 0, max: ctx, value: p.crossfade_frames ?? 0, title: _t("plan.0_hard_cuts"),
-                    onchange: (e) => { p.crossfade_frames = Math.max(0, Math.round(+e.target.value || 0)); changed(true); } })),
                 free ? field(_t("plan.sound_release"), h("input", { type: "number", min: 0, max: 64, value: p.audio_feather_ticks ?? 8, title: _t("plan.steps_of_25_ms_8_0"),
                     onchange: (e) => { setKey(p, "audio_feather_ticks", numOrUndef(e.target.value)); changed(true); } })) : null,
                 field(_t("plan.base_seed"), h("input", { type: "number", min: 0, placeholder: "auto", value: p.seed ?? "",
@@ -705,6 +704,7 @@
     // the link of a clip to the one before it (the composed prompt says it; a first-frame anchor no longer fits)
     function setContinue(c, value) {
         c.continue = value;
+        if (c && Number.isInteger(c.frames)) c.frames = H3.snapVisible(c.frames, !!value);   // 0.64: the legal lengths differ
     }
 
     async function switchMode(mode) {
@@ -763,7 +763,7 @@
             const isEdit = i < edited;
             const own = isEdit && c.defs && typeof c.defs === "object" && "edit_instruction" in c.defs;
             const lock = isLocked(i);
-            list.append(h("div", { class: `clipitem${i === S.sel ? " sel" : ""}${lock ? " locked" : ""}`, onclick: () => select(i),
+            list.append(h("div", { class: `clipitem${i === S.sel ? " sel" : ""}${lock ? " locked" : ""}`, "data-clip": i + 1, onclick: () => select(i),
                 title: lock ? (S.frozen && !S.lockedTakes[i + 1] ? _t("plan.frozen_clip_title") : _t("plan.locked_clip_title", { take: S.lockedTakes[i + 1] || "?" })) : null },
                 h("span", { class: "num" }, (lock ? "🔒" : "") + (i + 1)),
                 h("span", { class: "nm", title: c.name + (isEdit ? "\n" + _t("plan.edits_the_video_hint") : "") }, (isEdit ? "🎞 " : "") + (c.continue ? "↪ " : i ? "✂ " : "") + (c.name || "")),
@@ -792,7 +792,7 @@
         const added = clips()[at];
         if (S.plan.edit_video && H3.framesLegal(S.plan) && at + 1 > H3.editClipCount(S.plan)
             && H3.TEXT_KEYS.some((k) => /<Video \d+>/.test(added[k] || ""))) {
-            added.continue = at > 0;
+            setContinue(added, at > 0);
             for (const k of H3.TEXT_KEYS) if (/<Video \d+>/.test(added[k] || "")) added[k] = k === "description" ? "[Shot 1] " : "";
         }
         S.sel = at;
@@ -836,18 +836,19 @@
     }
 
     // ---------------------------------------------------------------- clip editor
-    function framesOptions(current, index) {
-        const ctx = H3.contextOf(S.plan);
+    // 0.64: the visible length of the clip (what it adds to the video): 17k + 5 for a new scene, a multiple of 17 for a
+    // clip that continues the previous one (Encore generates its context before it)
+    function framesOptions(current, index, continues) {
+        const ctx = continues ? H3.contextOf(S.plan) : 0;
         const out = [];
         const values = [];
-        for (let f = 56; f <= 413; f += 17) if (f > ctx) values.push(f);
+        for (let f = continues ? 34 : 39; f <= 413; f += 17) values.push(f);
         if (!values.includes(current)) values.push(current);
         values.sort((a, b) => a - b);
         for (const f of values) {
-            const legal = H3.isRun(f) && f > ctx;
-            const added = index > 1 ? f - ctx : f;
-            let label = legal ? _t("plan.frames_option", { f, length: sec(f), added: sec(added, 2) }) : _t("plan.not_allowed", { f });
-            if (legal && f > H3.SOFT_MAX_FRAMES) label += _t("plan.slow");
+            const legal = H3.isVisible(f, continues);
+            let label = legal ? _t("plan.frames_option", { f, length: sec(f, 2) }) : _t("plan.not_allowed", { f });
+            if (legal && f + ctx > H3.SOFT_MAX_FRAMES) label += _t("plan.slow");
             out.push(h("option", { value: f, selected: f === current }, label));
         }
         return out;
@@ -869,7 +870,7 @@
         ed.append(h("div", { class: "fields" },
             h("div", {}, h("label", {}, _t("plan.name")), h("input", { value: c.name ?? "", oninput: (e) => { c.name = e.target.value; changed(false); } })),
             h("div", {}, h("label", {}, _t("plan.raw_length_frames")), h("select", { class: "ed-frames", disabled: S.lockLength.has(n) || null,
-                title: S.lockLength.has(n) ? _t("plan.length_locked_title") : null, onchange: (e) => { c.frames = +e.target.value; changed(true); } }, framesOptions(c.frames, n))),
+                title: S.lockLength.has(n) ? _t("plan.length_locked_title") : null, onchange: (e) => { c.frames = +e.target.value; changed(true); } }, framesOptions(c.frames, n, !!c.continue && (n > 1 || !!S.plan.start_video)))),
             h("div", {}, h("label", {}, _t("plan.link")), h("label", { class: "toggle", style: "color:var(--text)" },
                 h("input", { type: "checkbox", checked: !!c.continue, disabled: (n === 1 && !c.continue && !S.plan.start_video) || S.lockLength.has(n) || null, onchange: (e) => toggleContinue(c, e.target.checked) }),
                 _t("plan.continues_the_previous_clip"))),
@@ -1017,7 +1018,7 @@
     }
 
     function toggleContinue(c, value) {
-        c.continue = value;          // the opening sentence of [Shot 1] is the server's: it follows the link
+        setContinue(c, value);       // the opening sentence of [Shot 1] is the server's: it follows the link
         changed(true);
     }
 
@@ -1026,12 +1027,9 @@
         if (!box) return;
         box.innerHTML = "";
         if (!H3.framesLegal(S.plan)) { box.append(_t("plan.timing_unavailable_while_a_length_is")); return; }
-        const r = H3.timeline(S.plan)[S.sel];
-        const added = r.end - r.visible;
-        box.append(_t("plan.generated_from"), h("b", {}, sec(r.raw_start)), _t("plan.to"), h("b", {}, sec(r.end)),
-            _t("plan.visible_from"), h("b", {}, sec(r.visible)),
-            _t("plan.adds"), h("b", {}, sec(added, 2)), _t("plan.to_the_video"),
-            r.context ? (r.continue ? _t("plan.the_first_take_over_the_end", { v0: sec(r.context), v1: r.index - 1 }) : _t("plan.the_first_are_a_hidden_lead", { v0: sec(r.context) })) : "");
+        const r = H3.timeline(S.plan)[S.sel];       // 0.64: only what the video shows (the context is Encore's business)
+        box.append(_t("plan.timing_in_video"), h("b", {}, sec(r.visible)), _t("plan.to"), h("b", {}, sec(r.end)),
+            " (", h("b", {}, sec(r.end - r.visible, 2)), ")");
     }
     function renderClipMessages() {
         const box = $("clipMsgs");
@@ -1070,9 +1068,8 @@
         if (!box) return;
         const c = curClip();
         const words = (c.dialogue || []).reduce((a, d) => a + (String(d.text || "").trim() ? String(d.text).trim().split(/\s+/).length : 0), 0);
-        if (!words || !H3.isRun(c.frames)) { box.textContent = ""; return; }
-        const ctx = H3.contextOf(S.plan);
-        const speaking = (c.frames - (S.sel > 0 ? ctx : 0)) / FPS;
+        if (!words || !Number.isInteger(c.frames) || c.frames <= 0) { box.textContent = ""; return; }
+        const speaking = c.frames / FPS;          // 0.64: the visible length
         const rate = words / speaking;
         box.className = "rate" + (rate > 3 ? " bad" : "");
         box.textContent = _t("plan.words_for_of_new_picture_words", { words, v1: secv(speaking), v2: rate.toFixed(1).replace(".", H3I18n.decimal()), v3: rate > 3 ? _t("plan.too_fast_max_3") : rate > 2.5 ? _t("plan.brisk") : _t("plan.comfortable") });

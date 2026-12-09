@@ -117,7 +117,8 @@ Encore lui-même n'utilise que la bibliothèque standard de Python : rien à ins
 7. Sur l'écran des prises : la ligne du haut de la branche est sa **ligne du plan maître**, une case par
    clip du plan maître ; cliquer la première pour la générer, ou **▶▶ compléter** pour mettre toute la
    ligne en file. **↻ nouvelle prise…** et **+ clip suivant…** en font des variantes. Cliquer une prise
-   pour la choisir.
+   pour la choisir. 0.63 : **↻⇥** (au survol d'une prise que le clip suivant continue) la refait en gardant
+   la suite (voir « Refaire en gardant la suite »).
 8. Survoler la dernière prise : **▶ assembler 1–k** fait la vidéo (après un trou, une portion : « 5–6 », 0.53.9) ; elle apparaît dans le volet
    **▶ Vidéos**.
 
@@ -316,6 +317,10 @@ serveur (ntfy.sh par défaut, ou un serveur à soi, avec son jeton s'il est prot
   carte d'un projet le supprime **définitivement** (pas de corbeille) : la confirmation compte ses
   prises, ses vidéos assemblées et sa taille sur le disque ; ses copies dans les dossiers `input` et
   `output` de ComfyUI partent aussi. Refusé tant qu'une de ses générations ou assemblages attend ou tourne.
+- **Projets d'avant la 0.64** : leurs plans et leurs prises comptaient le recouvrement dans la durée des clips. Ils
+  restent dans la liste avec un message, mais ne s'ouvrent plus : recréez-les en important leur plan, qui est
+  converti automatiquement (un clip qui continue perd ses 39 images de contexte, une nouvelle scène garde sa
+  durée, sans amorce).
 - **Importer un plan…** (sur l'écran du plan maître d'une branche) : le fichier remplace le plan maître
   d'une branche qui n'a encore aucune prise ; grisé dès qu'elle en a (créer une nouvelle branche « à
   partir d'un fichier de plan »). Les graines du fichier sont ignorées. Tant que le projet n'a aucune
@@ -389,9 +394,39 @@ branche a une prise, les réglages du plan qui rendraient ses prises incohérent
 ou éditée, contexte) sont figés ; les options d'assemblage (vidéo de départ dans la vidéo finale, son et
 consigne commune d'une édition) ne le sont pas.
 
+### Refaire en gardant la suite (0.63)
+
+Sur une prise que le clip suivant continue, **↻⇥** (au survol) lance une **nouvelle prise du même clip, sœur de
+celle-ci**, avec le plan actuel du clip (celui de la brindille à cet endroit : pour changer le texte, éditer le plan
+après la prise d'avant, comme pour toute nouvelle prise) et une nouvelle graine. Elle est **verrouillée aux deux
+bouts** : son début continue la même prise qu'elle, sa fin est **la fin de la prise refaite** (les images que ses
+suites ont reprises en contexte, remises à leur place) ; H3 ne refait que le milieu. Le son des deux bouts est gardé
+en mode libre, toute la chanson en clip musical ; l'upscale latent garde les deux bouts dans ses deux passes.
+
+La fenêtre demande quoi recopier une fois la prise faite : **tout l'arbre** des prises qui continuaient l'ancienne
+(par défaut) ou **seulement la chaîne sélectionnée**, jusqu'à la première coupure (une nouvelle scène est seulement
+calée dans le temps : la sélection la met derrière l'une ou l'autre). Les prises recopiées (fichiers, versions
+agrandies, visages affinés, plans d'après) suivent la nouvelle prise, marquées ⧉ ; l'ancienne et sa descendance
+restent : on choisit la chaîne par la sélection, qui passe sur la copie de la chaîne choisie avant.
+
+Refusé (le message dit pourquoi) quand rien ne continue la prise, quand la durée du clip dans le plan n'est plus la
+sienne, quand son réglage « continue » a changé ou que la branche n'est plus à sa taille. Le texte doit pouvoir
+**rejoindre la fin** gardée dans le temps qui reste.
+
+Quand un clic envoie une commande au serveur, la page est bloquée jusqu'à sa réponse (0.63.2) : l'écran
+s'assombrit après 0,3 s, « Le serveur traite la demande… » s'affiche après 2 s ; rien ne peut changer entre-temps.
+
 Trois colonnes : la liste des clips, l'éditeur du clip, et à droite la bibliothèque (sujets du plan,
-fichiers du projet, phrases types) et les contrôles. Les réglages du plan (mode, contexte, fondu,
+fichiers du projet, phrases types) et les contrôles. Les réglages du plan (mode, contexte,
 chanson, vidéo) sont dans **⚙ Réglages du plan**.
+
+0.63.1 : les textes du clip et le prompt H3 sont **colorés** : les `@sujets` selon leur genre (un inconnu en
+rouge souligné), la marque d'orateur `(S)`, les répliques `<d>…</d>` (leur `[Langue]` atténuée), `[Shot N]` et
+les repères de temps, les mots du métier (valeurs de plan, mouvements de caméra, « Instrumental », « The shot ends
+with »…), dans le prompt H3 ses `<Picture N>` / `<Audio N>` et ses titres de sections ; la fenêtre du plan d'une
+prise aussi. Chaque sujet de la liste (et sa fenêtre) dit **dans quels clips il est utilisé** (« Dans 4 clip(s) :
+2, 5, 7–9 » : ce que H3 reçoit pour chaque clip — ses @mentions, les orateurs de son dialogue, ses réglages de
+sujet) ; un numéro ouvre le clip, le survol les surligne dans la liste des clips.
 
 **Sujets et fichiers.** Un plan a des **sujets** : un personnage, un lieu, un objet, une tenue, un
 style, une action ou une pose. Chacun a un nom (`@robot`), un genre, une description en anglais, autant
@@ -441,9 +476,16 @@ l'annule. Dans un texte écrit à la main, `@nom` marche toujours et reçoit son
 
 - **« ↺ du clip précédent »** sur le style, le son et la musique.
 - **+ clip** reprend les sujets et les textes du clip sélectionné ; ▾ propose un clip vide.
-- **Passage de la chanson** (clip musical) : « ▶ tout le passage » (chevauchement compris) et
-  « ▶ partie nouvelle », lus dans la chanson de la branche ; barres du passage dans la chanson et
-  du chevauchement. Les paroles du clip sont dessous.
+- **Durée** (0.64) : la durée d'un clip est celle qu'il ajoute à la vidéo, rien d'autre. Un clip qui continue le
+  précédent est généré avec, avant lui, la fin du clip précédent (39 images par défaut) : Encore l'ajoute et la
+  retire seul, elle n'apparaît nulle part. Une nouvelle scène (✂) n'a plus d'amorce cachée : elle commence juste
+  après le clip d'avant et se voit dès sa première image. Durées possibles (le pas de H3) : 17k + 5 images pour
+  le premier clip et une nouvelle scène, un multiple de 17 pour un clip qui continue (cocher ou décocher
+  « continue » ramène la durée à la valeur permise la plus proche). Les temps écrits dans les textes
+  (`[Shot 2] At 00:03.000`, images clés) comptent depuis le début visible du clip.
+- **Passage de la chanson** (clip musical) : « ▶ tout le passage » (contexte compris pour un clip qui continue)
+  et « ▶ partie nouvelle », lus dans la chanson de la branche ; barres du passage dans la chanson. Les paroles du
+  clip sont dessous.
 - Un clip déjà généré (🔒, plan d'une sélection) garde les sujets et fichiers avec lesquels il a été
   fait, même si le plan les change ensuite.
 
@@ -588,6 +630,11 @@ de ce clip, avec cette graine et les mêmes réglages.
 Quand la vue descend dans une branche haute, son en-tête reste en haut à gauche de la vue tant que la
 branche y est ; l'en-tête de la branche suivante le pousse vers le haut en arrivant. L'en-tête affiché est
 toujours celui de la branche dont les prises sont en haut de la vue. Un en-tête ne sort jamais de sa bande.
+
+Chaque branche a sa propre ligne de libellés de clips (0.63.3 : numéro, nom, ↪ ou ✂, nombre de prises de la
+branche, ≡), tirée de son plan maître, et ses pointillés de coupure à ses propres coupures, sur sa seule hauteur. La
+ligne collée en haut de la vue est celle de la branche visible : elle change quand la ligne d'une autre branche
+passe dessous.
 
 ### Replier une branche
 
@@ -737,7 +784,7 @@ upscale) et envoyé quand vient son tour. La file survit à un redémarrage d'En
 
 Double-clic sur une prise d'un clip qui édite une vidéo : la grande fenêtre propose **Éditée**, **Côte à côte**
 (origine à gauche) et **Rideau** (une barre à glisser, l'origine à sa gauche). Le passage d'origine est celui de la
-prise, amorce comprise, préparé une fois à sa taille et à son cadrage ; il suit la vidéo éditée, sans son.
+prise, contexte compris, préparé une fois à sa taille et à son cadrage ; il suit la vidéo éditée, sans son.
 
 ## Agrandir avec RelayVSR (×2 / ×4, 0.55)
 
@@ -818,8 +865,7 @@ est la chanson).
 Le fichier de la prise garde tout ce que ComfyUI a fait : la **version longue** (le contexte, fin du clip qu'elle
 continue refaite ; la partie prévue ; le tampon). Les vignettes, la grande fenêtre et la comparaison montrent la
 **version courte**, ce qui va dans la vidéo assemblée. Le bouton **Version longue** de la grande fenêtre montre tout
-le fichier, ses parties marquées sur la barre (contexte et tampon hachurés, la partie en fondu enchaîné s'il y en
-a un). L'assemblage prend la partie prévue seulement, comme avant.
+le fichier, ses parties marquées sur la barre (contexte et tampon hachurés). L'assemblage prend la partie prévue seulement, comme avant.
 
 ## Upscale latent (optionnel, par branche)
 

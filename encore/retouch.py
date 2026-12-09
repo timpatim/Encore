@@ -51,9 +51,10 @@ def _frame_of(plan, index: int, kind: str, at):
         offset = int(round(float(at) * FPS))
     except (TypeError, ValueError):
         raise StudioError(_t("retouch.bad_time", index=index)) from None
-    if offset <= 0 or offset >= frames:
+    context = int(plan_core.timeline(plan)[index - 1]["context"])      # 0.64: the time counts from the visible start
+    if offset <= 0 or context + offset >= frames:
         raise StudioError(_t("retouch.bad_time", index=index))
-    return first + offset, round(offset / FPS, 3)
+    return first + context + offset, round(offset / FPS, 3)
 
 
 def export(root, name, branch_id, plan, picks, config):

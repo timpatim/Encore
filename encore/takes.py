@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 TAKE_ID_RE = re.compile(r"^s\d+_[0-9a-f]{8}$")
@@ -71,26 +72,90 @@ def all_take_ids(project: Path):
     return out
 
 
+# 0.63.4: the takes' records stay in memory; a call only lists the clip folders and reads again the records whose file
+# changed (date or size), or appeared. A record written by Encore or by hand is seen at the next call.
+_TAKES = {}            # project path -> {folder name: {take id: ((mtime_ns, size), record)}}
+_FILES = {}            # project path -> {clip index: set of file names}, as found by the last call
+_TAKES_LOCK = threading.Lock()
+READS = {"records": 0}         # records read from disk (tests)
+CHECK = os.environ.get("ENCORE_CACHE_CHECK") == "1"     # tests: a cached record changed by a caller is an error
+_SNAPSHOTS = {}
+
+
 def list_takes(project: Path, plan=None):
-    """{clip index: [record with "id"]} of every take on disk. plan: ignored (kept for the callers of
-    earlier versions)."""
-    out = {}
-    for folder in sorted((project / "takes").glob("clip_*")):
-        if not folder.is_dir() or not folder.name[5:].isdigit():
-            continue
-        records = []
-        for meta in sorted(folder.glob("*.json")):
-            take_id = meta.stem
-            if not TAKE_ID_RE.match(take_id) or not _has_latent(meta):
-                continue
+    """{clip index: [record with "id"]} of every take on disk (a record and its latent). plan: ignored (kept for the
+    callers of earlier versions). The records are shared (cache): a caller copies one before changing it."""
+    key = str(project)
+    out, files_of = {}, {}
+    try:
+        folders = sorted((e for e in os.scandir(project / "takes") if e.name.startswith("clip_") and e.name[5:].isdigit()
+                          and e.is_dir()), key=lambda e: e.name)
+    except OSError:
+        folders = []
+    with _TAKES_LOCK:
+        cache = _TAKES.setdefault(key, {})
+        for gone in set(cache) - {f.name for f in folders}:
+            del cache[gone]
+        for folder in folders:
             try:
-                record = json.loads(meta.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                entries = {e.name: e for e in os.scandir(folder.path)}
+            except OSError:
                 continue
-            record["id"] = take_id
-            records.append(record)
-        out[int(folder.name[5:])] = records
+            index = int(folder.name[5:])
+            files_of[index] = set(entries)
+            known = cache.setdefault(folder.name, {})
+            seen, records = set(), []
+            for name in sorted(entries):
+                take_id = name[:-5]
+                if not name.endswith(".json") or not TAKE_ID_RE.match(take_id) \
+                        or (take_id + ".safetensors" not in entries and take_id + ".pt" not in entries):
+                    continue
+                try:
+                    st = entries[name].stat()
+                except OSError:
+                    continue
+                stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+                hit = known.get(take_id)
+                if hit is None or hit[0] != stamp:
+                    try:
+                        record = json.loads(Path(entries[name].path).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        known.pop(take_id, None)
+                        continue
+                    READS["records"] += 1
+                    record["id"] = take_id
+                    hit = known[take_id] = (stamp, record)
+                    if CHECK:
+                        _SNAPSHOTS[(key, take_id)] = json.dumps(record, sort_keys=True)
+                elif CHECK and json.dumps(hit[1], sort_keys=True) != _SNAPSHOTS.get((key, take_id)):
+                    raise RuntimeError(f"cached take record changed by a caller: {take_id}")
+                seen.add(take_id)
+                records.append(hit[1])
+            for gone in set(known) - seen:
+                del known[gone]
+            out[index] = records
+        _FILES[key] = files_of
     return out
+
+
+_TEXTS = {}
+
+
+def read_text_cached(path: Path, encoding="utf-8"):
+    """0.63.4: the text of a small project file (plans.json, project.json), read again only when its date or size
+    changed. Raises OSError like read_text."""
+    st = os.stat(path)
+    stamp, key = (st.st_mtime_ns, st.st_size, st.st_ino), (str(path), encoding)
+    hit = _TEXTS.get(key)
+    if hit is None or hit[0] != stamp:
+        hit = _TEXTS[key] = (stamp, Path(path).read_text(encoding=encoding))
+    return hit[1]
+
+
+def has_file(project: Path, index: int, name: str):
+    """True when the clip folder had this file at the last list_takes (0.63.4: no stat per take)."""
+    files = _FILES.get(str(project), {}).get(int(index))
+    return name in files if files is not None else (clip_dir(project, index) / name).is_file()
 
 
 def read_selection(project: Path):
@@ -113,6 +178,21 @@ def write_selection(project: Path, selection):
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def followers(known, take_id):
+    """0.63: the takes that continue a take, then those that continue them… (each record's parent: the take it
+    continues; a new scene has none, so it stops there): [(clip index, take id)] in clip order."""
+    children = {}
+    for tid, (index, record) in known.items():
+        if record.get("parent"):
+            children.setdefault(record["parent"], []).append((index, tid))
+    out, todo = [], [take_id]
+    while todo:
+        for item in sorted(children.get(todo.pop(0), [])):
+            out.append(item)
+            todo.append(item[1])
+    return sorted(out)
 
 
 def _records_by_id(project: Path):
@@ -144,8 +224,8 @@ def listing(project: Path, names=None):
     for index in range(1, last + 1):
         items = []
         for record in sorted(by_clip.get(index, []), key=lambda r: r.get("saved_at", 0)):
-            _pt, _js, mp4 = take_files(project, index, record["id"])
-            preview = {"subfolder": f"takes/clip_{index:03d}", "filename": mp4.name} if mp4.is_file() else None
+            mp4 = record["id"] + ".mp4"
+            preview = {"subfolder": f"takes/clip_{index:03d}", "filename": mp4} if has_file(project, index, mp4) else None
             items.append({"id": record["id"], "record": record, "preview": preview,
                           "predecessor": predecessor(record), "branch": take_branch(record, None)})
         clips.append({"index": index, "name": names.get(index) or f"clip_{index:03d}", "takes": items,
@@ -283,7 +363,7 @@ def new_take_id(seed):
     return f"s{abs(seed)}_{secrets.token_hex(4)}"
 
 
-def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: dict):
+def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: dict, line: bool = True):
     """0.60 (branch duplication): a real copy of a take in another branch: new id, its own files (video, latent,
     record, its versions made larger), on the master line of that branch; the take before it is the copy of the one
     before (renamed: {old id: new id}), none when that one was not copied (a new scene then starts alone).
@@ -302,7 +382,10 @@ def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: 
     old_branch = st.get("branch")
     st["copy_of"] = {"take": take_id, "branch": old_branch}
     st["branch"] = branch_id
-    st["line"] = True
+    if line:
+        st["line"] = True
+    else:           # 0.63: a copy under a retake (same branch): not on the master line
+        st.pop("line", None)
     pred = st.get("predecessor")
     st["predecessor"] = renamed.get(pred) if pred else None
     if not st["predecessor"]:

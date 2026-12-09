@@ -1,5 +1,5 @@
 {
- "version": 7,
+ "version": 8,
  "project": "robot_workshop",
  "mode": "free",
  "notes": "Example plan in free mode: H3 generates picture and sound. Two images (robot, workshop) in examples/; a voice sample named 'robot' is optional.",
@@ -38,7 +38,6 @@
   }
  },
  "context_frames": 39,
- "crossfade_frames": 0,
  "clips": [
   {
    "name": "fixing_lamp",
@@ -58,7 +57,7 @@
   },
   {
    "name": "lamp_works",
-   "frames": 158,
+   "frames": 119,
    "continue": true,
    "dialogue": [
     {

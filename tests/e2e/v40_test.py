@@ -105,7 +105,7 @@ try:
     raw["files"]["source"] = {"kind": "video"}
     raw["edit_video"] = {"ref": "source", "start": 0, "end": 21.0, "instruction": "the footage becomes a cartoon"}
     clips = []
-    for n, (src, frames, cont) in enumerate(((0, 209, False), (4, 192, False), (1, 175, True), (2, 175, True)), start=1):
+    for n, (src, frames, cont) in enumerate(((0, 209, False), (4, 192, False), (1, 102, True), (2, 136, True)), start=1):
         clip = dict(c[src], frames=frames, name=f"e{n}"); clip["continue"] = cont
         clips.append(clip)
     raw["clips"] = clips

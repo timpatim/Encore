@@ -15,20 +15,21 @@ for (const bad of ["clip03_final.png", "photo.png", "clip03_fin.psd", "clip_fin.
 
 // an edited video: 3 clips cut on its shots (the 3rd continues the 2nd), a 4th after the segment
 const plan = {
-    version: 7, mode: "free", files: { source: { kind: "video" }, rue: { kind: "image", file: "refs/images/rue.png" } },
+    version: 8, mode: "free", files: { source: { kind: "video" }, rue: { kind: "image", file: "refs/images/rue.png" } },
     subjects: { rue: { kind: "place", pictures: [{ file: "rue" }] } },
     edit_video: { ref: "source", start: 0, end: 21 },
     clips: [{ name: "a", frames: 209, description: "<Video 1> @rue" }, { name: "b", frames: 192, description: "<Video 1>" },
-        { name: "c", frames: 175, continue: true, description: "<Video 1>" }, { name: "d", frames: 107, continue: true, description: "x" }],
+        { name: "c", frames: 102, continue: true, description: "<Video 1>" }, { name: "d", frames: 102, continue: true, description: "x" }],
 };
 const rows = H3.timeline(plan);
-assert.deepStrictEqual(rows.map((r) => r.context), [0, 39, 39, 39]);
+assert.deepStrictEqual(rows.map((r) => r.context), [0, 0, 39, 39]);      // 0.64: a new scene has no lead-in
 // default: the first frame of each scene (not of a clip that continues), the last frame of each clip; never clip 4
 let picks = R.picksFor(plan, [1, 2, 3, 4]);
 assert.deepStrictEqual(picks.map((p) => `${p.clip}${p.kind}`), ["1first", "1last", "2first", "2last", "3last"]);
-// one frame every 3 s of new picture, in the clips with at least 6 s of it, on the 24 fps grid
+// one frame every 3 s of new picture, in the clips with at least 6 s of it, on the 24 fps grid (0.64: times from the
+// visible start of the clip)
 picks = R.picksFor(plan, [1, 2, 3], { first: false, last: false, every: 3 });
-assert.deepStrictEqual(picks.map((p) => [p.clip, p.at]), [[1, 3], [1, 6], [2, 4.625], [2, 7.625]]);
+assert.deepStrictEqual(picks.map((p) => [p.clip, p.at]), [[1, 3], [1, 6], [2, 3], [2, 6]]);
 
 // the retouched pictures dropped: placed by their names, with what is refused and why
 const files = ["clip01_debut.png", "clip02_fin.png", "clip02_04.625s.png", "clip03_debut.png", "clip04_fin.png", "clip09_fin.png",

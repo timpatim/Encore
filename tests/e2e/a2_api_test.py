@@ -57,7 +57,7 @@ try:
     for f in (fixture("fillette.png"), fixture("rue.png")):
         call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
     master = call(S, P + "/plan?branch=b1")["plan"]
-    master["clips"][2]["continue"] = False            # clip 3: a new scene
+    master["clips"][2]["continue"] = False; master["clips"][2]["frames"] = 175     # clip 3: a new scene (0.64: 17k + 5)
     call(S, P + "/plan", {"branch": "b1", "leaf": None, "plan": master}, "PUT")
 
     # ---------------- a waiting generation: the take it will make is known (↻ before it is finished)

@@ -46,7 +46,7 @@ const H3Retouch = (() => {
             if (!row || !H3.editSlice(plan, index)) continue;
             if (first && !continues(plan, index)) out.push({ clip: index, kind: "first" });
             if (every > 0) {
-                const visible = row.context / H3.FPS, secs = row.frames / H3.FPS;
+                const visible = 0, secs = row.shown / H3.FPS;      // 0.64: times from the visible start
                 if (secs - visible >= 2 * every)
                     for (let t = visible + every; t < secs - 0.25; t += every) out.push({ clip: index, kind: "key", at: Math.round(t * H3.FPS) / H3.FPS });
             }

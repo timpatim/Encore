@@ -93,6 +93,107 @@ const H3Sections = (() => {
     function autosize(ta) {
         ta.style.height = "auto";
         ta.style.height = Math.max(ta.scrollHeight + 2, ta.classList.contains("sx-one") ? 30 : 44) + "px";
+        if (ta._hlSync) ta._hlSync();
+    }
+
+    // ------------------------------------------------------------------ 0.63.1: the text coloured
+    // @subjects (by kind; unknown ones marked), the speaker mark (S), the lines <d>…</d> (their [Language] dimmed),
+    // [Shot N], the times (At 00:03.600), the words of the trade (shot sizes, camera moves, sound); in H3's prompt
+    // its <Picture N> / <Audio N> and its section names
+    const HL_WORDS = ["extreme close-up", "medium close-up", "close-up", "medium-wide shot", "medium shot", "extreme wide shot",
+        "wide shot", "over-the-shoulder", "two-shot", "POV", "tracking shot", "push in", "pushes in", "pull back", "pulls back",
+        "zoom in", "zooms in", "zoom out", "zooms out", "dolly", "crane", "handheld", "static camera", "slowly glides", "glides",
+        "pan", "pans", "tilt", "tilts", "Instrumental", "nobody sings", "nobody speaks", "No music at all", "silence",
+        "The shot ends with"];
+    const escHl = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const HL_WORD_SRC = "(?<![\\p{L}\\p{N}_-])(?:" + HL_WORDS.slice().sort((a, b) => b.length - a.length)
+        .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")(?![\\p{L}\\p{N}_-])";
+    const HL_PARTS = [
+        "(?<mention>(?<![\\p{L}\\p{N}_@])@([\\p{L}\\p{N}](?:[\\p{L}\\p{N}_-]*[\\p{L}\\p{N}_])?))(?<speaker>\\s*\\(S\\d*\\))?",
+        "(?<shot>\\[Shot \\d+\\])",
+        "(?<time>(?:\\bAt )?\\b\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?\\b)",
+        "(?<word>" + HL_WORD_SRC + ")",
+    ];
+    const HL_H3 = ["(?<ref><(?:Picture|Audio|Video|Subject) \\d+>|<video sound>)",
+        "(?<section>^(?:subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music):)"];
+    const hlRe = { plain: new RegExp(HL_PARTS.join("|"), "gimu"), h3: new RegExp(HL_PARTS.concat(HL_H3).join("|"), "gimu") };
+    function hlPlain(text, subjects, h3) {
+        let out = "", at = 0;
+        for (const m of text.matchAll(h3 ? hlRe.h3 : hlRe.plain)) {
+            out += escHl(text.slice(at, m.index));
+            const g = m.groups;
+            if (g.mention) {
+                const s = subjects ? subjects[m[2]] : undefined;
+                out += s ? `<span class="hl-at hl-k-${escHl(s.kind || "person")}">${escHl(g.mention)}</span>` : `<span class="hl-at hl-unknown">${escHl(g.mention)}</span>`;
+                if (g.speaker) out += `<span class="hl-speaker">${escHl(g.speaker)}</span>`;
+            } else if (g.shot) out += `<span class="hl-shot">${escHl(g.shot)}</span>`;
+            else if (g.time) out += `<span class="hl-time">${escHl(g.time)}</span>`;
+            else if (g.word) out += `<span class="hl-word">${escHl(g.word)}</span>`;
+            else if (g.ref) out += `<span class="hl-ref">${escHl(g.ref)}</span>`;
+            else if (g.section) out += `<span class="hl-section">${escHl(g.section)}</span>`;
+            else out += escHl(m[0]);
+            at = m.index + m[0].length;
+        }
+        return out + escHl(text.slice(at));
+    }
+    // the HTML of a text coloured (subjects: the plan's, for their kinds); opts.h3: H3's prompt
+    function highlight(text, subjects, opts = {}) {
+        text = String(text ?? "");
+        let out = "", at = 0;
+        for (const m of text.matchAll(/<d>([\s\S]*?)(<\/d>|$)/g)) {
+            if (!m[0]) break;
+            out += hlPlain(text.slice(at, m.index), subjects, opts.h3);
+            const lang = /^(\s*)(\[[^\]\n]{1,30}\])/.exec(m[1]);
+            const inner = lang ? escHl(lang[1]) + `<span class="hl-lang">${escHl(lang[2])}</span>` + escHl(m[1].slice(lang[0].length)) : escHl(m[1]);
+            out += `<span class="hl-d"><span class="hl-tag">&lt;d&gt;</span>${inner}` + (m[2] ? `<span class="hl-tag">&lt;/d&gt;</span>` : "") + "</span>";
+            at = m.index + m[0].length;
+        }
+        return out + hlPlain(text.slice(at), subjects, opts.h3);
+    }
+    // a textarea coloured: the same text drawn behind it (same font, wrapping and padding), its own text transparent;
+    // the autocompletion, the drops and the caret stay the textarea's
+    function colorize(ta, getSubjects, opts = {}) {
+        const back = h("div", { class: "hl-back", "aria-hidden": "true" });
+        const wrap = h("div", { class: "hl-wrap" + (opts.h3 ? " hl-h3" : "") });
+        ta.classList.add("hl-ta");
+        const draw = () => { back.innerHTML = highlight(ta.value, getSubjects(), opts) + "\n"; back.scrollTop = ta.scrollTop; };
+        const copyBox = () => {
+            const cs = getComputedStyle(ta);
+            for (const k of ["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "wordSpacing", "paddingTop", "paddingRight",
+                "paddingBottom", "paddingLeft", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "tabSize", "textIndent"]) back.style[k] = cs[k];
+        };
+        ta._hlSync = () => { copyBox(); draw(); };
+        ta.addEventListener("input", draw);
+        ta.addEventListener("scroll", () => { back.scrollTop = ta.scrollTop; });
+        requestAnimationFrame(() => { if (ta.isConnected) { copyBox(); draw(); } });
+        wrap.append(back, ta);
+        draw();
+        return wrap;
+    }
+
+    // ------------------------------------------------------------------ 0.63.1: the clips a subject is used in
+    // (what H3 gets for each clip: H3.clipSubjects — its @mentions, its dialogue's speakers, its subject settings)
+    function usage(plan) {
+        const out = {};
+        (plan.clips || []).forEach((c, i) => { for (const n of H3.clipSubjects(plan, c, i + 1)) (out[n] = out[n] || []).push(i + 1); });
+        return out;
+    }
+    // [2, 5, 7, 8, 9] -> clickable « 2, 5, 7–9 »
+    function usageLine(ctx, list, onEnter, onLeave) {
+        const box = h("div", { class: "sx-uses-clips hint" });
+        if (!list || !list.length) { box.append(_t("sx.used_in_none")); return box; }
+        box.append(_t("sx.used_in", { count: list.length }) + " ");
+        const runs = [];
+        for (const k of list) { const last = runs[runs.length - 1]; if (last && k === last[1] + 1) last[1] = k; else runs.push([k, k]); }
+        runs.forEach(([a, b], i) => {
+            if (i) box.append(", ");
+            const link = (k, text) => h("a", { href: "#", class: "sx-uses-clip", title: _t("sx.used_in_go", { index: k }),
+                onclick: (e) => { e.preventDefault(); if (ctx.selectClip) ctx.selectClip(k); } }, text);
+            if (a === b) box.append(link(a, String(a)));
+            else box.append(link(a, String(a)), b === a + 1 ? ", " : "–", link(b, String(b)));
+        });
+        if (onEnter) { box.addEventListener("mouseenter", onEnter); box.addEventListener("mouseleave", onLeave); }
+        return box;
     }
 
     // ------------------------------------------------------------------ "@" completion
@@ -400,7 +501,8 @@ const H3Sections = (() => {
             attachAc(t, getItems);
             acceptDrops(t);
             requestAnimationFrame(() => autosize(t));
-            return h("div", { class: "sx-box", "data-field": key }, h("div", { class: "sx-head" }, h("span", { class: "sx-code" }, label), h("span", { class: "sx-hint" }, hint)), t);
+            return h("div", { class: "sx-box", "data-field": key }, h("div", { class: "sx-head" }, h("span", { class: "sx-code" }, label), h("span", { class: "sx-hint" }, hint)),
+                colorize(t, () => (ctx.plan || {}).subjects || {}));
         };
         if (ctx.edits) {
             // 0.52.4: a clip that edits a video: the common instruction (in the summary of every edited clip), read-only here
@@ -447,7 +549,7 @@ const H3Sections = (() => {
             s.append(h("div", { class: "sx-row sx-hint" }, _t("sx.keyframe_at"), at, "s"));
             return s;
         });
-        const secs = H3.isRun(c.frames) ? c.frames / H3.FPS : 0;
+        const secs = Number.isInteger(c.frames) && c.frames > 0 ? c.frames / H3.FPS : 0;     // 0.64: visible length
         return h("div", { class: "sx-box sx-anchors" },
             h("div", { class: "sx-head" }, h("span", { class: "sx-code" }, _t("sx.anchors")), h("span", { class: "sx-hint" }, _t("sx.anchors_hint"))),
             h("div", { class: "sx-anchor-row" },
@@ -527,7 +629,8 @@ const H3Sections = (() => {
         ta.addEventListener("input", () => { c.prompt_override = ta.value; autosize(ta); ctx.changed(false); });
         attachAc(ta, () => items(ctx));
         requestAnimationFrame(() => autosize(ta));
-        card.append(h("div", { class: "hint" }, _t(override ? "sx.h3_hint_override" : "sx.h3_hint")), legend, made || override ? ta : h("div", { class: "hint" }, _t("sx.composing")));
+        card.append(h("div", { class: "hint" }, _t(override ? "sx.h3_hint_override" : "sx.h3_hint")), legend,
+            made || override ? colorize(ta, () => (ctx.plan || {}).subjects || {}, { h3: true }) : h("div", { class: "hint" }, _t("sx.composing")));
         drawLegend(ctx, legend);
     }
     function drawLegend(ctx, node) {
@@ -619,6 +722,7 @@ const H3Sections = (() => {
         if (ctx.free && !frozen) dropFile(voice, "voice", (rel) => { voice.append(h("option", { value: rel, selected: true }, rel.split("/").pop())); voice.value = rel; }, { single: true });
         const body = h("div", { class: "sx-subject-form" },
             h("div", { class: "grid2" }, h("label", {}, _t("sx.subject_name")), nameIn, h("label", {}, _t("sx.subject_kind")), kind),
+            isNew ? null : usageLine({ ...ctx, selectClip: (k) => { overlay.remove(); if (ctx.selectClip) ctx.selectClip(k); } }, usage(plan)[name]),
             h("label", {}, _t("sx.subject_desc")), desc,
             h("label", {}, _t("sx.subject_pictures")), h("div", { class: "hint" }, _t("sx.subject_pictures_hint")), pics,
             h("label", {}, _t("sx.subject_voice")), h("div", { class: "sx-row" }, voice,
@@ -676,15 +780,18 @@ const H3Sections = (() => {
         // subjects of the plan
         const subjects = plan.subjects || {};
         const used = ctx.clip ? H3.clipSubjects(plan, ctx.clip, ctx.index) : [];
+        const where = usage(plan);
         const list = Object.entries(subjects).map(([n, s]) => {
             const thumbs = (s.pictures || []).map((p) => { const rel = (plan.files[p.file] || {}).file; return rel && media.fileUrl ? zoom(h("img", { src: media.fileUrl(rel), alt: "", title: p.role || "", class: "sx-mini" }), p.role || rel.split("/").pop())
                 : h("span", { class: "sx-mini sx-mini-missing", title: _t("sx.missing_picture_title", { label: p.file }) }, "?"); });
-            return h("div", { class: `sx-lib-subject${used.includes(n) ? " in-clip" : ""}`, "data-subject": n },
+            const lit = () => ctx.lightClips && ctx.lightClips(where[n] || []), unlit = () => ctx.lightClips && ctx.lightClips([]);
+            return h("div", { class: `sx-lib-subject${used.includes(n) ? " in-clip" : ""}`, "data-subject": n, onmouseenter: lit, onmouseleave: unlit },
                 h("span", { class: "sx-chip sx-chipS", draggable: "true", ondragstart: dragText("@" + n), title: _t("sx.drag_subject") }, `${KIND_ICON[s.kind || "person"]} @${n}`),
                 h("span", { class: "sx-lib-thumbs" }, ...thumbs, s.voice ? h("span", { title: _t("sx.has_voice") }, "🎙") : null),
                 h("button", { class: "small sx-edit", title: (ctx.frozenSubjects || []).includes(n) ? _t("sx.subject_frozen_short") : _t("sx.edit_subject"), onclick: () => editSubject(ctx, n) },
                     (ctx.frozenSubjects || []).includes(n) ? "🔒" : "✎"),
-                h("div", { class: "sx-desc" }, s.description || ""));
+                h("div", { class: "sx-desc" }, s.description || ""),
+                usageLine(ctx, where[n]));
         });
         side.append(sect(_t("sx.library_subjects"),
             h("div", { class: "hint" }, _t("sx.library_subjects_hint")),
@@ -767,6 +874,7 @@ const H3Sections = (() => {
     }
 
     return {
+        highlight, colorize, usage,
         fileLabel, pruneFiles, renameSubject, useOf, setUse, inheritedClip,
         render, palette, refreshChecks, refreshCompose, editSubject, closeAc, attachAc, acceptDrops, KIND_ICON,
     };

@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import plan_core, takes
 
-STUDIO_VERSION = "0.62.6"
+STUDIO_VERSION = "0.64.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESOURCE_KINDS = {
     "images": (".png", ".jpg", ".jpeg", ".webp", ".bmp"),
@@ -310,7 +310,7 @@ def _write_json(path: Path, data):
 
 
 def _read_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return json.loads(takes.read_text_cached(path, "utf-8-sig"))
 
 
 def check_name(name: str) -> str:
@@ -347,7 +347,7 @@ def safe_filename(name: str) -> str:
 # --------------------------------------------------------------------------- projects
 def skeleton_plan(name: str, mode: str):
     plan = {"version": plan_core.PLAN_VERSION, "project": name, "mode": mode, "files": {}, "subjects": {},
-            "context_frames": 39, "crossfade_frames": 0, "clips": []}
+            "context_frames": 39, "clips": []}
     if mode == "music_video":
         plan["song"] = {"file": "", "duration_seconds": 60}
     clip = {"name": "clip_001", "frames": 209, "continue": False, "summary": "...",
@@ -371,7 +371,7 @@ def create_project(root, name: str, mode: str, defaults=None):
     defaults = dict(defaults or DEFAULT_SETTINGS)
     first = defaults.pop("first_branch_size", list(DEFAULT_BRANCH_SIZE))
     first_ref = defaults.pop("first_branch_ref_size", DEFAULT_REF_SIZE)
-    _write_json(path / "project.json", {"studio_version": STUDIO_VERSION, "created": now,
+    _write_json(path / "project.json", {"studio_version": STUDIO_VERSION, "format": PROJECT_FORMAT, "created": now,
                                         "settings": strip_branch_keys(migrate_settings(defaults)),
                                         "first_branch_size": first, "first_branch_ref_size": first_ref,
                                         "legacy_ref_image_size": "match", "branches": [],
@@ -393,6 +393,11 @@ def list_projects(root):
         item = {"name": child.name, "mode": None, "clips": 0, "updated": 0}
         try:
             meta = _read_json(child / "project.json")
+            if too_old(meta):
+                item["error"] = _t("projects.too_old_short", version=meta.get("studio_version") or "?")
+                item["too_old"] = True
+                out.append(item)
+                continue
             first = (meta.get("branches") or [{}])[0].get("id")
             plan = plans.load(child)["masters"].get(first) or {}
             item["mode"] = plan_core.plan_mode(plan) if plan else None
@@ -443,9 +448,19 @@ def delete_project(root, name, comfy_dir=None):
     return dict(summary, deleted=True, comfy_removed=removed)
 
 
+PROJECT_FORMAT = 8      # 0.64: visible clip lengths (plan v8); a project made before cannot be opened
+
+
+def too_old(meta) -> bool:
+    return int((meta or {}).get("format") or 0) < PROJECT_FORMAT
+
+
 def read_meta(path: Path):
-    """project.json (projects made before 0.42 are not read: they are recreated by importing their plan)."""
+    """project.json. 0.64: a project made before 0.64 (its plans and takes count the overlap of every clip) is not
+    read: it is made again by importing its plan (converted)."""
     meta = _read_json(path / "project.json")
+    if too_old(meta):
+        raise StudioError(_t("projects.too_old", name=path.name, version=meta.get("studio_version") or "?"), code="too_old")
     meta.setdefault("branches", [])
     for branch in meta["branches"]:
         if branch.get("ref_image_size") not in REF_SIZES:
@@ -458,6 +473,12 @@ def read_meta(path: Path):
 # What the video is: music video or free, made from no video, continuing one or editing one, and the context between
 # clips. The same for every branch (the plans carry it in their header); it can change while the project has no take.
 VIDEO_KINDS = ("none", "continue", "edit")
+
+
+def _snap_length(clip, continues):
+    """0.64: a clip whose link changes gets the nearest visible length of its new kind (17k + 5 / 17k)."""
+    if isinstance(clip.get("frames"), int) and not isinstance(clip.get("frames"), bool):
+        clip["frames"] = plan_core.snap_visible(clip["frames"], continues)
 
 
 def plan_essence(plan):
@@ -509,16 +530,19 @@ def apply_essence(plan, essence):
             refs.pop(ref, None)
             if clips:
                 clips[0]["continue"] = False
+                _snap_length(clips[0], False)
         elif want == "continue":
             refs[ref] = {"kind": "video", "note": _t("plan.start_video_ref_desc")}
             plan["start_video"] = {"ref": ref, "start": (old or {}).get("start", 0), "end": (old or {}).get("end", 4)}
             if clips:
                 clips[0]["continue"] = True
+                _snap_length(clips[0], True)
         else:
             refs[ref] = {"kind": "video", "note": _t("plan.edit_video_ref_desc")}
             plan["edit_video"] = {"ref": ref, "start": (old or {}).get("start", 0), "end": (old or {}).get("end", 10)}
             if clips:
                 clips[0]["continue"] = False
+                _snap_length(clips[0], False)
         plan["files"] = refs
     return plan
 
@@ -918,7 +942,7 @@ def read_plan_file(data: bytes, filename: str):
         raise StudioError(_t("projects.is_not_a_readable_json_file", filename=filename, exc=exc)) from exc
     if not isinstance(plan, dict) or not isinstance(plan.get("clips"), list):
         raise StudioError(_t("projects.does_not_look_like_an_h3", filename=filename))
-    return strip_seeds(plan)
+    return strip_seeds(plan_core.upgrade(plan))      # 0.64: a version 7 plan is converted (visible lengths)
 
 
 def new_branch(root, name, how="empty", source=None, leaf=None, upto=None, data: bytes = None, filename="plan.json",

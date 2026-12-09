@@ -4,6 +4,90 @@ Versions d'Encore (appelé H3 Studio jusqu'à la 0.16). Chaque version est livr�
 `Encore_vX.Y.zip`. Depuis la 0.50, Encore n'a plus besoin du plugin ComfyUI ComfyUI-H3-ClipPlan (jusqu'à la
 0.49 : 4.0 ou plus récent).
 
+## 0.64.0
+
+- **Les durées de clips sont les durées visibles.** La durée d'un clip, dans le plan et dans l'éditeur, est ce qu'il
+  ajoute à la vidéo. Le recouvrement d'un clip qui continue le précédent (39 images par défaut) est ajouté et retiré
+  par Encore seul : il n'apparaît plus nulle part (éditeur, frise, cases des prises). Durées possibles : 17k + 5
+  images pour le premier clip et une nouvelle scène, un multiple de 17 pour un clip qui continue ; cocher ou
+  décocher « continue » ramène la durée à la valeur permise la plus proche.
+- **Plus d'amorce cachée.** Une nouvelle scène (✂) commence juste après le clip d'avant et se voit dès sa première
+  image : plus de 1,6 s générées puis jetées, plus de phrase « hidden lead-in » dans le prompt (H3 ne la suivait
+  pas : la scène démarrait dès l'image 0 et son début était coupé).
+- **Les temps des textes comptent depuis le début visible** (`[Shot 2] At 00:03.000`, images clés, images à
+  retoucher) : pour un clip qui continue, Encore leur ajoute le contexte en composant le prompt.
+- **Fondu enchaîné supprimé** (réglage « Fondu aux raccords » du plan) : coupes franches partout. Le fondu des
+  visages affinés aux raccords reste.
+- **Format de plan v8.** Un plan v7 importé est converti : un clip qui continue perd son contexte de sa durée, une
+  nouvelle scène garde la sienne. **Les projets créés avant la 0.64 ne s'ouvrent plus** (un message le dit) :
+  recréez-les en important leur plan.
+- Le skill `h3-clip-plan`, la spécification du plan, son schéma et le prompt système pour LLM suivent le format v8.
+
+## 0.63.5
+
+- **Correction : « chaîne de prises cassée » après une suppression.** Une nouvelle scène (✂) dont la prise d'avant
+  a été supprimée reste seule : la sélection et l'arbre la traitaient déjà ainsi, mais la vérification de la chaîne
+  la refusait quand rien de choisi avant elle ne prenait le relais. Relancer un clip après elle sur le plan maître,
+  ou assembler depuis la fin, échouait alors (« the chain of takes is broken at … »). Elle commence maintenant la
+  chaîne. Son lien vers la prise supprimée est gardé : la prise restaurée depuis la corbeille, la chaîne complète
+  revient.
+
+## 0.63.4
+
+- **Plus rapide avec beaucoup de branches et de prises.** Le serveur relisait sur le disque tous les fichiers de prises
+  du projet plusieurs fois par requête (une fois par branche pour l'écran des prises) : avec 30 clips et 4 branches,
+  une modification se comptait en secondes. Les prises restent maintenant en mémoire ; à chaque requête, Encore ne
+  liste que les dossiers de clips et ne relit que les fichiers ajoutés ou modifiés. `plans.json` et `project.json`
+  de même. Une prise ajoutée, déplacée ou supprimée à la main dans le dossier est vue à la requête suivante.
+
+## 0.63.3
+
+- **Des libellés de clips par branche.** Sur l'écran des prises, chaque branche a sa propre ligne de libellés (numéro,
+  nom du clip, ↪ ou ✂, nombre de prises de la branche, ≡) au-dessus de ses prises, tirée de son plan maître : deux
+  branches aux plans différents n'affichent plus les noms et les coupures de la sélection. La ligne collée en haut de
+  l'écran est celle de la branche visible ; elle change quand la ligne d'une autre branche passe dessous (qui
+  disparaît alors pour ne pas apparaître deux fois). Les pointillés de coupure ne courent plus que sur la hauteur de
+  leur branche, à ses propres coupures. ≡ sur un libellé d'une branche montre le clip de son plan.
+
+## 0.63.2
+
+- **Une commande en cours bloque la page.** Quand un clic (ou Entrée) envoie une commande au serveur — lancer,
+  supprimer, enregistrer… —, toute la page est bloquée jusqu'à la réponse : plus aucun clic, aucune saisie, aucune
+  valeur ne peut changer, et la commande ne peut pas partir deux fois. Après 0,3 s l'écran s'assombrit avec un
+  indicateur (le bouton cliqué est souligné s'il est encore là) ; après 2 s, « Le serveur traite la demande… N s ».
+  Les lectures et les enregistrements faits pendant la frappe ne bloquent pas.
+
+## 0.63.1
+
+- **Plan coloré.** Les champs du clip (résumé, description, son, musique) et l'onglet Prompt H3 colorent leur texte :
+  les `@sujets` selon leur genre (un `@nom` inconnu en rouge souligné), la marque d'orateur `(S)`, les répliques
+  `<d>…</d>` sur un fond léger (leur `[Langue]` atténuée), `[Shot N]` et les repères de temps (`At 00:03.600`), les
+  mots du métier (valeurs de plan, mouvements de caméra, « Instrumental », « No music at all », « The shot ends
+  with »…), et dans le prompt H3 ses `<Picture N>` / `<Audio N>` et ses titres de sections. Les champs restent de
+  vrais champs (autocomplétion @, dépôts, curseur) : le texte coloré est dessiné dessous, à l'identique. La fenêtre
+  ≡ du plan d'une prise colore ses textes aussi.
+- **Les clips d'un sujet.** Chaque sujet de la liste du plan dit dans quels clips il est utilisé (« Dans 4 clip(s) :
+  2, 5, 7–9 » : ses @mentions, les orateurs du dialogue, les réglages de sujet du clip) ; un numéro ouvre le clip, le
+  survol surligne ces clips dans la liste à gauche. La même ligne dans la fenêtre ✎ du sujet.
+
+## 0.63.0
+
+- **Refaire en gardant la suite (↻⇥).** Une prise que le clip suivant continue peut être refaite sans perdre ce qui
+  la suit : une nouvelle prise du même clip, sœur de l'ancienne, avec le plan actuel du clip et une nouvelle graine,
+  **verrouillée aux deux bouts**. Son début continue la même prise que l'ancienne ; sa fin est la fin de l'ancienne
+  (les images que ses suites ont reprises en contexte, ré-encodées et remises à leur place par le nœud vidéo
+  existante de MultiRef) ; H3 ne refait que le milieu. Le son des deux bouts est gardé en mode libre (avec un fondu
+  de 8 pas de chaque côté), toute la chanson en clip musical ; avec l'upscale latent, les deux passes gardent les
+  deux bouts. Testé à la main : le milieu change (même avec un autre geste dans le texte) et rejoint naturellement
+  la fin gardée.
+- Une fois la prise faite, **les prises qui suivaient l'ancienne sont recopiées après elle**, jusqu'à la première
+  coupure : tout l'arbre (par défaut) ou seulement la chaîne sélectionnée, au choix dans la fenêtre. Les copies
+  gardent leurs fichiers, leurs versions agrandies, leurs visages affinés et le plan d'après elles, et sont marquées
+  ⧉ comme les copies de branche. L'ancienne prise et sa descendance restent ; la sélection passe sur la nouvelle et
+  la copie de la chaîne choisie avant.
+- Refusé, avec la raison, quand rien ne continue la prise, quand la durée du clip a changé dans le plan, quand son
+  réglage « continue » a changé ou que la branche n'est plus à la taille de la prise.
+
 ## 0.62.6
 
 - **Page mobile : les infos de génération.** Un bouton **ⓘ** sur chaque ligne de la file (en cours, en attente,

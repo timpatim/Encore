@@ -306,6 +306,10 @@ of your own, with its token if it is protected) and a topic, then « Send a test
   card deletes it **for good** (no trash): the confirmation counts its takes, assembled videos and size
   on the disk; its copies in ComfyUI's `input` and `output` folders go too. Refused while one of its
   generations or assemblies is waiting or running.
+- **Projects made before 0.64**: their plans and takes counted the overlap in the clip lengths. They stay in the
+  list with a message but no longer open: make them again by importing their plan, which is converted
+  automatically (a clip that continues loses its 39 frames of context, a new scene keeps its length, without
+  lead-in).
 - **Import a plan…** (on the master plan screen of a branch): the file replaces the master plan of a
   branch that has no take yet; greyed once the branch has takes (make a new branch « from a plan file »).
   The seeds of the file are ignored. While the project has no take, the plan's mode, video and context
@@ -364,7 +368,8 @@ settings) stay in the row above:
 **Plans of a branch.** A branch has a master plan and a **master line**: the takes made from the master
 plan itself, one per clip, in a row at the top of its band (« master plan » tag), followed by empty boxes
 for the clips not generated yet. A box of the line is generated once, in order (the first empty one is
-clicked, or ▶▶): a change is made with **↻ new take…**, which makes a fork. After a take of the line comes
+clicked, or ▶▶): a change is made with **↻ new take…**, which makes a fork (0.63: **↻⇥**, see « Make again keeping
+what follows » below). After a take of the line comes
 the master plan itself. Each other take has the plan of what comes after it (its *suite*): a new take of
 clip k records the clips k+1 to the end it was launched with. The plan of a
 twig is the frozen part of each of its takes, then the suite of its last take. Nothing is copied: a
@@ -372,9 +377,38 @@ fork references the takes it continues. Once a branch has a take, the plan setti
 its takes inconsistent (mode, start or edited video, context) are frozen; assembly options (start
 video in the final video, sound and common instruction of an edit) are not.
 
+### Make again keeping what follows (0.63)
+
+On a take the next clip continues, **↻⇥** (on hover) launches a **new take of the same clip, sister of it**, with the
+clip's current plan (the twig's at that place: to change the text, edit the plan after the take before, as for any new
+take) and a new seed. It is **kept at both ends**: its start continues the same take, its end is **the end of the
+take made again** (the frames what follows took as context, put back at their place); H3 makes the middle only. The
+sound of both ends is kept in free mode, the whole song in a music video; the latent upscale keeps both ends in its two
+passes.
+
+The window asks what to copy once the take is made: **the whole tree** of the takes that continued the old one (by
+default) or **only the selected chain**, up to the first new scene (a new scene is only timed: the selection puts it
+after either). The takes copied (files, versions made larger, faces refined, plans after them) follow the new take,
+marked ⧉; the old one and what follows it stay: the chain is chosen by the selection, which goes through the copy of
+the chain chosen before.
+
+Refused (the message says why) when nothing continues the take, when the clip's length in the plan is no longer its
+own, when its « continue » setting changed or the branch is no longer at its size. The text must be able to **reach
+the end** kept in the time left.
+
+When a click sends a command to the server, the page is blocked until its answer (0.63.2): the screen dims after
+0.3 s, « The server is working on it… » shows after 2 s; nothing can change meanwhile.
+
 Three columns: the clip list, the clip editor, and on the right the library (subjects of the plan,
-files of the project, stock sentences) and the checks. The plan settings (mode, context, crossfade,
+files of the project, stock sentences) and the checks. The plan settings (mode, context,
 song, video) are in **⚙ Plan settings**.
+
+0.63.1: the clip's texts and H3's prompt are **coloured**: the `@subjects` by kind (an unknown one red and
+underlined), the speaker mark `(S)`, the lines `<d>…</d>` (their `[Language]` dimmed), `[Shot N]` and the times, the
+words of the trade (shot sizes, camera moves, « Instrumental », « The shot ends with »…), in H3's prompt its
+`<Picture N>` / `<Audio N>` and section names; the plan window of a take too. Each subject of the list (and its
+window) says **the clips it is used in** (« In 4 clip(s): 2, 5, 7–9 »: what H3 gets for each clip — its @mentions,
+its dialogue's speakers, its subject settings); a number goes to the clip, hovering lights them in the clip list.
 
 **Subjects and files.** A plan has **subjects**: a character, a place, an object, an outfit, a style, an
 action or a pose. Each one has a name (`@robot`), a kind, a description in English, as many pictures as
@@ -421,9 +455,15 @@ fields no longer change it; « Back to the composed prompt » undoes that. In a 
 
 - **« ↺ from the previous clip »** on the style, the sound and the music.
 - **+ clip** takes over the subjects and the texts of the selected clip; ▾ offers an empty clip.
-- **Passage of the song** (music video): « ▶ whole passage » (overlap included) and « ▶ new part »,
-  played from the branch's song; bars of the passage in the song and of the overlap. The clip
-  lyrics are below.
+- **Length** (0.64): a clip's length is what it adds to the video, nothing else. A clip that continues the
+  previous one is generated with the end of that clip before it (39 frames by default): Encore adds and removes
+  it by itself, it shows nowhere. A new scene (✂) has no hidden lead-in any more: it starts right after the clip
+  before it and shows from its first frame. Possible lengths (H3's step): 17k + 5 frames for the first clip and a
+  new scene, a multiple of 17 for a clip that continues (ticking or unticking « continues » brings the length to
+  the nearest allowed value). Times written in the texts (`[Shot 2] At 00:03.000`, keyframes) count from the
+  clip's visible start.
+- **Passage of the song** (music video): « ▶ whole passage » (context included for a clip that continues) and
+  « ▶ new part », played from the branch's song; bars of the passage in the song. The clip lyrics are below.
 - A clip already generated (🔒, plan of a selection) keeps the subjects and files it was made with,
   even if the plan changes them afterwards.
 
@@ -558,6 +598,10 @@ with this seed and the same settings.
 When the view scrolls down a tall branch, its header stays at the top left of the view while the branch
 is there; the next branch's header pushes it up as it arrives. The header shown is always that of the
 branch whose takes are at the top of the view. A header never leaves its own band.
+
+Each branch has its own row of clip labels (0.63.3: number, name, ↪ or ✂, the branch's take count, ≡), from its
+master plan, and its dashed cut lines at its own cuts, along its own height only. The row pinned at the top of the
+view is the visible branch's: it changes when another branch's row goes under it.
 
 ### Folding a branch
 
@@ -699,7 +743,7 @@ upscale) and sent when its turn comes. The queue survives an Encore restart.
 ## Comparing an edited take with the original (0.55.1)
 
 Double-click a take of a clip that edits a video: the large window offers **Edited**, **Side by side** (original on
-the left) and **Curtain** (a bar to drag, the original on its left). The original passage is the take's, lead-in
+the left) and **Curtain** (a bar to drag, the original on its left). The original passage is the take's, context
 included, made once at its size and framing; it follows the edited video, without sound.
 
 ## Upscaling with RelayVSR (×2 / ×4, 0.55)
@@ -777,7 +821,7 @@ yet (a note says so). In a music video nothing changes (the song is the sound).
 The take's file keeps everything ComfyUI made: the **long version** (the context, the end of the clip it continues,
 made again; the planned part; the buffer). Thumbnails, the large viewer and the comparison show the **short
 version**, what goes into the assembled video. The viewer's **Long version** button shows the whole file, its parts
-marked on its bar (context and buffer hatched, the crossfade part when there is one). The assembly takes the planned
+marked on its bar (context and buffer hatched). The assembly takes the planned
 part only, as before.
 
 ## Latent upscale (optional, per branch)

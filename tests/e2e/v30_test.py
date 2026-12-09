@@ -64,7 +64,7 @@ try:
     plan = call(S, P)["plan"]
     plan["files"]["intro"] = {"kind": "video"}
     plan["start_video"] = {"ref": "intro", "start": 0.5, "end": 6.0}
-    plan["clips"][0]["continue"] = True
+    plan["clips"][0]["continue"] = True; plan["clips"][0]["frames"] = 204
     saved = call(S, P + "/plan", plan, "PUT")
     check("plan saved in the current version without error", saved["plan"]["version"] == plan_core.PLAN_VERSION and not saved["validation"]["errors"], saved.get("validation"))
     call(S, P + "/branches/b1", {"refs": {"fillette": {"image": "refs/images/fillette.png"}, "rue": {"image": "refs/images/rue.png"}}}, "PUT")

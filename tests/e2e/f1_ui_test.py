@@ -35,7 +35,7 @@ call(S, P + "/import-plan?filename=rue.json", raw=open(fixture("rue_test_v1.plan
 for f in (fixture("fillette.png"), fixture("rue.png")):
     call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
 master = call(S, P + "/plan?branch=b1")["plan"]
-master["clips"][2]["continue"] = False            # 1 → 2 | 3 → 4 | 5
+master["clips"][2]["continue"] = False; master["clips"][2]["frames"] = 175     # 1 → 2 | 3 → 4 | 5
 call(S, P + "/plan", {"branch": "b1", "leaf": None, "plan": master}, "PUT")
 call(S, P + "/branches/b1/fill", {"dry_run": False, "assemble": False}); drain()
 t = {int(c["index"]): x["id"] for c in call(S, P + "/takes")["clips"] for x in c["takes"]}

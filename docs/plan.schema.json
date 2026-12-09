@@ -15,7 +15,7 @@
   },
   "properties": {
     "version": {
-      "const": 7
+      "const": 8
     },
     "project": {
       "type": "string",
@@ -70,13 +70,7 @@
         243
       ],
       "default": 39,
-      "description": "Frames shared between a clip and the end of the previous one. Keep 39. In free mode only 39, 90, 141, 192, 243 are allowed."
-    },
-    "crossfade_frames": {
-      "type": "integer",
-      "minimum": 0,
-      "default": 0,
-      "description": "0 = hard cut between clips. Up to context_frames = linear blend over that many frames at every seam."
+      "description": "Frames of the previous clip a 'continue' clip is generated from (added before it, not counted in its 'frames'). Keep 39. In free mode only 39, 90, 141, 192, 243 are allowed."
     },
     "seed": {
       "type": "integer",
@@ -127,8 +121,8 @@
           },
           "frames": {
             "type": "integer",
-            "minimum": 56,
-            "description": "Raw clip length at 24 fps. Must equal 17k + 5 (56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226, 243, ...). Includes the context_frames overlap for every clip except the first."
+            "minimum": 17,
+            "description": "Visible clip length at 24 fps: what the clip adds to the video. 17k + 5 (56, 73, 90, ... 209, 226, 243) for clip 1 and a new scene; a multiple of 17 (34, 51, ... 204, 221) for a 'continue' clip, which Encore generates with context_frames of the previous clip before it."
           },
           "continue": {
             "type": "boolean",

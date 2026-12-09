@@ -114,7 +114,7 @@ try:
             await page.evaluate("H3Editor.state.plan.edit_video.instruction = 'the footage becomes a hand-drawn cartoon'")   # 0.38: {edit}
             plan = await page.evaluate("H3Editor.state.plan")
             shape = [[c["frames"], c["continue"]] for c in plan["clips"]]
-            check("cut on the shots: a new scene at each shot, the long shot in 2 parts", shape == [[209, False], [192, False], [175, True], [209, False]], shape)
+            check("cut on the shots: a new scene at each shot, the long shot in 2 parts", shape == [[209, False], [141, False], [153, True], [158, False]], shape)   # 0.64: visible lengths
             check("every clip names <Video 1>", all("<Video 1>" in c["description"] for c in plan["clips"]))
             errors = await page.evaluate("H3.validate(H3Editor.state.plan).filter((m) => m.level === 'error').map((m) => m.text)")
             check("the plan is valid", not errors, errors)
@@ -123,7 +123,7 @@ try:
             # clip 2 speaks with the voice of « fillette »
             plan["clips"][1]["summary"] = "@fillette (S) says hello."
             saved = call(S, P + "/plan", plan, "PUT")
-            check("plan saved (current version)", saved.get("plan", {}).get("version") == 7 and not saved["validation"]["errors"], saved.get("validation"))
+            check("plan saved (current version)", saved.get("plan", {}).get("version") == 8 and not saved["validation"]["errors"], saved.get("validation"))
             await page.reload(); await page.wait_for_timeout(1500)
             await takes_screen(page); await page.wait_for_timeout(2500)
             src = page.locator(".tk-cell .tk-src-thumb").first
@@ -154,8 +154,8 @@ try:
           and any(k.startswith("ref_video_audios.") for k in r2v_in), sorted(r2v_in))
     gen({"clip": 2, "branch": "b1", "random": True})
     r2v = call(M, "/test/cap", {})["r2v"]
-    check("clip 2: its 192 frames, the voice numbered after the video's sound (<Audio 2>)",
-          r2v["videos"] and r2v["videos"][0][0] == 192 and "<Audio 2> is the voice-timbre reference" in (r2v["prompt"] or "")
+    check("clip 2: its 141 frames, the voice numbered after the video's sound (<Audio 2>)",
+          r2v["videos"] and r2v["videos"][0][0] == 141 and "<Audio 2> is the voice-timbre reference" in (r2v["prompt"] or "")
           and "<Audio 1> is the synchronized audio track of <Video 1>" in (r2v["prompt"] or ""), r2v)
     takes = call(S, P + "/takes")["clips"]
     rec = takes[0]["takes"][-1]["record"]
