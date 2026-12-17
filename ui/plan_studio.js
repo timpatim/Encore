@@ -146,7 +146,7 @@
     const savers = new Map();
     const saveListeners = new Set();
     function putInOrder(path, body) {
-        return api(path, { method: "PUT", keep: true, body: JSON.stringify(body),
+        return api(path, { method: "PUT", keep: true, keepalive: true, body: JSON.stringify(body),
             headers: { "Content-Type": "application/json", "X-Encore-Page": PAGE_ID, "X-Encore-Seq": String(++saveSeq) } });
     }
     // key: one queue per thing saved; send(): the request with the latest state; delay in ms
@@ -169,7 +169,8 @@
         }
         q.send = send; q.onDone = onDone; q.onError = onError;
         clearTimeout(q.timer);
-        q.timer = setTimeout(q.run, delay);
+        if (delay <= 0) { q.timer = null; q.run(); }
+        else q.timer = setTimeout(q.run, delay);
     }
     // what is waiting leaves now; resolves when every queue (or those whose key starts with `prefix`) is empty
     async function flushSaves(prefix = "") {
@@ -179,6 +180,9 @@
             await Promise.all(busy.map(([, q]) => (q.timer ? (clearTimeout(q.timer), q.run()) : q.running)));
         }
     }
+    window.addEventListener("pagehide", () => {
+        for (const q of savers.values()) if (q.timer) { clearTimeout(q.timer); q.run(); }
+    });
     const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const fileUrl = (rel) => `/files/${encodeURIComponent(P.name)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
     const toast = (t) => ed().toast(t);
@@ -309,6 +313,7 @@
             h("b", { id: "studioPlanTitle" }, ""),
             $("btnPlanSettings"),
             h("button", { id: "studioImportBtn", onclick: importPlan, title: _t("studio.import_a_plan_title") }, _t("studio.import_a_plan")),
+            h("button", { id: "studioExportBtn", onclick: exportPlan, title: _t("studio.export_plan_title") }, _t("studio.export_plan")),
             h("button", { id: "studioUsePlanBtn", onclick: () => useThisPlan(), title: _t("studio.use_this_plan_title") }, _t("studio.use_this_plan")),
             h("span", { class: "spacer" }),
             $("badge"), $("btnUndo"), $("btnRedo"), $("btnSave"));
@@ -388,7 +393,68 @@
             if (!(rel in P.durations)) P.durations[rel] = (await api(`/api/projects/${encodeURIComponent(P.name)}/resources/duration?path=${encodeURIComponent(rel)}`)).seconds || null;
             return P.durations[rel];
         },
+        filmstrip: async (rel, count = 80, start = null, end = null) => {
+            P.filmstrips = P.filmstrips || {};
+            const sKey = start !== null && end !== null ? `@${start.toFixed(2)}-${end.toFixed(2)}` : "";
+            const key = `${rel}#${count}${sKey}`;
+            if (!(key in P.filmstrips)) {
+                const qs = new URLSearchParams({ path: rel, count: String(count) });
+                if (start !== null && end !== null) { qs.set("start", String(start)); qs.set("end", String(end)); }
+                const res = await api(`/api/projects/${encodeURIComponent(P.name)}/resources/filmstrip?${qs.toString()}`);
+                P.filmstrips[key] = res && res.path
+                    ? { url: fileUrl(res.path), duration: res.duration, start: res.start ?? 0, end: res.end ?? res.duration,
+                        step: res.step || (res.duration / Math.max(1, res.count || 1)),
+                        count: res.count, cols: res.cols, rows: res.rows, thumb_w: res.thumb_w, thumb_h: res.thumb_h }
+                    : null;
+            }
+            return P.filmstrips[key];
+        },
         sceneCuts: async (rel, start, end) => (await api(`/api/projects/${encodeURIComponent(P.name)}/resources/scenes?path=${encodeURIComponent(rel)}&start=${start}&end=${end}`)).cuts || [],
+        detectScenes: async (rel, { minScene, maxScenes, sensitivity } = {}) => {
+            const qs = new URLSearchParams({ path: rel });
+            if (minScene) qs.set("min_scene", String(minScene));
+            if (maxScenes) qs.set("max_scenes", String(maxScenes));
+            if (sensitivity !== undefined && sensitivity !== null) qs.set("sensitivity", String(sensitivity));
+            return api(`/api/projects/${encodeURIComponent(P.name)}/resources/detect-scenes?${qs.toString()}`);
+        },
+        // 0.69: in-place clip insertion/removal before or between generated clips on the current branch (shifts existing takes)
+        insertBranchClips: async (at, clips) => {
+            const target = P.editTarget || { branch: P.twig && P.twig.branch, leaf: null };
+            const branch = target.branch || (P.branches[0] && P.branches[0].id);
+            if (!branch) throw new Error(_t("studio.no_project_open"));
+            await saveIfDirty();
+            const res = await post(`/api/projects/${encodeURIComponent(P.name)}/branches/${encodeURIComponent(branch)}/insert-clips`, { at, clips });
+            if (res.project) {
+                P.segments = res.project.segments || P.segments;
+                P.lines = res.project.lines || P.lines;
+                if (res.project.plan) {
+                    P.twig = { plan: res.project.plan, locked: res.project.plan_locked || 0,
+                        branch: res.project.plan_branch, leaf: res.project.plan_leaf, takes: res.project.plan_takes || {} };
+                }
+            }
+            // Always open the branch's master plan so newly inserted pre-take clips are immediately editable
+            await openPlanScreen({ branch, leaf: null });
+            if (window.H3Takes) window.H3Takes.rescan();
+            return res;
+        },
+        removeBranchClips: async (at, count) => {
+            const target = P.editTarget || { branch: P.twig && P.twig.branch, leaf: null };
+            const branch = target.branch || (P.branches[0] && P.branches[0].id);
+            if (!branch) throw new Error(_t("studio.no_project_open"));
+            await saveIfDirty();
+            const res = await post(`/api/projects/${encodeURIComponent(P.name)}/branches/${encodeURIComponent(branch)}/remove-clips`, { at, count });
+            if (res.project) {
+                P.segments = res.project.segments || P.segments;
+                P.lines = res.project.lines || P.lines;
+                if (res.project.plan) {
+                    P.twig = { plan: res.project.plan, locked: res.project.plan_locked || 0,
+                        branch: res.project.plan_branch, leaf: res.project.plan_leaf, takes: res.project.plan_takes || {} };
+                }
+            }
+            await openPlanScreen({ branch, leaf: null });
+            if (window.H3Takes) window.H3Takes.rescan();
+            return res;
+        },
         branchSizes: () => P.branches.map((b) => ({ id: b.id, name: b.name, width: Number(b.width), height: Number(b.height) })),
         // the branches take the proportions of the video, about the same number of pixels (multiples of 32)
         fitBranchSizes: async (vw, vh, ids) => {
@@ -444,7 +510,16 @@
     }
     function applyProject(data) {
         if (data && data.name && P.name && data.name !== P.name) return;      // 0.53.5: another project's answer
-        P.settings = data.settings;
+        const sameProject = !applyProject.opening && P.name && data && data.name === P.name && P.settings && data.settings;
+        if (sameProject) {
+            const sq = savers.get(`settings:${P.name}`);
+            if (!settingsDlg && (!sq || (!sq.timer && !sq.running && !sq.again))) {
+                for (const k of Object.keys(P.settings)) delete P.settings[k];
+                Object.assign(P.settings, data.settings);
+            }
+        } else {
+            P.settings = data.settings;
+        }
         P.branches = data.branches || [];
         P.legacyRefSize = data.legacy_ref_image_size || "match";
         P.startVideoFile = data.start_video_file || null;
@@ -492,13 +567,19 @@
         if (ed().state.dirty) { await savePlan(ed().state.plan); ed().state.dirty = false; ed().render(); }
     }
 
+    const lineOf = (clips) => (clips || []).map((c) => ({
+        frames: c.frames, continue: !!c.continue,
+        ...("edit" in c ? { edit: c.edit } : {}),
+        ...("edit_start" in c ? { edit_start: c.edit_start } : {}),
+    }));
+
     async function savePlan(planObject) {
         if (!P.name) throw new Error(_t("studio.no_project_open"));
         const t = P.editTarget || { branch: P.twig.branch, leaf: P.twig.leaf };
         const res = await put(`/api/projects/${encodeURIComponent(P.name)}/plan`, { branch: t.branch, leaf: t.leaf || null, plan: planObject });
         if (!t.leaf) {
             P.segments = { ...(P.segments || {}), [t.branch]: res.plan.start_video || res.plan.edit_video || null };
-            P.lines = { ...(P.lines || {}), [t.branch]: (res.plan.clips || []).map((c) => ({ frames: c.frames, continue: !!c.continue })) };
+            P.lines = { ...(P.lines || {}), [t.branch]: lineOf(res.plan.clips) };
         }
         if (P.twig && t.branch === P.twig.branch && (t.leaf || null) === (P.twig.leaf || null)) {
             P.twig = { plan: res.plan, locked: res.locked, branch: res.branch, leaf: res.leaf, takes: res.takes || {} };
@@ -554,6 +635,28 @@
             await openPlanScreen({ branch: t.branch, leaf: null });
             toast(_t("studio.imported_into_branch", { name: file.name }) + keptText(res.kept));
         } catch (e) { alert(e.message); }
+    }
+
+    function exportPlan() {
+        const plan = ed() && ed().state && ed().state.plan;
+        if (!plan) return;
+        const copy = JSON.parse(JSON.stringify(plan));
+        copy.version = H3.PLAN_VERSION;
+        const t = P.editTarget || {};
+        const br = P.branches.find((b) => b.id === t.branch);
+        const slug = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+        const parts = [slug(P.name || copy.project || "plan")];
+        if (br && br.name) parts.push(slug(br.name));
+        if (t.leaf) parts.push("selection");
+        const filename = parts.filter(Boolean).join("_") + ".plan.json";
+        const text = JSON.stringify(copy, null, 2) + "\n";
+        const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+        const a = h("a", { href: url, download: filename });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        toast(_t("studio.exported_plan", { name: filename }));
     }
 
     function closeHome() { const el = $("studioHome"); if (el) el.remove(); }
@@ -658,8 +761,16 @@
         showLast(c.ntfy_last);
         const values = () => ({ ntfy_enabled: on.checked, ntfy_server: server.value.trim(), ntfy_topic: topic.value.trim(), ntfy_token: token.value.trim() });
         const save = async () => {
-            try { P.config = await post("/api/config", values()); state.className = "ntfy-state ok"; state.textContent = _t("notify.saved"); }
-            catch (e) { alert(e.message); }
+            try { P.config = await post("/api/config", values()); state.className = "ntfy-state ok"; state.textContent = _t("notify.saved"); return true; }
+            catch (e) { alert(e.message); return false; }
+        };
+        on.onchange = async () => {
+            if (!on.checked) {
+                try { P.config = await post("/api/config", { ntfy_enabled: false }); state.className = "ntfy-state ok"; state.textContent = _t("notify.saved"); }
+                catch (e) { on.checked = true; alert(e.message); }
+            } else if (!(await save())) {
+                on.checked = false;
+            }
         };
         const random = () => {
             const a = new Uint8Array(6); crypto.getRandomValues(a);
@@ -798,10 +909,10 @@
         const win = modal(_t("studio.assembled_videos_of", { name: P.name }), body, { wide: true });
     }
     // ------------------------------------------------------------------ settings storage
-    function saveSettings() {
-        const name = P.name, settings = P.settings;         // this project's, even if another one is opened meanwhile
-        if (!name) return;
-        delayedSave(`settings:${name}`, () => putInOrder(`/api/projects/${encodeURIComponent(name)}/settings`, settings), 300,
+    function saveSettings(settings = P.settings, { delay = 300, name = P.name } = {}) {
+        if (!name || !settings) return;
+        if (P.name === name && P.settings !== settings) P.settings = settings;
+        delayedSave(`settings:${name}`, () => putInOrder(`/api/projects/${encodeURIComponent(name)}/settings`, settings), delay,
             { onError: (e) => toast(_t("studio.settings_not_saved", { message: e.message })) });
     }
     async function refreshResources() {
@@ -1632,182 +1743,210 @@
 
     // ------------------------------------------------------------------ settings dialog
     // the settings of the open project, or ({ defaults: true }) the Studio's default settings for new projects
+    let settingsDlg = null, settingsOpening = false;
     async function openSettings({ defaults = false } = {}) {
         if (!defaults && !P.name) return showHome();
-        // 0.53.5: what is still being saved leaves first, then the window shows what the server holds
-        const saveKey = defaults ? "defaults" : `settings:${P.name}`;
-        await flushSaves(saveKey);
-        if (defaults) {
-            try { P.defaults = await api("/api/defaults"); } catch (e) { alert(e.message); return; }
-        } else {
-            try { const fresh = await api(`/api/projects/${encodeURIComponent(P.name)}`); if (fresh && fresh.settings) P.settings = fresh.settings; }
-            catch (e) { /* the settings in memory */ }
-        }
-        let infoError = null;
-        if (!P.info) {
-            try { P.info = await api("/api/comfy/object_info"); } catch (e) { infoError = e.message; }
-        }
-        const s = defaults ? P.defaults : P.settings;
-        const save = defaults
-            ? () => delayedSave("defaults", () => putInOrder("/api/defaults", P.defaults), 300,
-                { onDone: (d) => { if (d && !d.stale) P.defaults.first_branch_size = d.first_branch_size; },
-                  onError: (e) => toast(_t("studio.default_settings_not_saved", { message: e.message })) })
-            : saveSettings;
-        const row = (label, input, hint) => h("div", { class: "tk-row" }, h("label", {}, label), input, hint ? h("span", { class: "hint" }, hint) : h("span"));
-        const listOf = (key) => (P.info ? (comboValues(P.info, ...COMBOS[key]) || []) : []);
-        const dl = (key) => downloadHint(key, listOf(key));
-        const choice = (key, { none } = {}) => {
-            const values = P.info ? (comboValues(P.info, ...COMBOS[key]) || []) : [];
-            if (!values.length) return h("input", { value: s[key] ?? "", onchange: (e) => { s[key] = e.target.value; save(); } });
-            const list = [...values];
-            if (s[key] && !list.includes(s[key])) list.unshift(s[key]);
-            return h("select", { onchange: (e) => { s[key] = e.target.value; save(); } },
-                none ? h("option", { value: "", selected: !s[key] || null }, none) : null,
-                list.map((v) => h("option", { value: v, selected: v === s[key] || null }, v)));
-        };
-        const num = (key, attrs = {}) => h("input", { type: "number", value: s[key], ...attrs, onchange: (e) => { s[key] = Number(e.target.value); save(); } });
-        // live preview: ComfyUI's own, or KJNodes' Model Preview Override (TAE, animated, with sound)
-        const livePreview = () => {
-            const box = h("div", {});
-            const kjInstalled = !!(P.info && P.info.ModelPreviewOverrideKJ);
-            const draw = () => {
-                const kj = s.preview_mode === "kj";
-                const taes = P.info ? (comboValues(P.info, "ModelPreviewOverrideKJ", "tiny_vae") || []) : [];
-                const tae = [...new Set([...(s.kj_tiny_vae ? [s.kj_tiny_vae] : []), ...(taes.length ? taes : ["none"])])];
-                const set = (key, value) => { s[key] = value; save(); draw(); };
-                fill(box, 
-                    h("h3", {}, _t("studio.live_preview")),
-                    row(_t("studio.source"), h("select", { onchange: (e) => set("preview_mode", e.target.value) },
-                        h("option", { value: "comfy", selected: !kj || null }, _t("studio.comfyui_one_picture_per_step")),
-                        h("option", { value: "kj", selected: kj || null, disabled: (!kjInstalled && !kj) || null }, _t("studio.kjnodes_model_preview_override") + (kjInstalled || !P.info ? "" : _t("studio.not_installed")))),
-                        kj ? _t("studio.encore_adds_the_node_to_the") : _t("studio.comfyui_s_live_preview_method_setting")),
-                    ...(kj ? [
-                        row(_t("studio.decoder_tae"), h("select", { onchange: (e) => set("kj_tiny_vae", e.target.value) },
-                            tae.map((v) => h("option", { value: v, selected: v === (s.kj_tiny_vae || "none") || null }, v === "none" ? _t("studio.none_approximate_colors") : v))),
-                            _t("studio.in_comfyui_s_models_vae_approx")),
-                        row(_t("studio.animated_frames"), h("input", { type: "number", min: -1, max: 1024, value: s.kj_frames ?? -1, onchange: (e) => set("kj_frames", Math.trunc(Number(e.target.value)) || -1) }),
-                            _t("studio.1_the_whole_clip_length_1")),
-                        row(_t("studio.frames_per_second"), h("input", { type: "number", min: 1, max: 60, value: s.kj_fps ?? 7, onchange: (e) => set("kj_fps", Number(e.target.value)) }),
-                            _t("studio.without_sound_7_real_speed_with")),
-                        row(_t("studio.sound"), h("label", { class: "tk-check" }, h("input", { type: "checkbox", checked: s.kj_audio || null, onchange: (e) => set("kj_audio", e.target.checked) }), _t("studio.add_the_generated_sound_to_the")),
-                            _t("studio.audible_on_hover_if_sound_on")),
-                        row(_t("studio.maximum_size"), h("input", { type: "number", min: 0, max: 8192, step: 8, value: s.kj_max_res ?? 512, onchange: (e) => set("kj_max_res", Number(e.target.value)) }), _t("studio.longest_side_in_pixels")),
-                        row(_t("studio.jpeg_quality"), h("input", { type: "number", min: 30, max: 100, value: s.kj_quality ?? 80, onchange: (e) => set("kj_quality", Number(e.target.value)) })),
-                    ] : []));
+        if (settingsOpening) return;
+        if (settingsDlg) { settingsDlg.close(); settingsDlg = null; }
+        settingsOpening = true;
+        try {
+            // 0.53.5: what is still being saved leaves first, then the window shows what the server holds
+            const projectName = P.name;
+            const saveKey = defaults ? "defaults" : `settings:${projectName}`;
+            await flushSaves(saveKey);
+            if (defaults) {
+                try { P.defaults = await api("/api/defaults"); } catch (e) { alert(e.message); return; }
+            } else {
+                try { const fresh = await api(`/api/projects/${encodeURIComponent(projectName)}`); if (fresh && fresh.settings) P.settings = fresh.settings; }
+                catch (e) { /* the settings in memory */ }
+            }
+            let infoError = null;
+            if (!P.info) {
+                try { P.info = await api("/api/comfy/object_info"); } catch (e) { infoError = e.message; }
+            }
+            const s = defaults ? P.defaults : P.settings;
+            const save = defaults
+                ? (immediate = false) => delayedSave("defaults", () => putInOrder("/api/defaults", s), immediate ? 0 : 300,
+                    { onDone: (d) => { if (d && !d.stale) s.first_branch_size = d.first_branch_size; },
+                      onError: (e) => toast(_t("studio.default_settings_not_saved", { message: e.message })) })
+                : (immediate = false) => saveSettings(s, { delay: immediate ? 0 : 300, name: projectName });
+            const row = (label, input, hint) => h("div", { class: "tk-row" }, h("label", {}, label), input, hint ? h("span", { class: "hint" }, hint) : h("span"));
+            const listOf = (key) => (P.info ? (comboValues(P.info, ...COMBOS[key]) || []) : []);
+            const dl = (key) => downloadHint(key, listOf(key));
+            const choice = (key, { none } = {}) => {
+                const values = P.info ? (comboValues(P.info, ...COMBOS[key]) || []) : [];
+                if (!values.length) {
+                    const setVal = (v, imm) => { s[key] = v; save(imm); };
+                    return h("input", { value: s[key] ?? "", oninput: (e) => setVal(e.target.value, false), onchange: (e) => setVal(e.target.value, true) });
+                }
+                const list = [...values];
+                if (s[key] && !list.includes(s[key])) list.unshift(s[key]);
+                return h("select", { onchange: (e) => { s[key] = e.target.value; save(true); } },
+                    none ? h("option", { value: "", selected: !s[key] || null }, none)
+                        : (!s[key] ? h("option", { value: "", selected: true, disabled: true }, _t("studio.choose_a_file")) : null),
+                    list.map((v) => h("option", { value: v, selected: v === s[key] || null }, v)));
             };
-            draw();
-            return box;
-        };
-        // LoRA stack: applied one after the other, in this order
-        const loraStack = () => {
-            if (!Array.isArray(s.loras)) s.loras = [];
-            const values = P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [];
-            const box = h("div", { class: "studio-loras" });
-            const draw = () => {
-                fill(box, 
-                    h("div", { class: "studio-loras-head" }, h("b", {}, _t("studio.lora")), h("span", { class: "hint" }, s.loras.length ? "" : _t("studio.none_2"))),
-                    ...s.loras.map((l, i) => {
-                        const list = [...values];
-                        if (l.name && !list.includes(l.name)) list.unshift(l.name);
-                        const file = list.length
-                            ? h("select", { onchange: (e) => { l.name = e.target.value; save(); } },
-                                h("option", { value: "", selected: !l.name || null }, _t("studio.choose_a_file")),
-                                list.map((v) => h("option", { value: v, selected: v === l.name || null }, v)))
-                            : h("input", { value: l.name, placeholder: _t("studio.file_name"), onchange: (e) => { l.name = e.target.value.trim(); save(); } });
-                        return h("div", { class: `studio-lora${l.enabled ? "" : " off"}` },
-                            h("input", { type: "checkbox", title: _t("studio.active"), checked: l.enabled || null, onchange: (e) => { l.enabled = e.target.checked; save(); draw(); } }),
-                            file,
-                            h("label", { class: "hint" }, _t("studio.strength")),
-                            h("input", { type: "number", step: 0.05, value: l.strength, style: "width:70px", onchange: (e) => { l.strength = Number(e.target.value); save(); } }),
-                            h("button", { class: "small danger", title: _t("studio.remove_this_lora"), onclick: () => { s.loras.splice(i, 1); save(); draw(); } }, "✕"));
-                    }),
-                    h("button", { class: "small", onclick: () => { s.loras.push({ name: "", strength: 1.0, enabled: true }); save(); draw(); } }, _t("studio.add_a_lora")),
-                    h("div", { class: "hint" }, _t("studio.applied_one_after_the_other_uncheck")));
+            const num = (key, attrs = {}) => h("input", {
+                type: "number", value: s[key], ...attrs,
+                oninput: (e) => { if (e.target.value !== "" && Number.isFinite(Number(e.target.value))) { s[key] = Number(e.target.value); save(false); } },
+                onchange: (e) => { s[key] = Number(e.target.value); save(true); },
+            });
+            // live preview: ComfyUI's own, or KJNodes' Model Preview Override (TAE, animated, with sound)
+            const livePreview = () => {
+                const box = h("div", {});
+                const kjInstalled = !!(P.info && P.info.ModelPreviewOverrideKJ);
+                const draw = () => {
+                    const kj = s.preview_mode === "kj";
+                    const taes = P.info ? (comboValues(P.info, "ModelPreviewOverrideKJ", "tiny_vae") || []) : [];
+                    const tae = [...new Set([...(s.kj_tiny_vae ? [s.kj_tiny_vae] : []), ...(taes.length ? taes : ["none"])])];
+                    const set = (key, value, imm = true) => { s[key] = value; save(imm); draw(); };
+                    fill(box, 
+                        h("h3", {}, _t("studio.live_preview")),
+                        row(_t("studio.source"), h("select", { onchange: (e) => set("preview_mode", e.target.value) },
+                            h("option", { value: "comfy", selected: !kj || null }, _t("studio.comfyui_one_picture_per_step")),
+                            h("option", { value: "kj", selected: kj || null, disabled: (!kjInstalled && !kj) || null }, _t("studio.kjnodes_model_preview_override") + (kjInstalled || !P.info ? "" : _t("studio.not_installed")))),
+                            kj ? _t("studio.encore_adds_the_node_to_the") : _t("studio.comfyui_s_live_preview_method_setting")),
+                        ...(kj ? [
+                            row(_t("studio.decoder_tae"), h("select", { onchange: (e) => set("kj_tiny_vae", e.target.value) },
+                                tae.map((v) => h("option", { value: v, selected: v === (s.kj_tiny_vae || "none") || null }, v === "none" ? _t("studio.none_approximate_colors") : v))),
+                                _t("studio.in_comfyui_s_models_vae_approx")),
+                            row(_t("studio.animated_frames"), h("input", { type: "number", min: -1, max: 1024, value: s.kj_frames ?? -1, onchange: (e) => set("kj_frames", Math.trunc(Number(e.target.value)) || -1) }),
+                                _t("studio.1_the_whole_clip_length_1")),
+                            row(_t("studio.frames_per_second"), h("input", { type: "number", min: 1, max: 60, value: s.kj_fps ?? 7, onchange: (e) => set("kj_fps", Number(e.target.value)) }),
+                                _t("studio.without_sound_7_real_speed_with")),
+                            row(_t("studio.sound"), h("label", { class: "tk-check" }, h("input", { type: "checkbox", checked: s.kj_audio || null, onchange: (e) => set("kj_audio", e.target.checked) }), _t("studio.add_the_generated_sound_to_the")),
+                                _t("studio.audible_on_hover_if_sound_on")),
+                            row(_t("studio.maximum_size"), h("input", { type: "number", min: 0, max: 8192, step: 8, value: s.kj_max_res ?? 512, onchange: (e) => set("kj_max_res", Number(e.target.value)) }), _t("studio.longest_side_in_pixels")),
+                            row(_t("studio.jpeg_quality"), h("input", { type: "number", min: 30, max: 100, value: s.kj_quality ?? 80, onchange: (e) => set("kj_quality", Number(e.target.value)) })),
+                        ] : []));
+                };
+                draw();
+                return box;
             };
-            draw();
-            return box;
-        };
-        const intro = defaults
-            ? h("div", {},
-                h("h3", {}, _t("studio.language")),
-                h("div", { class: "tk-inline" },
-                    h("select", { onchange: async (e) => {
+            // LoRA stack: applied one after the other, in this order
+            const loraStack = () => {
+                if (!Array.isArray(s.loras)) s.loras = [];
+                const values = P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [];
+                const box = h("div", { class: "studio-loras" });
+                const draw = () => {
+                    fill(box, 
+                        h("div", { class: "studio-loras-head" }, h("b", {}, _t("studio.lora")), h("span", { class: "hint" }, s.loras.length ? "" : _t("studio.none_2"))),
+                        ...s.loras.map((l, i) => {
+                            const list = [...values];
+                            if (l.name && !list.includes(l.name)) list.unshift(l.name);
+                            const rowItem = () => s.loras[i];
+                            const file = list.length
+                                ? h("select", { onchange: (e) => { const it = rowItem(); if (!it) return; it.name = e.target.value; save(true); } },
+                                    h("option", { value: "", selected: !l.name || null }, _t("studio.choose_a_file")),
+                                    list.map((v) => h("option", { value: v, selected: v === l.name || null }, v)))
+                                : h("input", {
+                                    value: l.name, placeholder: _t("studio.file_name"),
+                                    oninput: (e) => { const it = rowItem(); if (!it) return; it.name = e.target.value.trim(); save(false); },
+                                    onchange: (e) => { const it = rowItem(); if (!it) return; it.name = e.target.value.trim(); save(true); },
+                                });
+                            return h("div", { class: `studio-lora${l.enabled ? "" : " off"}` },
+                                h("input", { type: "checkbox", title: _t("studio.active"), checked: l.enabled || null, onchange: (e) => { const it = rowItem(); if (!it) return; it.enabled = e.target.checked; save(true); draw(); } }),
+                                file,
+                                h("label", { class: "hint" }, _t("studio.strength")),
+                                h("input", {
+                                    type: "number", step: 0.05, value: l.strength, style: "width:70px",
+                                    oninput: (e) => { const it = rowItem(); if (it && e.target.value !== "" && Number.isFinite(Number(e.target.value))) { it.strength = Number(e.target.value); save(false); } },
+                                    onchange: (e) => { const it = rowItem(); if (!it) return; it.strength = Number(e.target.value); save(true); },
+                                }),
+                                h("button", { class: "small danger", title: _t("studio.remove_this_lora"), onclick: () => { s.loras.splice(i, 1); save(true); draw(); } }, "✕"));
+                        }),
+                        h("button", { class: "small", onclick: () => { s.loras.push({ name: "", strength: 1.0, enabled: true }); save(true); draw(); } }, _t("studio.add_a_lora")),
+                        h("div", { class: "hint" }, _t("studio.applied_one_after_the_other_uncheck")));
+                };
+                draw();
+                return box;
+            };
+            const intro = defaults
+                ? h("div", {},
+                    h("h3", {}, _t("studio.language")),
+                    h("div", { class: "tk-inline" },
+                        h("select", { onchange: async (e) => {
+                            try {
+                                await put("/api/config", { language: e.target.value });
+                                H3I18n.setLang(e.target.value);
+                                location.reload();
+                            } catch (err) { alert(err.message); }
+                        } }, H3I18n.languages().map((l) => h("option", { value: l.code, selected: l.code === H3I18n.lang() || null }, l.name))),
+                        h("span", { class: "hint" }, _t("studio.language_hint"))),
+                    h("h3", {}, _t("studio.theme")),
+                    h("div", { class: "tk-inline" },
+                        h("select", { id: "studioThemeSelect", onchange: (e) => setTheme(e.target.value) },
+                            [["dark", _t("studio.theme_dark")], ["light", _t("studio.theme_light")]].map(([v, l]) => h("option", { value: v, selected: v === H3Theme.get() || null }, l))),
+                        h("span", { class: "hint" }, _t("studio.theme_hint"))),
+                    h("p", { class: "hint" }, _t("studio.settings_template_each_new_project_gets")),
+                    h("h3", {}, _t("studio.picture_size_of_the_first_branch")),
+                    sizePicker(Number(s.first_branch_size[0]), Number(s.first_branch_size[1]), (w, hh) => { s.first_branch_size = [w, hh]; save(true); return true; }),
+                    h("h3", {}, _t("studio.reference_size_of_the_first_branch")),
+                    refSizePicker(s.first_branch_ref_size || "max", (v) => { s.first_branch_ref_size = v; save(true); return true; }),
+                    h("p", { class: "hint" }, _t("studio.the_next_branches_copy_the_picture")))
+                : h("div", { class: "tk-inline", style: "flex-wrap:wrap" },
+                    h("button", { onclick: async () => {
                         try {
-                            await put("/api/config", { language: e.target.value });
-                            H3I18n.setLang(e.target.value);
-                            location.reload();
-                        } catch (err) { alert(err.message); }
-                    } }, H3I18n.languages().map((l) => h("option", { value: l.code, selected: l.code === H3I18n.lang() || null }, l.name))),
-                    h("span", { class: "hint" }, _t("studio.language_hint"))),
-                h("h3", {}, _t("studio.theme")),
-                h("div", { class: "tk-inline" },
-                    h("select", { id: "studioThemeSelect", onchange: (e) => setTheme(e.target.value) },
-                        [["dark", _t("studio.theme_dark")], ["light", _t("studio.theme_light")]].map(([v, l]) => h("option", { value: v, selected: v === H3Theme.get() || null }, l))),
-                    h("span", { class: "hint" }, _t("studio.theme_hint"))),
-                h("p", { class: "hint" }, _t("studio.settings_template_each_new_project_gets")),
-                h("h3", {}, _t("studio.picture_size_of_the_first_branch")),
-                sizePicker(Number(s.first_branch_size[0]), Number(s.first_branch_size[1]), (w, hh) => { s.first_branch_size = [w, hh]; save(); return true; }),
-                h("h3", {}, _t("studio.reference_size_of_the_first_branch")),
-                refSizePicker(s.first_branch_ref_size || "max", (v) => { s.first_branch_ref_size = v; save(); return true; }),
-                h("p", { class: "hint" }, _t("studio.the_next_branches_copy_the_picture")))
-            : h("div", { class: "tk-inline", style: "flex-wrap:wrap" },
-                h("button", { onclick: async () => {
-                    try {
-                        const cur = await api("/api/defaults");
-                        await put("/api/defaults", { ...JSON.parse(JSON.stringify(P.settings)), first_branch_size: cur.first_branch_size });
-                        toast(_t("studio.project_settings_saved_as_default_settings"));
-                    } catch (e) { alert(e.message); }
-                } }, _t("studio.save_as_default_settings")),
-                h("button", { onclick: async () => {
-                    if (!await H3Dialog.confirm(_t("studio.replace_this_project_s_settings_with"))) return;
-                    try {
-                        const d = await api("/api/defaults");
-                        delete d.first_branch_size;
-                        delete d.first_branch_ref_size;
-                        for (const k of Object.keys(P.settings)) delete P.settings[k];
-                        Object.assign(P.settings, d);
-                        saveSettings();
-                        await flushSaves(`settings:${P.name}`);
-                        dlg.close(); openSettings();
-                        toast(_t("studio.default_settings_applied"));
-                    } catch (e) { alert(e.message); }
-                } }, _t("studio.apply_the_default_settings")));
-        const body = h("div", {},
-            intro,
-            !defaults && window.H3Branch ? window.H3Branch.essenceBox() : null,
-            infoError ? h("div", { class: "msgs" }, h("div", { class: "warning" }, _t("studio.model_lists_unavailable_type_the_names", { infoError }))) : null,
-            h("h3", {}, _t("studio.take_previews")),
-            h("p", { class: "hint" }, _t("studio.the_picture_size_is_set_in")),
-            row(_t("studio.preview_quality_crf"), num("crf", { min: 0, max: 51 }), _t("studio.lower_better_quality_bigger_files")),
-            livePreview(),
-            h("h3", {}, _t("studio.models")),
-            row(_t("studio.diffusion_model"), choice("unet_name"), dl("unet_name")),
-            row(_t("studio.precision"), choice("weight_dtype")),
-            row(_t("studio.text_encoder"), choice("clip_name"), dl("clip_name")),
-            row(_t("studio.encoder_type"), choice("clip_type")),
-            row(_t("studio.video_vae"), choice("video_vae"), dl("video_vae")),
-            row(_t("studio.audio_vae"), choice("audio_vae"), dl("audio_vae")),
-            loraStack(),
-            h("div", {}, downloadHint("lora", P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [])),
-            h("details", {}, h("summary", {}, _t("studio.sampling_advanced")),
-                row(_t("studio.attention"), choice("attention", { none: _t("studio.node_not_used") })),
-                row(_t("studio.sampler_2"), choice("sampler_name")),
-                row(_t("studio.scheduler"), choice("scheduler")),
-                row(_t("studio.steps"), num("steps", { min: 1, max: 200 })),
-                row(_t("studio.video_sigma_shift"), num("shift_video", { step: 0.1 })),
-                row(_t("studio.audio_sigma_shift"), num("shift_audio", { step: 0.1 }))),
-            h("p", { class: "hint" }, _t("studio.lists_read_from_comfyui", { v0: defaults ? _t("studio.saved_in_defaults_json") : _t("studio.saved_in_the_project_project_json"), v1: P.config?.comfy_url || "" })));
-        // « Saved ✓ » after each save of this window; a failure stays shown
-        const status = h("div", { class: "hint settings-saved" });
-        body.append(status);
-        const listen = (e) => {
-            if (e.key !== saveKey) return;
-            status.classList.toggle("warn", !e.ok);
-            status.textContent = e.ok ? _t("studio.settings_saved") : _t("studio.settings_not_saved", { message: e.error });
-        };
-        saveListeners.add(listen);
-        const dlg = modal(defaults ? _t("studio.default_settings_for_new_projects") : _t("studio.settings_of_project", { name: P.name }), body,
-            { onClose: () => { flushSaves(saveKey).finally(() => saveListeners.delete(listen)); } });
+                            await flushSaves(saveKey);
+                            const cur = await api("/api/defaults");
+                            await put("/api/defaults", { ...JSON.parse(JSON.stringify(s)), first_branch_size: cur.first_branch_size });
+                            toast(_t("studio.project_settings_saved_as_default_settings"));
+                        } catch (e) { alert(e.message); }
+                    } }, _t("studio.save_as_default_settings")),
+                    h("button", { onclick: async () => {
+                        if (!await H3Dialog.confirm(_t("studio.replace_this_project_s_settings_with"))) return;
+                        try {
+                            const d = await api("/api/defaults");
+                            delete d.first_branch_size;
+                            delete d.first_branch_ref_size;
+                            for (const k of Object.keys(s)) delete s[k];
+                            Object.assign(s, d);
+                            save(true);
+                            await flushSaves(saveKey);
+                            dlg.close(); openSettings();
+                            toast(_t("studio.default_settings_applied"));
+                        } catch (e) { alert(e.message); }
+                    } }, _t("studio.apply_the_default_settings")));
+            const body = h("div", {},
+                intro,
+                !defaults && window.H3Branch ? window.H3Branch.essenceBox() : null,
+                infoError ? h("div", { class: "msgs" }, h("div", { class: "warning" }, _t("studio.model_lists_unavailable_type_the_names", { infoError }))) : null,
+                h("h3", {}, _t("studio.take_previews")),
+                h("p", { class: "hint" }, _t("studio.the_picture_size_is_set_in")),
+                row(_t("studio.preview_quality_crf"), num("crf", { min: 0, max: 51 }), _t("studio.lower_better_quality_bigger_files")),
+                livePreview(),
+                h("h3", {}, _t("studio.models")),
+                row(_t("studio.diffusion_model"), choice("unet_name"), dl("unet_name")),
+                row(_t("studio.precision"), choice("weight_dtype")),
+                row(_t("studio.text_encoder"), choice("clip_name"), dl("clip_name")),
+                row(_t("studio.encoder_type"), choice("clip_type")),
+                row(_t("studio.video_vae"), choice("video_vae"), dl("video_vae")),
+                row(_t("studio.audio_vae"), choice("audio_vae"), dl("audio_vae")),
+                loraStack(),
+                h("div", {}, downloadHint("lora", P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [])),
+                h("details", {}, h("summary", {}, _t("studio.sampling_advanced")),
+                    row(_t("studio.attention"), choice("attention", { none: _t("studio.node_not_used") })),
+                    row(_t("studio.sampler_2"), choice("sampler_name")),
+                    row(_t("studio.scheduler"), choice("scheduler")),
+                    row(_t("studio.steps"), num("steps", { min: 1, max: 200 })),
+                    row(_t("studio.video_sigma_shift"), num("shift_video", { step: 0.1 })),
+                    row(_t("studio.audio_sigma_shift"), num("shift_audio", { step: 0.1 }))),
+                h("p", { class: "hint" }, _t("studio.lists_read_from_comfyui", { v0: defaults ? _t("studio.saved_in_defaults_json") : _t("studio.saved_in_the_project_project_json"), v1: P.config?.comfy_url || "" })));
+            // « Saved ✓ » after each save of this window; a failure stays shown
+            const status = h("div", { class: "hint settings-saved" });
+            body.append(status);
+            const listen = (e) => {
+                if (e.key !== saveKey) return;
+                status.classList.toggle("warn", !e.ok);
+                status.textContent = e.ok ? _t("studio.settings_saved") : _t("studio.settings_not_saved", { message: e.error });
+            };
+            saveListeners.add(listen);
+            const dlg = modal(defaults ? _t("studio.default_settings_for_new_projects") : _t("studio.settings_of_project", { name: projectName }), body,
+                { onClose: () => { if (settingsDlg === dlg) settingsDlg = null; flushSaves(saveKey).finally(() => saveListeners.delete(listen)); } });
+            settingsDlg = dlg;
+        } finally {
+            settingsOpening = false;
+        }
     }
 
     // ------------------------------------------------------------------ installation: ComfyUI folder, custom nodes, models
@@ -2063,9 +2202,17 @@
                 return h("div", { class: "studio-lora" },
                     names.length ? h("select", { onchange: (e) => { l.name = e.target.value; onchange(list); } },
                         [h("option", { value: "" }, _t("studio.choose_a_file")), ...names.map((v) => h("option", { value: v, selected: v === l.name || null }, v))])
-                        : h("input", { value: l.name, placeholder: _t("studio.file_name"), onchange: (e) => { l.name = e.target.value.trim(); onchange(list); } }),
+                        : h("input", {
+                            value: l.name, placeholder: _t("studio.file_name"),
+                            oninput: (e) => { l.name = e.target.value.trim(); onchange(list); },
+                            onchange: (e) => { l.name = e.target.value.trim(); onchange(list); },
+                        }),
                     h("label", { class: "hint" }, _t("studio.strength")),
-                    h("input", { type: "number", step: 0.05, value: l.strength, style: "width:70px", onchange: (e) => { l.strength = Number(e.target.value); onchange(list); } }),
+                    h("input", {
+                        type: "number", step: 0.05, value: l.strength, style: "width:70px",
+                        oninput: (e) => { if (e.target.value !== "" && Number.isFinite(Number(e.target.value))) { l.strength = Number(e.target.value); onchange(list); } },
+                        onchange: (e) => { l.strength = Number(e.target.value); onchange(list); },
+                    }),
                     h("button", { class: "small danger", title: _t("studio.remove"), onclick: () => { list.splice(i, 1); onchange(list); draw(); } }, "✕"));
             }), h("button", { class: "small", onclick: () => { list.push({ name: "", strength: 1.0 }); onchange(list); draw(); } }, _t("studio.add_a_lora")));
         };
@@ -2180,7 +2327,7 @@
             // the start video's segment, small (made once by ffmpeg): GET its state, POST to have it made
             compareSegment: (file, start, end, w, h, method) => api(`${base()}/resources/compare?path=${encodeURIComponent(file)}&start=${start}&end=${end}&w=${w}&h=${h}`, { method: method || "GET" }),
             segmentThumb: (file, start, end, method) => api(`${base()}/resources/thumb?path=${encodeURIComponent(file)}&start=${start}&end=${end}`, { method: method || "GET" }),
-            generate: (body) => post(`${base()}/generate`, body),
+            generate: async (body) => { await flushSaves(); return post(`${base()}/generate`, body); },
             // the plan of a twig (leaf: its last take) or the master plan of a branch
             twigPlan: (branch, leaf) => api(`${base()}/plan?branch=${encodeURIComponent(branch || "")}&leaf=${encodeURIComponent(leaf || "")}`),
             twig: () => P.twig,
@@ -2193,7 +2340,7 @@
             // 0.59: the master plan of a branch got a clip (a next clip launched past its end)
             masterGrew: (branch, plan) => {
                 if (!plan) return;
-                P.lines = { ...(P.lines || {}), [branch]: (plan.clips || []).map((c) => ({ frames: c.frames, continue: !!c.continue })) };
+                P.lines = { ...(P.lines || {}), [branch]: lineOf(plan.clips) };
                 if (P.twig && P.twig.branch === branch && !P.twig.leaf) P.twig = { ...P.twig, plan };
                 const t = P.editTarget || {};
                 if (t.branch === branch && !t.leaf && !ed().state.dirty && !document.body.classList.contains("planscreen")) ed().state.plan = JSON.parse(JSON.stringify(plan));
@@ -2202,8 +2349,8 @@
             openPlanScreen, generationBox,
             jobPlan: (id) => api(`${base()}/jobs/${encodeURIComponent(id)}/plan`),
             clipDefault, effectiveTake, generationNow, openBranchLoras, takeDialog, fmtLoras,
-            fillBranch: (id, dryRun, assemble = true, leaf = null) => post(`${base()}/branches/${encodeURIComponent(id)}/fill`, { dry_run: !!dryRun, assemble: !!assemble, leaf }),
-            assembleAfter: (job) => post(`${base()}/assemble`, { job }),
+            fillBranch: async (id, dryRun, assemble = true, leaf = null) => { await flushSaves(); return post(`${base()}/branches/${encodeURIComponent(id)}/fill`, { dry_run: !!dryRun, assemble: !!assemble, leaf }); },
+            assembleAfter: async (job) => { await flushSaves(); return post(`${base()}/assemble`, { job }); },
             jobs: () => (P.name ? api(`${base()}/jobs`) : Promise.resolve({ jobs: [] })),
             cancel: (ids) => post(`${base()}/cancel`, { ids }),
             removeJob: (id) => post(`${base()}/remove-job`, { id }),

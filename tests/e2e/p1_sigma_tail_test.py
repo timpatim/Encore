@@ -3,7 +3,7 @@ last ones lifted) and sends them with ManualSigmas; off, with the latent upscale
 as before. Each take records what it used (its plan window, the assembled video's information); a new branch takes
 the setting of the one it comes from; the branch window shows it, and says when it has no effect."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 sys.path.insert(0, ENCORE); from encore import sigmas  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8260"; M = "http://127.0.0.1:8771"
@@ -27,13 +27,13 @@ def run():
 def make(body):
     r = call(S, P + "/generate", dict({"clip": 1, "branch": "b1", "random": True}, **body))
     run()
-    return r, json.load(open("/tmp/mock_last_prompt.json"))
+    return r, json.load(open(tmp("mock_last_prompt.json")))
 def levels(wf):
     return [float(x) for x in wf["24"]["inputs"]["sigmas"].split(",")] if wf["24"]["class_type"] == "ManualSigmas" else None
 def same(a, b):
     return a is not None and b is not None and len(a) == len(b) and all(abs(x - y) < 1e-5 for x, y in zip(a, b))
 
-root = "/tmp/h3s_p1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_p1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8260", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("p1_srv.log", "w"))
 time.sleep(1.5)

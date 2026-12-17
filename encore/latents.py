@@ -67,7 +67,9 @@ def check_av(path: Path):
     header = read_header(path)
     if "video" not in header or "audio" not in header:
         raise LatentError(f"{Path(path).name}: no video and audio latents")
-    data_size = Path(path).stat().st_size - 8 - struct.unpack("<Q", open(path, "rb").read(8))[0]
+    with open(path, "rb") as handle:
+        header_len = struct.unpack("<Q", handle.read(8))[0]
+    data_size = Path(path).stat().st_size - 8 - header_len
     end = max(int(v["data_offsets"][1]) for k, v in header.items() if k != "__metadata__")
     if end != data_size:
         raise LatentError(f"{Path(path).name}: truncated")

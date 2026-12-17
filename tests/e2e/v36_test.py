@@ -2,7 +2,7 @@
 says « preparing… » meanwhile), the same <video> kept when the tab is drawn again (a new take does not reload it),
 a thumbnail playing without the mouse on it stopped at the next redraw, the copies deleted with the video."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8245"; M = "http://127.0.0.1:8771"
 OK = []
@@ -20,7 +20,7 @@ def run_mock():
     try: call(M, "/test/run", {})
     except Exception: pass
 
-root = "/tmp/h3s_v36"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v36"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8245", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v36_srv.log", "w"))
 time.sleep(1.5)

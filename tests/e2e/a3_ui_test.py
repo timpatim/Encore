@@ -2,7 +2,7 @@
 (restore, erase), Ctrl+Z only where the plan is edited; the launch panel lies over the screen (nothing moves) and
 the frame of the minimap stays inside it."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8247"; M = "http://127.0.0.1:8771"
 
@@ -22,7 +22,7 @@ def check(label, cond, detail=""):
     print(("ok   " if cond else "FAIL ") + label + (f"  ({detail})" if detail and not cond else ""))
 
 
-root = "/tmp/h3s_a3ui"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_a3ui"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "fr"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8247", "--no-browser", "--config", cfg], cwd=ENCORE,

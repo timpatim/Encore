@@ -1,7 +1,7 @@
 """0.53.8: the master plan keeps free what no generation uses yet. A subject is frozen only when a take of the
 branch or a generation waiting or running used it; a generation cancelled frees what nothing else uses."""
 import json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture  # noqa: E402
 S = "http://127.0.0.1:8258"; M = "http://127.0.0.1:8771"
 OK = []
 def check(name, cond, info=""):
@@ -15,7 +15,7 @@ def call(base, path, body=None, method=None, raw=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
 
-root = "/tmp/h3s_n1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_n1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8258", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("n1_srv.log", "w"))
 time.sleep(1.5)

@@ -3,7 +3,7 @@ right) or « Curtain » (a bar to drag). The passage is the take's own (segment 
 included), made once by the server at the take's size and framing; the original follows the edited video, without
 sound; the mode is remembered; no modes for a take that edits nothing."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8266"; M = "http://127.0.0.1:8771"
 OK = []
@@ -34,13 +34,13 @@ def frame_mean(file, at_frame, w, h, framed=False):
                          capture_output=True).stdout
     return [sum(raw[k::3]) / max(1, len(raw) // 3) for k in range(3)]
 
-SRC = "/tmp/t1_source.mp4"     # 3 shots (9 s, 12 s, 7 s) of different colours, 4:3 so that framing matters
+SRC = tmp("t1_source.mp4")     # 3 shots (9 s, 12 s, 7 s) of different colours, 4:3 so that framing matters
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:size=640x480:rate=24:duration=9", "-f", "lavfi", "-i",
                 "color=c=blue:size=640x480:rate=24:duration=12", "-f", "lavfi", "-i", "color=c=green:size=640x480:rate=24:duration=7", "-f", "lavfi", "-i",
                 "sine=frequency=1000:duration=28", "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
                 "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-shortest", SRC], check=True)
 
-root = "/tmp/h3s_t1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_t1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8266", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("t1_srv.log", "w"))
 time.sleep(1.5)

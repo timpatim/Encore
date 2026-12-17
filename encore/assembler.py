@@ -181,15 +181,23 @@ def build(project: Path, job, ffmpeg, target: Path, on_progress=None, procs=None
         sound = buffer[2 * _at(first_frame):]
         edit = plan.get("edit_video")
         if edit and spec.get("edit_video"):
-            edited = plan_core.edit_clip_count(plan)
-            edit_end = min(plan_core.timeline(plan)[edited - 1]["end"], end_frame) if edited else 0
-            if edit_end > first_frame:
+            spans = _edit_audio_spans(plan, count, first_frame, end_frame)
+            if spans:
                 source = projects.safe_join(project, spec["edit_video"]["video"])
-                original = _fit(_pcm(ffmpeg, source, (edit["start_frame"] + first_frame) / FPS, (edit_end - first_frame) / FPS),
-                                _at(edit_end) - _at(first_frame))
-                _put(sound, 0, original)
-                report.append(f"sound: the original sound of the video '{edit['ref']}'"
-                              + (f" until {edit_end / FPS:.2f} s, then the generated sound" if edited < count else ""))
+                for tl_a, tl_b, src_a, src_b in spans:
+                    off_a, off_b = _at(tl_a - first_frame), _at(tl_b - first_frame)
+                    original = _fit(_pcm(ffmpeg, source, src_a / FPS, (src_b - src_a) / FPS), off_b - off_a)
+                    _put(sound, off_a, original)
+                edited_count = sum(1 for sl in plan_core.edit_slices(plan)[:count] if sl is not None)
+                if len(spans) == 1 and spans[0][0] == first_frame and edited_count == count:
+                    report.append(f"sound: the original sound of the video '{edit['ref']}'")
+                elif len(spans) == 1 and spans[0][0] == first_frame:
+                    report.append(f"sound: the original sound of the video '{edit['ref']}' "
+                                  f"until {spans[0][1] / FPS:.2f} s, then the generated sound")
+                else:
+                    desc = ", ".join(f"{a / FPS:.2f}–{b / FPS:.2f} s" for _ta, _tb, a, b in spans)
+                    report.append(f"sound: the original sound of '{edit['ref']}' ({desc})"
+                                  + (" + generated sound on unedited clips" if edited_count < count else ""))
         if "sound:" not in " ".join(report):
             report.append("sound: the sound of the takes")
     else:
@@ -268,6 +276,28 @@ def _faces_blends(project: Path, job, rows, pieces, offset, count):
         if masks and n > 0:
             out[k] = (n, masks)
     return out
+
+
+def _edit_audio_spans(plan, count: int, first_frame: int, end_frame: int):
+    """Merged (tl_start, tl_end, src_start, src_end) frame spans of original audio to overlay on the timeline.
+    Adjacent clips whose source frames are contiguous are merged into a single ffmpeg read."""
+    rows = plan_core.timeline(plan)[:count]
+    slices = plan_core.edit_slices(plan)[:count]
+    spans = []
+    for row, sl in zip(rows, slices):
+        if sl is None:
+            continue
+        tl_a = max(row["visible"], first_frame)
+        tl_b = min(row["end"], end_frame)
+        if tl_b <= tl_a:
+            continue
+        src_a = sl["vis_start"] + (tl_a - row["visible"])
+        src_b = src_a + (tl_b - tl_a)
+        if spans and spans[-1][1] == tl_a and spans[-1][3] == src_a:
+            spans[-1] = (spans[-1][0], tl_b, spans[-1][2], src_b)
+        else:
+            spans.append((tl_a, tl_b, src_a, src_b))
+    return spans
 
 
 def ready_for(project: Path, job, config):

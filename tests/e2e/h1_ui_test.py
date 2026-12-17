@@ -2,7 +2,7 @@
 back), and the thumbnails of pictures show the whole picture and show it large when hovered (subject window, library,
 picture picker, files of the project, chips)."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8257"; M = "http://127.0.0.1:8771"; P = "/api/projects/rue"
 OK = []
@@ -16,7 +16,7 @@ def call(path, body=None, method=None, raw=None):
         with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
-root = "/tmp/h3s_h1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_h1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8257", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL,
                        stderr=open(os.path.join(ENCORE, "tests", "e2e", "out", "h1_srv.log"), "w"))

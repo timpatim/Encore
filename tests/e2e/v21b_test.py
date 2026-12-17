@@ -1,11 +1,11 @@
 import asyncio, json, os, shutil, subprocess, sys, time, re
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8233"; M = "http://127.0.0.1:8771"
-root = "/tmp/h3s_v21b"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
-shutil.copytree("/tmp/h3s_v20b/projets", root + "/projets")
+root = tmp("h3s_v21b"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+shutil.copytree(tmp("h3s_v20b/projets"), root + "/projets")
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True}, open(cfg, "w"))
-srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8233", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("/tmp/v21b_srv.log", "w"))
+srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8233", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open(tmp("v21b_srv.log"), "w"))
 time.sleep(1.5)
 FRW = re.compile(r"[éèàùçêâîôû]|\b(prise|prises|branche|aucun|aucune|avec|sans|choisir|annuler|fermer|lancer|générer|réglages|suite|voix|chanson|paroles|dossier|fichier|projet|travail|travaux|attente|cours|groupe|lot|point|modèle|étapes|passe|taille|départ|arrivée|niveaux|nombre|netteté|dépôt|paquet|redémarrez|télécharger|reprendre|suspendre|monter|descendre|retirer|supprimer|renommer|créer|utiliser|parcourir)\b", re.I)
 SKIP = re.compile(r"Mais non|Zéro faute|Branche 1|Français|fillette|la_dictee|sortie_ecole|le_plan|s_il_te_plait|la_vitrine|homme|rue")

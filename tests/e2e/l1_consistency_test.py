@@ -5,7 +5,7 @@
   (the saves leave one at a time); « Saved ✓ »; the settings window shows what the server holds.
 - An answer of project A that comes back once project B is open changes nothing in B."""
 import asyncio, json, os, shutil, subprocess, sys, threading, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8254"; M = "http://127.0.0.1:8771"
 OK = []
@@ -20,7 +20,7 @@ def call(path, body=None, method=None, headers=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
 
-root = "/tmp/h3s_l1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_l1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8254", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("l1_srv.log", "w"))
 time.sleep(1.5)
@@ -90,7 +90,40 @@ try:
             await page.locator(".studio-loras .studio-lora input[type=number]").first.fill("0.8")
             await page.locator(".studio-loras .studio-lora input[type=number]").first.dispatch_event("change"); await page.wait_for_timeout(900)
             check("« Saved ✓ » after a save", "Saved" in await page.locator(".tk-modal .settings-saved").inner_text())
-            await page.locator(".tk-modal .tk-box-head button").last.click(); await page.wait_for_timeout(500)
+            # 0.69.3: changing an essence setting inside Project Settings must NOT detach model / LoRA edits from P.settings
+            await page.locator(".br-essence select").last.select_option(index=0)
+            await page.wait_for_timeout(600)
+            unet_sel = page.locator(".tk-modal .tk-row", has_text="Diffusion model").locator("select")
+            await unet_sel.select_option("other.safetensors")
+            await page.locator(".studio-loras .studio-lora input[type=number]").first.fill("0.65")  # input only (no change event before close!)
+            await page.locator(".tk-modal .tk-box-head button").last.click(); await page.wait_for_timeout(700)
+            st_after = call(B)["settings"]
+            check("0.69.3: model & LoRA strength saved even after changing essence in the same Project Settings modal",
+                  st_after.get("unet_name") == "other.safetensors"
+                  and abs(float((st_after.get("loras") or [{}])[0].get("strength", 0)) - 0.65) < 1e-6, st_after)
+            # 0.69.3: H3Pick (>= 8 options) on diffusion model and LoRA persists the clicked option
+            await page.evaluate("""() => {
+                const info = H3Studio.state.info;
+                if (info && info.UNETLoader) info.UNETLoader.input.required.unet_name = [[
+                    "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "other.safetensors",
+                    "m3.safetensors", "m4.safetensors", "m5.safetensors", "m6.safetensors",
+                    "m7.safetensors", "m8.safetensors", "pick_model_9.safetensors"
+                ]];
+            }""")
+            await page.locator("button", has_text="Project settings").first.click(); await page.wait_for_timeout(800)
+            # Click diffusion model select -> H3Pick popup -> pick_model_9.safetensors
+            await page.locator(".tk-modal .tk-row", has_text="Diffusion model").locator("select").click()
+            await page.wait_for_selector(".h3-pick-pop .h3-pick-item", timeout=5000)
+            await page.locator(".h3-pick-pop .h3-pick-item", has_text="pick_model_9.safetensors").click()
+            # Click first LoRA select (already >= 8 options in mock!) -> H3Pick popup -> perso/style_12.safetensors
+            await page.locator(".studio-loras .studio-lora select").first.click()
+            await page.wait_for_selector(".h3-pick-pop .h3-pick-item", timeout=5000)
+            await page.locator(".h3-pick-pop .h3-pick-item", has_text="perso/style_12.safetensors").click()
+            await page.locator(".tk-modal .tk-box-head button").last.click(); await page.wait_for_timeout(600)
+            st_pick = call(B)["settings"]
+            check("0.69.3: H3Pick selection on >=8-item model and LoRA dropdowns is persisted immediately",
+                  st_pick.get("unet_name") == "pick_model_9.safetensors"
+                  and (st_pick.get("loras") or [{}])[0].get("name") == "perso/style_12.safetensors", st_pick)
             # an answer of beta coming back once alpha is open changes nothing in alpha
             async def late(route):
                 await asyncio.sleep(1.5); await route.continue_()

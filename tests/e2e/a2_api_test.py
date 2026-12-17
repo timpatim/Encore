@@ -1,7 +1,7 @@
 """Chantier A, lot A2 (API): new scenes (✂) follow the selected twig; import only into a branch without takes;
 a waiting generation shows the take it will make; branches made empty, from a plan file or by duplication."""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture, restart_mock  # noqa: E402
 S = "http://127.0.0.1:8244"; M = "http://127.0.0.1:8771"
 
 
@@ -21,7 +21,7 @@ def check(label, cond, detail=""):
 
 
 restart_mock()
-root = "/tmp/h3s_a2api"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_a2api"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "fr"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8244", "--no-browser", "--config", cfg], cwd=ENCORE,

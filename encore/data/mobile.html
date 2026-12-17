@@ -45,7 +45,18 @@ button.active { background: var(--accent); border-color: transparent; color: #ff
 .z-cut { background: repeating-linear-gradient(135deg, #999 0 4px, #555 4px 8px); }
 .cursor { position: absolute; top: -2px; bottom: -2px; width: 3px; background: #fff; border-radius: 2px; }
 .time { color: var(--muted); font-size: 12.5px; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.ibtn { flex: none; align-self: flex-start; padding: 4px 9px; font-size: 15px; }
+.acts { flex: none; align-self: flex-start; display: flex; gap: 6px; }
+.ibtn { flex: none; padding: 4px 9px; font-size: 15px; }
+.cbtn { flex: none; padding: 4px 9px; font-size: 15px; color: #f08a8a; border-color: #6b3535; background: #2c1c1e; }
+.cbtn:active { background: #a83232; color: #fff; border-color: #d9534f; }
+.cbtn:disabled { opacity: .45; }
+#confirmDlg { position: fixed; inset: 0; background: rgba(0,0,0,.72); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 20; }
+#confirmDlg.on { display: flex; }
+#confirmDlg .cbox { width: 100%; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; box-shadow: 0 8px 30px #000a; }
+#confirmDlg .ctitle { font-weight: 600; font-size: 15px; margin-bottom: 6px; }
+#confirmDlg .csub { color: var(--muted); font-size: 13px; margin-bottom: 14px; word-break: break-word; }
+#confirmDlg .cfoot { display: flex; justify-content: flex-end; gap: 8px; }
+#confirmDlg button.danger { background: #a83232; border-color: #c94444; color: #fff; font-weight: 600; }
 #vpanel { flex: 1; overflow: auto; padding: 4px 12px 16px; display: none; background: var(--bg); -webkit-overflow-scrolling: touch; }
 #viewer.info #vpanel { display: block; } #viewer.info .stage { display: none; } #viewer.info .foot { display: none; }
 #vpanel h3 { font-size: 12.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 4px; }
@@ -58,6 +69,8 @@ button.active { background: var(--accent); border-color: transparent; color: #ff
 <main id="main"></main>
 <div id="viewer"><div class="top"><b id="vtitle"></b><button id="vlong"></button><button id="vinfo"></button><button id="vclose"></button></div>
   <div class="stage" id="vstage"></div><div id="vpanel"></div><div class="foot" id="vfoot"></div></div>
+<div id="confirmDlg"><div class="cbox"><div class="ctitle" id="ctitle"></div><div class="csub" id="csub"></div>
+  <div class="cfoot"><button id="cno"></button><button id="cyes" class="danger"></button></div></div></div>
 <script>
 "use strict";
 const T = window.T || {};
@@ -137,18 +150,56 @@ function stateOf(j, paused) {
   if (paused) return t("paused");
   return j.start_in != null ? t("started_in", { time: dur(j.start_in) }) : "";
 }
-function row(cls, mediaEl, html, placeholder, job) {
+function row(cls, mediaEl, html, placeholder, job, canCancel) {
   const d = document.createElement("div");
   d.className = "job " + cls;
+  if (job && job.id) d.dataset.job = job.id;
   if (mediaEl) d.append(mediaEl);
   else if (placeholder) { const m = document.createElement("div"); m.className = "media"; m.textContent = placeholder; d.append(m); }
   const info = document.createElement("div"); info.className = "info"; info.innerHTML = html; d.append(info);
-  if (job) {          // 0.62.6: ⓘ Infos of the generation
+  if (job) {          // 0.62.6: ⓘ Infos of the generation; 0.68: ✕ cancel for running/waiting
+    const acts = document.createElement("div"); acts.className = "acts";
     const b = document.createElement("button"); b.className = "ibtn"; b.textContent = "ⓘ"; b.title = t("info");
     b.onclick = (e) => { e.stopPropagation(); openInfo(job); };
-    d.append(b);
+    acts.append(b);
+    if (canCancel) {
+      const c = document.createElement("button"); c.className = "cbtn"; c.textContent = "✕"; c.title = t("cancel");
+      c.onclick = (e) => { e.stopPropagation(); askCancel(job, c); };
+      acts.append(c);
+    }
+    d.append(acts);
   }
   return d;
+}
+let cancelPending = null;
+function closeConfirm() { $("confirmDlg").classList.remove("on"); cancelPending = null; }
+$("confirmDlg").onclick = (e) => { if (e.target === $("confirmDlg")) closeConfirm(); };
+$("cno").onclick = closeConfirm;
+$("cyes").onclick = async () => {
+  if (!cancelPending) return;
+  const { job, btn } = cancelPending;
+  closeConfirm();
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/queue/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Encore": "1" },
+      body: JSON.stringify({ ids: [job.id] }),
+    });
+    if (!r.ok) throw new Error(r.status);
+    draw(await r.json());
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    $("upd").textContent = t("cancel_error");
+  }
+};
+function askCancel(job, btn) {
+  cancelPending = { job, btn };
+  $("ctitle").textContent = t("cancel_confirm");
+  $("csub").textContent = `${job.project} · ${job.branch_name || ""} · ${what(job)}`;
+  $("cno").textContent = t("cancel_keep");
+  $("cyes").textContent = t("cancel_yes");
+  $("confirmDlg").classList.add("on");
 }
 function section(name, items, empty) {
   const out = [];
@@ -162,8 +213,8 @@ function draw(q) {
   $("upd").textContent = t("updated", { time: new Date().toLocaleTimeString() });
   const running = q.running.map((j) => row(j.status === "running" ? "running" : "", j.kind === "clip" && j.preview ? liveMedia(j) : null,
     title(j) + `<div class="state">${esc(stateOf(j, q.paused))}</div>`
-    + (j.status === "running" && j.progress ? `<div class="bar"><i style="width:${Math.round(100 * j.progress.value / Math.max(1, j.progress.max))}%"></i></div>` : ""), "⏳", j));
-  const waiting = q.waiting.map((j) => row("", null, title(j) + `<div class="state">${esc(stateOf(j, q.paused))}</div>`, null, j));
+    + (j.status === "running" && j.progress ? `<div class="bar"><i style="width:${Math.round(100 * j.progress.value / Math.max(1, j.progress.max))}%"></i></div>` : ""), "⏳", j, true));
+  const waiting = q.waiting.map((j) => row("", null, title(j) + `<div class="state">${esc(stateOf(j, q.paused))}</div>`, null, j, true));
   const finished = q.finished.map((f) => {
     const icon = f.status === "done" ? '<span class="ok">✓</span>' : f.status === "error" ? '<span class="ko">✗</span>' : "⊘";
     const when = f.status === "done" ? t("done_at", { time: hhmm(f.ended), took: dur(f.took) }) : f.status === "error" ? t("error_at", { time: hhmm(f.ended) }) : t("cancelled_at", { time: hhmm(f.ended) });

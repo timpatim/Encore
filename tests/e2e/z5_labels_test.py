@@ -3,7 +3,7 @@ the branch at the top of the view (the first one at first), each other branch ha
 goes under the header, the header shows its labels. The cuts (dashed lines) are drawn on each branch's own height,
 from its own plan."""
 import asyncio, copy, json, os, shutil, subprocess, sys, time, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8282"; M = "http://127.0.0.1:8771"
 OK = []
@@ -15,7 +15,7 @@ def call(path, body=None, method=None, raw=None):
                                  headers={"Content-Type": "application/json", "X-Encore": "1"})
     with urllib.request.urlopen(req, timeout=60) as r: return json.loads(r.read() or b"null")
 
-root = "/tmp/h3s_z5"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z5"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8282", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z5_srv.log", "w"))
 time.sleep(1.5)

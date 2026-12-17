@@ -1,7 +1,7 @@
 """0.50: the installation screen without ComfyUI-H3-ClipPlan: the packs Encore asks for (MultiRef and VHS required,
 no plugin), ComfyUI's own nodes it needs, the ffmpeg it found, and an old ComfyUI-H3-ClipPlan folder pointed out."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, restart_mock  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8254"; M = "http://127.0.0.1:8771"
 OK = []
@@ -11,7 +11,7 @@ def call(path):
     req = urllib.request.Request(S + path, headers={"X-Encore": "1"})
     with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read() or b"null")
 restart_mock()
-root = "/tmp/h3s_g1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_g1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 comfy = root + "/ComfyUI"
 for d in ("custom_nodes/ComfyUI-H3-ClipPlan", "custom_nodes/ComfyUI-H3-Motion-Context-MultiRef", "custom_nodes/ComfyUI-VideoHelperSuite", "models"):
     os.makedirs(os.path.join(comfy, d))

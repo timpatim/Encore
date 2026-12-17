@@ -5,7 +5,7 @@ step. Once made, the takes that continued the old one are copied after it (the w
 the first new scene, each after the copy before it, with the plans after them; the old take and its takes stay.
 Refused when nothing continues the take, or when the clip's length changed in the plan."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8279"; M = "http://127.0.0.1:8771"
 OK = []
@@ -26,7 +26,7 @@ def run():
         jobs = call(S, P + "/jobs")["jobs"]
         if jobs and all(j["status"] in ("done", "error", "cancelled") for j in jobs): break
 
-root = "/tmp/h3s_z2"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z2"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8279", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z2_srv.log", "w"))
 time.sleep(1.5)

@@ -123,7 +123,8 @@ def build_infos(project_dir: Path, job, report=""):
                             "segment_s": [round(sv["start_frame"] / fps, 3), round(sv["end_frame"] / fps, 3)],
                             "in_video": sv["in_assembly"], "song": sv["song"]}} if sv else {}),
         **({"edit_video": {"ref": ev["ref"], "file": ((job.get("spec") or {}).get("edit_video") or {}).get("video"),
-                           "segment_s": [round(ev["start_frame"] / fps, 3), round(ev["end_frame"] / fps, 3)],
+                           "segment_s": [round(ev["start_frame"] / fps, 3),
+                                         round(ev["end_frame"] / fps, 3) if ev.get("end_frame") is not None else None],
                            "sound": ev["sound"]}} if ev else {}),
         "assembly_report": report,
         "plan": raw,
@@ -177,11 +178,8 @@ def build_infos(project_dir: Path, job, report=""):
 def write_infos(project_dir: Path, job, report=""):
     data, md = build_infos(project_dir, job, report)
     folder = project_dir / "exports"
-    for name, text in ((f"{job['export']}.infos.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n"),
-                       (f"{job['export']}.infos.md", md)):
-        tmp = folder / (name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, folder / name)
+    takes.write_json_atomic(folder / f"{job['export']}.infos.json", data, indent=2, trailing_newline=True)
+    takes.write_text_atomic(folder / f"{job['export']}.infos.md", md)
 
 
 def list_exports(project_dir: Path):

@@ -1,7 +1,7 @@
 """0.49 (API): a duplicate takes over portions of a twig, each from the start of a scene; the clips left free are
 made in the new branch (lengths locked), the portions after them follow its own takes."""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture, restart_mock  # noqa: E402
 S = "http://127.0.0.1:8252"; M = "http://127.0.0.1:8771"
 FAILS = []
 
@@ -24,7 +24,7 @@ def check(label, cond, detail=""):
 
 
 restart_mock()
-root = "/tmp/h3s_f1api"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_f1api"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 os.makedirs(os.path.join(ENCORE, "tests", "e2e", "out"), exist_ok=True)

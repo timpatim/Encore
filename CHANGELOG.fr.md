@@ -4,6 +4,191 @@ Versions d'Encore (appelé H3 Studio jusqu'à la 0.16). Chaque version est livr�
 `Encore_vX.Y.zip`. Depuis la 0.50, Encore n'a plus besoin du plugin ComfyUI ComfyUI-H3-ClipPlan (jusqu'à la
 0.49 : 4.0 ou plus récent).
 
+## 0.69.4
+
+- **Intervalles automatiques par scène : choix par durée finale voulue et clips par défaut autour de 5 s.**
+  - Ajout du mode **Par durée finale voulue** (par défaut dans la modale **✨ Auto…** de la frise) : indiquez la durée
+    totale souhaitée pour les clips mis bout à bout, et Encore calcule automatiquement le nombre de clips (~5 s chacun)
+    à répartir sur les scènes retenues (répartition équilibrée avec report sur les scènes plus longues, ou sélection
+    espacée de scènes si la durée cible est inférieure à 1 clip par scène).
+  - La durée par défaut d'un clip dans la modale Auto est désormais autour de **5 s** (`124` images / `5,2 s` pour un
+    début d'intervalle, `119` images / `5,0 s` visibles pour les clips suivants). Les deux anciens modes par scène
+    (*Par nombre de clips / scène* et *Par durée d'extrait / scène*) restent disponibles.
+
+## 0.69.3
+
+- **Correction des changements de modèle ou de LoRA parfois ignorés dans les paramètres du projet.**
+  - Modifier un réglage dans la section *Le projet* (`essenceBox`) alors que la fenêtre des paramètres du projet est
+    ouverte ne détache plus l'objet édité de `P.settings` (`applyProject` met à jour `P.settings` sur place sans écraser
+    une sauvegarde en attente, et `essenceBox` vide la file de sauvegarde avant `PUT /essence`).
+  - Les sélections discrètes dans les paramètres du projet (modèle, encodeur, VAE, LoRA, cases à cocher, ajout/suppression
+    de LoRA) sauvegardent immédiatement (délai 0 ms) au lieu d'attendre 300 ms, les champs numériques/texte mettent aussi
+    à jour la valeur dès la saisie (`input`), et le lancement de génération (`generate`/`fillBranch`/`assemble`) attend
+    la fin des sauvegardes en cours (`flushSaves`) avant d'envoyer le travail au serveur.
+  - Durcissement des listes filtrables `H3Pick` (`preventScroll: true` au focus, `overscroll-behavior: contain`) et
+    invalidation explicite du cache texte serveur dans `takes.write_text_atomic`.
+
+## 0.69.2
+
+- **Correction du décalage en mode Rideau (curtain) et Côte à côte (side by side) sur les clips multi-intervalles.**
+  La visionneuse (`compareView`) utilise désormais la vraie tranche source du clip (`record.studio.edit_slice`,
+  `portion.clip.edit_start - context`, ou `H3.editSlice(p, index)`) au lieu de l'ancienne formule
+  `edit_video.start_frame + raw_start`, recalant exactement la vidéo d'origine en mode Rideau et Côte à côte. Les
+  nouvelles prises enregistrent aussi leur `edit_slice` exact dans `record.studio`, et `exports.py` gère proprement
+  l'absence de `edit_video.end`.
+
+## 0.69.1
+
+- **Correction de la désynchronisation lors de la suppression, scission, fusion ou redimensionnement avant des clips
+  déjà générés.** Ajout de `POST /branches/<id>/remove-clips` (`projects.remove_branch_clips`) pour recaler proprement
+  sur le disque les prises suivantes (`clip_NNN`, `raw_start`, suites, `selection.json`) lorsqu'on supprime (`✕`) ou
+  raccourcit un intervalle non généré situé devant un clip généré ; toutes les opérations de la frise modifiant le
+  nombre de clips avant `S.locked` (suppression `✕`, scission `✂`, fusion avec pont, agrandissement/raccourcissement)
+  passent désormais atomiquement par le serveur afin que `plan.clips` et `takes/` restent toujours synchronisés.
+
+## 0.69.0
+
+- **Insertion d'intervalles avant ou entre des clips déjà générés (décalage automatique sur place).** Glisser sur une
+  zone vide de la frise source avant un clip déjà généré n'est plus bloqué : Encore insère les nouveaux clips
+  directement dans la branche courante (`POST /branches/<id>/insert-clips`) et décale proprement sur le disque toutes
+  les prises suivantes (`clip_NNN`, `raw_start`, `edit_start` ancré, suites et `selection.json`), sans toucher aux autres
+  branches (refusé uniquement si une génération tourne dans la branche ou en plein milieu d'une continuation générée).
+  Les clips nouvellement insérés devant un clip généré ancré restent librement éditables et redimensionnables.
+
+## 0.68.3
+
+- **Correction des vignettes d'aperçu manquantes dans la vue Prises (clips édités).** `projects.master_line()` et
+  `P.lines` dans `plan_studio.js` conservent désormais les champs `edit` et `edit_start` de chaque clip (au lieu de
+  les supprimer en ne gardant que `{frames, continue}`), et les cellules de la ligne maître utilisent toujours la ligne
+  maître de leur branche afin d'afficher la bonne portion vidéo sur chaque clip multi-intervalles et sur toutes les
+  branches.
+
+## 0.68.2
+
+- **Centrage automatique de la frise source sur le clip sélectionné.** Cliquer sur un clip édité (dans la liste des
+  clips ou sur la frise globale) positionne désormais automatiquement la frise source zoomée sur l'intervalle de ce
+  clip (et cale l'aperçu vidéo s'il est ouvert), sans décaler la vue quand on clique directement sur la frise.
+
+## 0.68.1
+
+- **Correction du décalage temporel sur la frise source & vignettes haute précision au zoom.** Correction des trois
+  causes cumulées de décalage entre ce qu'affiche la frise et la portion réellement découpée : (1) `previews.filmstrip`
+  utilise désormais un échantillonnage uniforme exact `fps=total/span:start_time=0:round=down` (avec `tpad` en fin de
+  vidéo) au lieu de `(total + 0.45)/dur`, supprimant la dérive progressive (les anciennes planches en cache sont
+  automatiquement regénérées) ; (2) chaque vignette du canvas est désormais calée sur son **bord gauche** au lieu de son
+  centre (supprimant le décalage systématique d'une demi-vignette) ; (3) les vidéos courtes (`< 10 s`) ne sont plus
+  étirées artificiellement à 10 s. Au zoom (`≥ 1,8×`), une planche locale haute précision (`?start=&end=`) est chargée
+  automatiquement pour la fenêtre visible, le cadre de sélection s'aligne sur la durée H3 exacte couverte, et les
+  miniatures des autres branches dans l'onglet Prises respectent désormais `edit` et `edit_start`.
+
+## 0.68.0
+
+- **Annulation d'une génération depuis la page mobile.** Les générations en cours et en attente sur la page mobile
+  (`mobile.html`) disposent désormais d'un bouton tactile **✕** avec boîte de confirmation, relié à
+  `POST /api/queue/cancel` sur le serveur mobile (protégé par l'en-tête `X-Encore: 1` et la vérification d'origine ;
+  toute autre requête `POST` reste refusée).
+
+## 0.67.4
+
+- **Correction de la case d'activation des notifications ntfy.** Cocher ou décocher la case **ntfy** dans l'écran
+  Projets enregistre désormais immédiatement l'état dans `config.json` (comme les autres cases de cet écran), au lieu
+  de revenir à l'ancien état en quittant l'écran sans cliquer sur *Enregistrer*.
+
+## 0.67.3
+
+- **Mode automatique d'intervalles par scène (`✨ Auto…`) sur la frise source.** Détecte les grandes scènes de la vidéo
+  d'origine (`GET /resources/detect-scenes` par nouveauté d'histogramme couleur sur fenêtre glissante + fondus au noir,
+  auto-calibré en fonction de la durée de la vidéo) ou répartit en sections régulières, puis place un intervalle au
+  milieu de chaque scène — réglable au choix **par nombre de clips** (ex. 2–3 clips par scène) ou **par durée
+  d'extrait** (ex. 15 s par scène), avec calage optionnel sur les changements de plan locaux (`ffmpeg`), aperçu direct
+  avec vignettes et cases à cocher, et remplacement des clips déverrouillés (en préservant les prises verrouillées).
+
+## 0.67.2
+
+- **Correction des noms de clips en double lors de la création par lot.** La création de plusieurs clips sur la frise
+  source (glisser-créer, agrandissement gauche/droite, fusion avec pont) ainsi que le découpage sur les plans partagent
+  désormais un ensemble commun de noms réservés sur tout le lot, garantissant l'unicité de chaque nom `edit_XX`.
+
+## 0.67.1
+
+- **Améliorations visuelles et zoom de la frise source.** Remplacement de la bande étirée par une planche 2D haute
+  netteté (`112 px`, Lanczos) dessinée sur `<canvas>` HiDPI au ratio exact de la vidéo d'origine quel que soit le
+  niveau de zoom (fini l'écrasement/étirement et le flou) ; hauteur de la frise portée à `104 px` ; contraste refondu
+  avec un bandeau d'en-tête coloré opaque et les vignettes des intervalles édités affichées à pleine luminosité (seules
+  les zones non utilisées sont assombries) ; ajout du zoom **Maj + molette** centré sous le curseur (jusqu'à 40x) et
+  d'un bouton **⊞ Intervalles** pour zoomer directement sur la portion occupée par vos intervalles.
+
+## 0.67.0
+
+- **Édition vidéo multi-intervalles et frise source continue façon DaVinci.** Une branche en mode édition vidéo n'est
+  plus limitée à un seul segment contigu : chaque clip peut suivre automatiquement le précédent, sauter vers un nouvel
+  intervalle chronologique (`edit_start`) ou basculer en génération pure (`edit: false`, sans `<Video 1>`, en conservant
+  le son H3), tout en restant 100 % compatible avec les projets et prises v8 existants.
+- **Assistant graphique de création de clips sur la frise source.** Affiche un ruban continu de vignettes de toute la
+  vidéo d'origine (`GET /resources/filmstrip`) avec les portions éditées en surimpression colorée, un aperçu vidéo
+  synchronisé repliable, le zoom et toutes les actions directes à la souris : glisser sur une zone vide pour créer un
+  intervalle avec **indicateur en direct du nombre de clips créés** et aperçu des coupes (tronçons réguliers ou coupes
+  de plans `ffmpeg`), glisser un intervalle pour le déplacer sans perdre les prompts, tirer ses bords pour le
+  redimensionner avec recalcul intelligent des clips, **scinder** un intervalle en deux (`✂`), **fusionner** deux
+  intervalles qui se suivent (`🔗`) ou supprimer (`✕`). Un saut d'intervalle repasse automatiquement `continue` à `false`
+  tout en laissant libre de le recocher à `true`.
+- **Assemblage audio original par intervalles.** En mode son original, l'assembleur extrait désormais l'audio d'origine
+  par tronçon contigu sur chaque intervalle édité et conserve le son généré par H3 sur les éventuels clips non édités
+  intercalés.
+
+## 0.66.3
+
+- **Bouton « Exporter le plan ».** Ajout d'un bouton **Exporter le plan** dans la barre de l'écran Plan (à côté
+  d'*Importer un plan…*) permettant de télécharger le plan affiché (plan maître ou plan de la sélection) en fichier
+  `.plan.json`.
+
+## 0.66.2
+
+- **Jonctions glissables sur les timelines (plans et clips).** Tirez directement les poignées entre deux plans sur la
+  mini-frise interne du clip (et les images clés `◆`) pour ajuster les timestamps en temps réel (mise à jour live des
+  champs de plans, du temps H3 décalé et du débit de parole par plan ; `Alt` = pas de 0,05 s). Sur la timeline globale,
+  tirez le bord droit d'un clip non verrouillé pour ajuster sa durée sur la grille légale de 17 images (`Maj` = raccord
+  glissant avec le clip suivant sans décaler la suite).
+
+## 0.66.1
+
+- **Correctifs de l'assistant de plans.** La mini-frise éclaire désormais le plan correspondant au survol de la souris
+  (et l'éteint en sortant) au lieu de le laisser allumé au clic ; suppression du texte `null` parasite affiché sous la
+  mini-frise en l'absence d'avertissement ; correction de la détection du locuteur sur les répliques introduites dans
+  une phrase (un sujet de type lieu comme `at @lieu` n'est plus confondu avec le personnage qui parle, le vrai locuteur
+  est conservé et le préfixe `@nom says:` n'est plus dupliqué après `:`).
+
+## 0.66.0
+
+- **Assistant de découpage en plans dans l'onglet Plan (zéro syntaxe `[Shot N]` / `At 00:xx.xxx`).** Remplace le
+  champ texte brut `description` par un champ dédié **Style visuel** (recopié par défaut du clip précédent), une
+  **mini-frise interne du clip** montrant les segments de plans, les images clés et le décalage automatique du
+  contexte H3 (`↪ +1,63 s` sur les clips `continue`) avec recalage en un clic, des cartes par plan avec timestamp
+  et curseur, des menus rapides **Cadrage / Caméra / Astuces H3**, et un rappel de la fin du clip précédent.
+- **Dialogues unifiés directement dans les plans (mode libre).** Supprime la double saisie « Répliques » en haut :
+  les répliques s'éditent directement sous forme de blocs **Réplique** ordonnés dans chaque plan (Locuteur, ton /
+  manière optionnel, langue, texte parlé — sans jamais écrire `<d>[Langue]…</d>`), synchronisés automatiquement
+  avec `clip.dialogue`, avec contrôle du débit global **et par plan** (`> 3 mots/s`).
+- **Interface allégée & compatibilité totale des projets v8.** Les sections vides **Ancres** et **Musique** (en
+  mode libre) sont repliées par défaut, et les projets/prises v8 existants restent entièrement compatibles.
+
+## 0.65.0
+
+- **Fusion interactive d'un plan (« Fusionner avec un plan… »).** Compare une branche (son plan maître et ses
+  prises) à un plan `.json` importé pour créer une nouvelle branche fusionnée conservant toutes les prises
+  compatibles (avec réindexation des clips et mise à jour de `raw_start`). Gère les divisions de clips (1→N), les
+  ajouts, suppressions (avec avertissement), écarts de libellés (appariement / dissociation manuels), choix du texte
+  par clip, renommage automatique des sujets/fichiers en conflit (`@nom → @nom_2`), blocages explicites cliquables,
+  segments de durée musicale, cascade de continuité (`↪`) et vignettes vidéo des prises (double-clic pour
+  agrandir).
+- **Import d'un plan dans « Nouvelle prise ».** Le bouton **Importer depuis un plan…** du panneau de lancement
+  (`fork` / `next`) recherche la définition du clip portant le même libellé (ou propose la liste des clips), vérifie
+  la durée et le raccord en mode musical avec blocages explicites (et option d'adaptation du minutage), et embarque
+  les sujets/fichiers du clip sans modifier le plan maître de la branche.
+- **Maintenabilité et tests E2E Windows.** Découpage d'`Engine` en mixins, décomposition de `Handler.route()` et de
+  `plan_core`, écritures atomiques et verrous de cache, et exécution native des tests unitaires et Playwright sous
+  Windows.
+
 ## 0.64.0
 
 - **Les durées de clips sont les durées visibles.** La durée d'un clip, dans le plan et dans l'éditeur, est ce qu'il

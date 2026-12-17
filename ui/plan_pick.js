@@ -17,9 +17,13 @@ const H3Pick = (() => {
         node.remove();
         window.removeEventListener("resize", close);
         document.removeEventListener("scroll", onScroll, true);
-        if (sel.isConnected) sel.focus();
+        if (sel.isConnected) sel.focus({ preventScroll: true });
     }
-    function onScroll(e) { if (pop && !pop.node.contains(e.target)) close(); }
+    function onScroll(e) {
+        if (!pop || pop.node.contains(e.target)) return;
+        if (performance.now() - pop.openedAt < 150) return;
+        close();
+    }
 
     function choose(sel, option) {
         if (option.disabled) return;
@@ -74,7 +78,7 @@ const H3Pick = (() => {
                 item.setAttribute("role", "option");
                 item.textContent = x.text || " ";
                 item.title = x.text;
-                item.addEventListener("mousedown", (e) => { e.preventDefault(); choose(sel, x.o); });
+                item.addEventListener("mousedown", (e) => { if (e.button !== 0) return; e.preventDefault(); choose(sel, x.o); });
                 item.addEventListener("mousemove", () => { if (active !== i) { active = i; input.dataset.moved = "1"; mark(); } });
                 list.append(item);
             });
@@ -90,7 +94,12 @@ const H3Pick = (() => {
         const mark = (scroll) => {
             const items = list.querySelectorAll(".h3-pick-item");
             items.forEach((el, i) => el.classList.toggle("on", i === active));
-            if (scroll && items[active]) items[active].scrollIntoView({ block: "nearest" });
+            if (scroll && items[active]) {
+                const el = items[active];
+                const top = el.offsetTop, bot = top + el.offsetHeight;
+                if (top < list.scrollTop) list.scrollTop = top;
+                else if (bot > list.scrollTop + list.clientHeight) list.scrollTop = bot - list.clientHeight;
+            }
         };
         input.addEventListener("input", () => { delete input.dataset.moved; active = 0; draw(); });
         input.addEventListener("keydown", (e) => {
@@ -113,9 +122,9 @@ const H3Pick = (() => {
         if (below >= Math.min(maxH, 260) || below >= above) node.style.top = (r.bottom + 2) + "px";
         else node.style.bottom = (window.innerHeight - r.top + 2) + "px";
 
-        pop = { sel, node };
+        pop = { sel, node, openedAt: performance.now() };
         draw();
-        input.focus();
+        input.focus({ preventScroll: true });
         input.setSelectionRange(input.value.length, input.value.length);
         window.addEventListener("resize", close);
         document.addEventListener("scroll", onScroll, true);
@@ -130,7 +139,7 @@ const H3Pick = (() => {
         const sel = e.target.closest && e.target.closest("select");
         if (!eligible(sel) || e.button !== 0) return;
         e.preventDefault();
-        sel.focus();
+        sel.focus({ preventScroll: true });
         open(sel);
     }, true);
     document.addEventListener("keydown", (e) => {

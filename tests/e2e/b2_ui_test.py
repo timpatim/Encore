@@ -3,7 +3,7 @@
 hand, the speakers found (S1, S2…), the « / » menu of the camera, the Resources window (unused files) and deleting a
 project."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8249"; M = "http://127.0.0.1:8771"
 OK = []
@@ -25,7 +25,7 @@ def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  ({detail})" if detail and not cond else ""))
 
 
-root = "/tmp/h3s_b2ui"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_b2ui"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "fr"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8249", "--no-browser", "--config", cfg], cwd=ENCORE,
@@ -65,9 +65,11 @@ async def main():
         subj = await page.evaluate("H3Editor.state.plan.subjects.chien")
         check("subject created with its kind, description and picture", subj and subj["kind"] == "object" and subj["pictures"][0]["role"] == "fur", subj)
 
-        # settings of a subject in the clip, last-frame anchor
+        # settings of a subject in the clip, last-frame anchor (anchors fold closed when empty in 0.66)
         await page.select_option('.sx-use[data-subject="rue"] .sx-keep', "loose")
         await page.fill('.sx-use[data-subject="rue"] .sx-note', "only the shop fronts"); await page.wait_for_timeout(300)
+        if not await page.locator(".sx-anchors .sx-anchor").first.is_visible():
+            await page.click(".sx-anchors > summary")
         await page.select_option(".sx-anchor >> nth=1 >> select", "refs/images/rue.png"); await page.wait_for_timeout(1500)
         check("speakers found in the lines", await page.eval_on_selector_all(".sx-speaker", "e => e.map(x => x.textContent + ' ' + x.closest('.sx-use').dataset.subject)")
               == ["🗣 S1 fillette", "🗣 S2 homme"])

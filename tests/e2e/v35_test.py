@@ -1,7 +1,7 @@
 """v0.35: the side pane of the Takes tab with more assembled videos than its height: the thumbnails keep their size
 (they were squeezed into thin strips) and the list scrolls, with the wheel too."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8244"; M = "http://127.0.0.1:8771"
 OK = []
@@ -16,7 +16,7 @@ def call(base, path, body=None, method=None, raw=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
 
-root = "/tmp/h3s_v35"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v35"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8244", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v35_srv.log", "w"))
 time.sleep(1.5)

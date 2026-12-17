@@ -2,7 +2,7 @@
 and voice (with their real files), the other files of the same label and kind keep theirs; the rest is the new plan's.
 Unticked: the new plan as it is. The same for a new branch from a file (the media of the branch chosen)."""
 import copy, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture  # noqa: E402
 S = "http://127.0.0.1:8277"; M = "http://127.0.0.1:8771"
 OK = []
 def check(name, cond, info=""):
@@ -16,7 +16,7 @@ def call(base, path, body=None, method=None, raw=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
 
-root = "/tmp/h3s_z1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8277", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z1_srv.log", "w"))
 time.sleep(1.5)

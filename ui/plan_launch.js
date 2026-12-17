@@ -173,9 +173,14 @@
         // « plan of the following clips » (0.48.2): drawn once the plans of the twigs are known (drawTwigs)
         L.twigBox = h("div", { class: "launch-twigs" });
         const twigList = L.twigBox;
+        const importBtn = o.mode === "line" ? null : h("button", {
+            class: "small launch-import-btn",
+            title: _t("launch.import_plan_title"),
+            onclick: () => importFromPlan(),
+        }, _t("launch.import_plan"));
         L.node = h("aside", { id: "launchPanel", class: "launch-panel" },
             h("div", { class: "launch-head" }, h("b", {}, L.title), h("span", { class: "hint" }, `${br.name}${after ? " · " + after : ""}`),
-                h("span", { style: "flex:1" }), h("button", { class: "small", title: "Échap", onclick: close }, "✕")),
+                h("span", { style: "flex:1" }), importBtn, h("button", { class: "small", title: "Échap", onclick: close }, "✕")),
             h("div", { class: "launch-body", id: "launchBody" },
                 twigList, L.whole,
                 h("div", { id: "launchEditor" }),
@@ -308,6 +313,113 @@
             L.ident.hidden = !same;
         }
         L.timer = setTimeout(tick, 700);
+    }
+
+    async function importFromPlan(given = null) {
+        if (!L) return;
+        const K = window.H3Studio && window.H3Studio.kit;
+        if (!K) return;
+        let file = given && given.file, buf = given && given.buf;
+        if (!file) {
+            const picked = await K.pickFiles(".json,application/json");
+            file = picked && picked[0];
+            if (!file) return;
+            buf = await file.arrayBuffer();
+        }
+        const curPlan = ed().state.plan || {};
+        const curClip = (curPlan.clips || [])[L.index - 1] || {};
+        const targetName = curClip.name || `clip_${String(L.index).padStart(3, "0")}`;
+        const timed = H3.mode(curPlan) === "music_video" || !!curPlan.edit_video;
+        const lockedTiming = timed && (L.opts.mode === "fork" || ((L.twig && L.twig.lock_length) || []).includes(L.index));
+        const qs = new URLSearchParams({
+            branch: L.opts.branch || "",
+            clip: String(L.index),
+            name: targetName,
+            filename: file.name,
+        });
+        if (L.planFrom && L.opts.mode !== "line") qs.set("leaf", L.planFrom);
+        if (given && given.pick) qs.set("pick", String(given.pick));
+        if (given && given.adapt) qs.set("adapt", "1");
+        if (lockedTiming && curClip.frames) {
+            qs.set("expected_frames", String(curClip.frames));
+            qs.set("expected_continue", curClip.continue && L.index > 1 ? "1" : "0");
+        }
+        let res;
+        try {
+            res = await K.api(`${K.base()}/merge-plan/clip?${qs.toString()}`, { method: "POST", body: buf });
+        } catch (e) {
+            await H3Dialog.alert(e.message);
+            return;
+        }
+        if (res.needs_pick) {
+            await pickClipModal(file, buf, res);
+            return;
+        }
+        if (res.blockers && res.blockers.length) {
+            await blockerModal(file, buf, res);
+            return;
+        }
+        applyImportedClip(res);
+    }
+
+    async function pickClipModal(file, buf, res) {
+        const K = window.H3Studio.kit;
+        let selected = (res.choices[0] && res.choices[0].index) || 1;
+        const list = h("div", { class: "mg-clip-pick-list" }, ...res.choices.map((ch) => {
+            const row = h("label", { class: `launch-opt${ch.index === selected ? " on" : ""}` },
+                h("input", {
+                    type: "radio", name: "impClipPick", checked: ch.index === selected || null,
+                    onchange: () => {
+                        selected = ch.index;
+                        for (const el of list.querySelectorAll(".launch-opt")) el.classList.toggle("on", el === row);
+                    },
+                }),
+                h("div", { class: "launch-opt-body" },
+                    h("div", {}, h("b", {}, `${ch.index}. ${ch.name}`),
+                        h("span", { class: "hint" }, ` · ${ch.continue ? "↪" : "✂"} · ${tk().clipLength(ch.frames) || ch.frames + " f"}`)),
+                    ch.summary ? h("div", { class: "hint" }, ch.summary) : null));
+            return row;
+        }));
+        const go = h("button", {
+            class: "primary",
+            onclick: () => { dlg.close(); importFromPlan({ file, buf, pick: selected }); },
+        }, _t("launch.import_use_clip"));
+        const dlg = K.modal(_t("launch.import_pick_title"),
+            h("div", {},
+                h("p", { class: "hint" }, _t("launch.import_not_found", { name: res.target_name || "?", file: res.filename })),
+                list,
+                h("div", { class: "tk-inline", style: "justify-content:flex-end;margin-top:12px" }, go)));
+    }
+
+    async function blockerModal(file, buf, res) {
+        const K = window.H3Studio.kit;
+        const dlg = K.modal(_t("launch.import_blocked_title"),
+            h("div", {},
+                h("div", { class: "mg-blocker-box" },
+                    h("b", {}, _t("launch.import_blocked_head", { name: res.choices[res.selected_index - 1]?.name || res.selected_index })),
+                    h("ul", { class: "mg-blocker-list" }, ...res.blockers.map((b) => h("li", {}, b)))),
+                h("p", { class: "hint" }, _t("launch.import_blocked_hint")),
+                h("div", { class: "tk-inline", style: "justify-content:flex-end;gap:8px;margin-top:12px" },
+                    h("button", { onclick: () => { dlg.close(); pickClipModal(file, buf, res); } }, _t("launch.import_choose_other")),
+                    h("button", { class: "primary", onclick: () => { dlg.close(); importFromPlan({ file, buf, pick: res.selected_index, adapt: true }); } },
+                        _t("launch.import_adapt_timing")))));
+    }
+
+    function applyImportedClip(res) {
+        if (!L) return;
+        const k = L.index;
+        const plan = JSON.parse(JSON.stringify(ed().state.plan));
+        plan.subjects = { ...(plan.subjects || {}), ...(res.subjects || {}) };
+        plan.files = { ...(plan.files || {}), ...(res.files || {}) };
+        plan.clips[k - 1] = res.entry;
+        const lockLen = (L.twig && L.twig.lock_length) || [];
+        ed().setPlan(plan, L.title, null, { locked: 0, sel: k - 1, lockLength: lockLen });
+        drawWhole();
+        tick();
+        const clipName = (res.choices[res.selected_index - 1] || {}).name || `#${res.selected_index}`;
+        const notes = (res.notes || []).length ? " (" + res.notes.join("; ") + ")" : "";
+        L.msg.textContent = _t("launch.import_applied", { clip: clipName, file: res.filename }) + notes;
+        tk().toast && tk().toast(_t("launch.import_applied", { clip: clipName, file: res.filename }));
     }
 
     async function launch() {

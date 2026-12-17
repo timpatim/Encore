@@ -22,19 +22,56 @@ from pathlib import Path
 
 TAKE_ID_RE = re.compile(r"^s\d+_[0-9a-f]{8}$")
 _SHA_CACHE = {}
+_CACHE_LOCK = threading.RLock()
+_MAX_SHA_CACHE = 4096
+_MAX_TEXT_CACHE = 512
+
+
+def write_text_atomic(path: Path, text: str, encoding: str = "utf-8"):
+    """Writes ``text`` to ``path`` via a temporary sibling file and ``os.replace``."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding=encoding)
+    os.replace(tmp, path)
+    key_path = str(path)
+    with _CACHE_LOCK:
+        for k in [k for k in _TEXTS if k[0] == key_path]:
+            _TEXTS.pop(k, None)
+
+
+def write_json_atomic(path: Path, data, *, indent=1, ensure_ascii=False, trailing_newline=False):
+    """Serializes ``data`` as JSON and replaces ``path`` atomically."""
+    text = json.dumps(data, indent=indent, ensure_ascii=ensure_ascii)
+    if trailing_newline:
+        text += "\n"
+    write_text_atomic(path, text)
+
+
+def _cache_put(cache: dict, key, value, limit: int):
+    if key in cache:
+        del cache[key]
+    elif len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
 
 
 def file_sha(path: Path) -> str:
     """SHA-256 of a file (cached by path, size and date)."""
     stat = path.stat()
     key = (str(path), stat.st_size, stat.st_mtime_ns)
-    if key not in _SHA_CACHE:
-        sha = hashlib.sha256()
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                sha.update(chunk)
-        _SHA_CACHE[key] = sha.hexdigest()
-    return _SHA_CACHE[key]
+    with _CACHE_LOCK:
+        hit = _SHA_CACHE.get(key)
+    if hit is not None:
+        return hit
+    sha = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            sha.update(chunk)
+    digest = sha.hexdigest()
+    with _CACHE_LOCK:
+        _cache_put(_SHA_CACHE, key, digest, _MAX_SHA_CACHE)
+    return digest
 
 
 def clip_dir(project: Path, index: int) -> Path:
@@ -146,16 +183,22 @@ def read_text_cached(path: Path, encoding="utf-8"):
     changed. Raises OSError like read_text."""
     st = os.stat(path)
     stamp, key = (st.st_mtime_ns, st.st_size, st.st_ino), (str(path), encoding)
-    hit = _TEXTS.get(key)
-    if hit is None or hit[0] != stamp:
-        hit = _TEXTS[key] = (stamp, Path(path).read_text(encoding=encoding))
-    return hit[1]
+    with _CACHE_LOCK:
+        hit = _TEXTS.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    text = Path(path).read_text(encoding=encoding)
+    with _CACHE_LOCK:
+        _cache_put(_TEXTS, key, (stamp, text), _MAX_TEXT_CACHE)
+    return text
 
 
 def has_file(project: Path, index: int, name: str):
     """True when the clip folder had this file at the last list_takes (0.63.4: no stat per take)."""
-    files = _FILES.get(str(project), {}).get(int(index))
-    return name in files if files is not None else (clip_dir(project, index) / name).is_file()
+    with _TAKES_LOCK:
+        files = _FILES.get(str(project), {}).get(int(index))
+        found = name in files if files is not None else None
+    return found if found is not None else (clip_dir(project, index) / name).is_file()
 
 
 def read_selection(project: Path):
@@ -175,9 +218,7 @@ def write_selection(project: Path, selection):
     data = {str(k): v for k, v in sorted((int(a), b) for a, b in selection.items() if b and a != "branch")}
     if selection.get("branch"):
         data = {"branch": selection["branch"], **data}
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    write_json_atomic(path, data, indent=1, ensure_ascii=True)
 
 
 def followers(known, take_id):
@@ -363,29 +404,35 @@ def new_take_id(seed):
     return f"s{abs(seed)}_{secrets.token_hex(4)}"
 
 
-def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: dict, line: bool = True):
+def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: dict, line: bool | None = True,
+              new_index: int | None = None, raw_start: int | None = None):
     """0.60 (branch duplication): a real copy of a take in another branch: new id, its own files (video, latent,
     record, its versions made larger), on the master line of that branch; the take before it is the copy of the one
     before (renamed: {old id: new id}), none when that one was not copied (a new scene then starts alone).
     studio.copy_of says where it comes from (shown only). Returns the new id."""
     import shutil
+    dst_index = int(new_index) if new_index is not None else int(index)
     latent, meta, video = take_files(project, index, take_id)
     record = json.loads(meta.read_text(encoding="utf-8"))
     st = record.setdefault("studio", {})
     new_id = new_take_id(record.get("seed"))
-    while take_files(project, index, new_id)[1].exists():
+    while take_files(project, dst_index, new_id)[1].exists():
         new_id = new_take_id(record.get("seed"))
-    n_latent, n_meta, n_video = take_files(project, index, new_id)
+    n_latent, n_meta, n_video = take_files(project, dst_index, new_id)
+    n_meta.parent.mkdir(parents=True, exist_ok=True)
     for src, dst in ((latent, n_latent), (video, n_video)):
         if src.is_file():
             shutil.copy2(src, dst)
+    record["clip"] = dst_index
     old_branch = st.get("branch")
     st["copy_of"] = {"take": take_id, "branch": old_branch}
     st["branch"] = branch_id
-    if line:
+    if line is True:
         st["line"] = True
-    else:           # 0.63: a copy under a retake (same branch): not on the master line
+    elif line is False:           # 0.63: a copy under a retake (same branch): not on the master line
         st.pop("line", None)
+    if raw_start is not None:
+        st["raw_start"] = int(raw_start)
     pred = st.get("predecessor")
     st["predecessor"] = renamed.get(pred) if pred else None
     if not st["predecessor"]:
@@ -393,9 +440,7 @@ def copy_take(project: Path, index: int, take_id: str, branch_id: str, renamed: 
     if record.get("parent"):
         record["parent"] = renamed.get(record["parent"])
     st.pop("prompt_id", None)
-    tmp = n_meta.with_suffix(".json.part")
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, n_meta)
+    write_json_atomic(n_meta, record, indent=1)
     # its versions made larger (RelayVSR)
     from . import vsr
     for scale in vsr.SCALES:

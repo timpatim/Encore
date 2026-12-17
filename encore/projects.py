@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import plan_core, takes
 
-STUDIO_VERSION = "0.64.0"
+STUDIO_VERSION = "0.69.4"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESOURCE_KINDS = {
     "images": (".png", ".jpg", ".jpeg", ".webp", ".bmp"),
@@ -303,10 +303,7 @@ def stale_save(project, resource, page, seq) -> bool:
 
 
 def _write_json(path: Path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    takes.write_json_atomic(path, data, indent=2, trailing_newline=True)
 
 
 def _read_json(path: Path):
@@ -636,8 +633,18 @@ def read_project(root, name):
 
 
 def master_line(master):
-    """[{frames, continue}] of a master plan's clips: what the Takes tab needs to place them on the video."""
-    return [{"frames": c.get("frames"), "continue": bool(c.get("continue"))} for c in (master or {}).get("clips") or [] if isinstance(c, dict)]
+    """[{frames, continue, edit?, edit_start?}] of a master plan's clips: what the Takes tab needs to place them on the video."""
+    out = []
+    for c in (master or {}).get("clips") or []:
+        if not isinstance(c, dict):
+            continue
+        item = {"frames": c.get("frames"), "continue": bool(c.get("continue"))}
+        if "edit" in c:
+            item["edit"] = c["edit"]
+        if "edit_start" in c:
+            item["edit_start"] = c["edit_start"]
+        out.append(item)
+    return out
 
 
 def selected_plan(path: Path, meta=None):
@@ -1172,3 +1179,244 @@ def list_resources(root, name):
                                   "sha": takes.file_sha(file)})
         out[kind] = items
     return out
+
+
+def insert_branch_clips(root, name, branch_id, at: int, new_clips):
+    """0.69 (in-place insertion before/between generated clips): inserts `new_clips` at 0-based index `at` in
+    `branch_id`'s master plan and shifts all existing takes of `branch_id` at clip index >= at + 1 forward by
+    len(new_clips) on disk (moving take files, updating clip number, raw_start, anchored edit_start, suites, and
+    selection.json). Refuses if a take at clip `at + 1` is a generated continuation (parent != None)."""
+    import shutil
+    from . import plans
+    path = project_dir(root, name)
+    meta = read_meta(path)
+    find_branch(meta["branches"], branch_id)
+    default_branch = meta["branches"][0]["id"] if meta["branches"] else None
+    master = plans.master(path, branch_id)
+    if not isinstance(master, dict) or not isinstance(master.get("clips"), list):
+        raise StudioError(_t("projects.the_plan_must_be_a_json"))
+    if not isinstance(new_clips, list) or not new_clips or not all(isinstance(c, dict) for c in new_clips):
+        raise StudioError(_t("projects.insert_no_clips"))
+    at = int(at)
+    old_clips = list(master["clips"])
+    if at < 0 or at > len(old_clips):
+        raise StudioError(_t("projects.insert_bad_position"))
+    delta = len(new_clips)
+    if len(old_clips) + delta > plan_core.MAX_CLIPS:
+        raise StudioError(_t("projects.insert_too_many_clips", max=plan_core.MAX_CLIPS))
+
+    shift_from = at + 1  # 1-based first clip index to shift forward
+    all_takes = takes.list_takes(path)
+    to_move = []
+    for idx, recs in all_takes.items():
+        if idx < shift_from:
+            continue
+        for rec in recs:
+            if takes.take_branch(rec, default_branch) == branch_id:
+                if idx == shift_from and rec.get("parent"):
+                    raise StudioError(_t("projects.insert_inside_chain", clip=shift_from))
+                to_move.append((idx, rec["id"]))
+
+    # Anchor the clip right after the insertion point so its source video slice never shifts
+    anchored_start = None
+    if at < len(old_clips) and master.get("edit_video"):
+        try:
+            old_norm = plan_core.normalize(json.loads(json.dumps(master)))
+            old_slices = plan_core.edit_slices(old_norm)
+            if old_slices[at] is not None:
+                anchored_start = round(old_slices[at]["vis_start"] / plan_core.FPS, 6)
+                if "edit_start" not in old_clips[at]:
+                    old_clips[at] = dict(old_clips[at], edit_start=anchored_start)
+        except (plan_core.PlanError, KeyError, ValueError, TypeError):
+            pass
+
+    # Ensure unique clip names across existing + inserted clips
+    used_names = {c.get("name") for c in old_clips if isinstance(c, dict) and c.get("name")}
+    clean_new = []
+    for k, raw_c in enumerate(new_clips):
+        c = json.loads(json.dumps(raw_c))
+        c.pop("defs", None)
+        nm = c.get("name")
+        if not nm or nm in used_names:
+            idx_hint = at + k + 1
+            while f"edit_{idx_hint:02d}" in used_names:
+                idx_hint += 1
+            nm = f"edit_{idx_hint:02d}"
+            c["name"] = nm
+        used_names.add(nm)
+        clean_new.append(c)
+
+    updated = json.loads(json.dumps(master))
+    updated["clips"] = old_clips[:at] + clean_new + old_clips[at:]
+    errors, _warnings = plan_core.validate(json.loads(json.dumps(updated)))
+    if errors:
+        raise StudioError("; ".join(errors[:3]))
+    norm = plan_core.normalize(json.loads(json.dumps(updated)))
+    rows = plan_core.timeline(norm)
+    inserted_frames = sum(rows[at + k]["end"] - rows[at + k]["visible"] for k in range(delta))
+
+    # Move takes in DESCENDING clip order so target directories never collide
+    moved_tids = set()
+    for old_idx, tid in sorted(to_move, key=lambda item: (-item[0], item[1])):
+        new_idx = old_idx + delta
+        src_dir = path / "takes" / f"clip_{old_idx:03d}"
+        dst_dir = path / "takes" / f"clip_{new_idx:03d}"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for item in list(src_dir.iterdir()):
+            if item.name == f"{tid}.json" or item.name.startswith(f"{tid}."):
+                shutil.move(str(item), str(dst_dir / item.name))
+        meta_path = dst_dir / f"{tid}.json"
+        if meta_path.is_file():
+            rec = json.loads(meta_path.read_text(encoding="utf-8"))
+            rec["clip"] = new_idx
+            st = rec.setdefault("studio", {})
+            if new_idx <= len(rows):
+                st["raw_start"] = int(rows[new_idx - 1]["raw_start"])
+            elif st.get("raw_start") is not None:
+                st["raw_start"] = int(st["raw_start"]) + int(inserted_frames)
+            if old_idx == shift_from:
+                st.pop("predecessor", None)
+                if anchored_start is not None:
+                    pclip = ((st.get("portion") or {}).get("clip"))
+                    if isinstance(pclip, dict) and "edit_start" not in pclip:
+                        pclip["edit_start"] = anchored_start
+            takes.write_json_atomic(meta_path, rec, indent=1)
+        moved_tids.add(tid)
+
+    # Shift suites and save updated master plan in plans.json
+    pdata = plans.load(path)
+    pdata["masters"][branch_id] = dict(updated, clips=plans.bare_clips(updated["clips"]))
+    suites = pdata.setdefault("suites", {})
+    for tid in moved_tids:
+        if tid in suites and isinstance(suites[tid], dict):
+            suites[tid]["after"] = int(suites[tid].get("after", 0)) + delta
+    plans.save(path, pdata)
+
+    # Shift selection.json if it belongs to this branch
+    sel = takes.read_selection(path)
+    sel_branch = sel.get("branch") or default_branch
+    if sel and sel_branch == branch_id:
+        new_sel = {"branch": sel["branch"]} if sel.get("branch") else {}
+        for k, v in sel.items():
+            if k == "branch" or not v:
+                continue
+            ik = int(k)
+            new_sel[ik + delta if ik >= shift_from else ik] = v
+        takes.write_selection(path, new_sel)
+
+    return {"branch": branch_id, "at": at, "inserted": delta, "shifted": len(moved_tids),
+            "plan": updated, "project": read_project(root, name)}
+
+
+def remove_branch_clips(root, name, branch_id, at: int, count: int):
+    """0.69.1 (in-place deletion before/between generated clips): removes `count` unlaunched clips starting at
+    0-based index `at` in `branch_id`'s master plan and shifts all following takes of `branch_id` (clip >= at + count + 1)
+    DOWN by `count` on disk (moving take files, updating clip number, raw_start, anchored edit_start, suites, and
+    selection.json). Refuses if any clip being removed already has a take in `branch_id`."""
+    import shutil
+    from . import plans
+    path = project_dir(root, name)
+    meta = read_meta(path)
+    find_branch(meta["branches"], branch_id)
+    default_branch = meta["branches"][0]["id"] if meta["branches"] else None
+    master = plans.master(path, branch_id)
+    if not isinstance(master, dict) or not isinstance(master.get("clips"), list):
+        raise StudioError(_t("projects.the_plan_must_be_a_json"))
+    at, count = int(at), int(count)
+    old_clips = list(master["clips"])
+    if count < 1 or at < 0 or at + count > len(old_clips):
+        raise StudioError(_t("projects.insert_bad_position"))
+    if len(old_clips) - count < 1:
+        raise StudioError(_t("projects.remove_last_clip"))
+
+    rm_first, rm_last = at + 1, at + count  # 1-based inclusive range being removed
+    shift_from = rm_last + 1                # 1-based first clip index to shift down
+    all_takes = takes.list_takes(path)
+    to_move = []
+    for idx, recs in all_takes.items():
+        for rec in recs:
+            if takes.take_branch(rec, default_branch) != branch_id:
+                continue
+            if rm_first <= idx <= rm_last:
+                raise StudioError(_t("projects.remove_has_takes", clip=idx))
+            if idx >= shift_from:
+                if idx == shift_from and rec.get("parent"):
+                    raise StudioError(_t("projects.insert_inside_chain", clip=shift_from))
+                to_move.append((idx, rec["id"]))
+
+    # Anchor the clip right after the removed span so its source video slice never shifts
+    anchored_start = None
+    if at + count < len(old_clips) and master.get("edit_video"):
+        try:
+            old_norm = plan_core.normalize(json.loads(json.dumps(master)))
+            old_slices = plan_core.edit_slices(old_norm)
+            if old_slices[at + count] is not None:
+                anchored_start = round(old_slices[at + count]["vis_start"] / plan_core.FPS, 6)
+                if "edit_start" not in old_clips[at + count]:
+                    old_clips[at + count] = dict(old_clips[at + count], edit_start=anchored_start)
+        except (plan_core.PlanError, KeyError, ValueError, TypeError):
+            pass
+
+    updated = json.loads(json.dumps(master))
+    updated["clips"] = old_clips[:at] + old_clips[at + count:]
+    # If the new clip 1 had continue=True (without start_video), normalize it to False
+    if updated["clips"] and updated["clips"][0].get("continue") and not updated.get("start_video"):
+        updated["clips"][0]["continue"] = False
+        updated["clips"][0]["frames"] = plan_core.snap_visible(int(updated["clips"][0]["frames"]), False)
+    errors, _warnings = plan_core.validate(json.loads(json.dumps(updated)))
+    if errors:
+        raise StudioError("; ".join(errors[:3]))
+    norm = plan_core.normalize(json.loads(json.dumps(updated)))
+    rows = plan_core.timeline(norm)
+
+    # Move takes in ASCENDING clip order so target directories never collide
+    moved_tids = set()
+    for old_idx, tid in sorted(to_move, key=lambda item: (item[0], item[1])):
+        new_idx = old_idx - count
+        src_dir = path / "takes" / f"clip_{old_idx:03d}"
+        dst_dir = path / "takes" / f"clip_{new_idx:03d}"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for item in list(src_dir.iterdir()):
+            if item.name == f"{tid}.json" or item.name.startswith(f"{tid}."):
+                shutil.move(str(item), str(dst_dir / item.name))
+        meta_path = dst_dir / f"{tid}.json"
+        if meta_path.is_file():
+            rec = json.loads(meta_path.read_text(encoding="utf-8"))
+            rec["clip"] = new_idx
+            st = rec.setdefault("studio", {})
+            if new_idx <= len(rows):
+                st["raw_start"] = int(rows[new_idx - 1]["raw_start"])
+            if old_idx == shift_from:
+                st.pop("predecessor", None)
+                if anchored_start is not None:
+                    pclip = ((st.get("portion") or {}).get("clip"))
+                    if isinstance(pclip, dict) and "edit_start" not in pclip:
+                        pclip["edit_start"] = anchored_start
+            takes.write_json_atomic(meta_path, rec, indent=1)
+        moved_tids.add(tid)
+
+    # Shift suites and save updated master plan in plans.json
+    pdata = plans.load(path)
+    pdata["masters"][branch_id] = dict(updated, clips=plans.bare_clips(updated["clips"]))
+    suites = pdata.setdefault("suites", {})
+    for tid in moved_tids:
+        if tid in suites and isinstance(suites[tid], dict):
+            suites[tid]["after"] = max(1, int(suites[tid].get("after", 1)) - count)
+    plans.save(path, pdata)
+
+    # Shift selection.json if it belongs to this branch
+    sel = takes.read_selection(path)
+    sel_branch = sel.get("branch") or default_branch
+    if sel and sel_branch == branch_id:
+        new_sel = {"branch": sel["branch"]} if sel.get("branch") else {}
+        for k, v in sel.items():
+            if k == "branch" or not v:
+                continue
+            ik = int(k)
+            if rm_first <= ik <= rm_last:
+                continue
+            new_sel[ik - count if ik >= shift_from else ik] = v
+        takes.write_selection(path, new_sel)
+
+    return {"branch": branch_id, "at": at, "removed": count, "shifted": len(moved_tids),
+            "plan": updated, "project": read_project(root, name)}

@@ -67,7 +67,7 @@ EDIT_MIN_FRAMES = 48     # a reference video lasts 2 to 15 s
 EDIT_MAX_FRAMES = 360
 _VIDEO_TAG_RE = re.compile(r"<Video (\d+)>")
 _CLIP_KEYS = {"name", "frames", "continue", "anchors", "subjects", "summary", "description", "soundscape", "music",
-              "prompt_override", "defs", "seed", "lyrics", "dialogue", "notes"}
+              "prompt_override", "defs", "seed", "lyrics", "dialogue", "notes", "edit", "edit_start"}
 _DIALOGUE_KEYS = {"speaker", "text", "language"}
 PLACEHOLDER_RE = re.compile(r"\{(picture|voice):([A-Za-z0-9][A-Za-z0-9_-]*)\}")   # in the composed prompt only
 EDIT_AUDIO_MARK = "{edit_audio}"      # composed line kept only when the edited video has a sound (its <Audio 1>)
@@ -207,24 +207,15 @@ def plan_mode(plan) -> str:
     return "music_video"
 
 
-def validate(plan, song_duration: float | None = None):
-    """Return (errors, warnings). An empty error list means the plan is usable."""
-    errors, warnings = [], []
-    if not isinstance(plan, dict):
-        return ["the plan must be a JSON object"], warnings
-
+def _validate_header(plan, song_duration, errors, warnings):
     for key in plan:
         if key not in _PLAN_KEYS and not key.startswith("_"):
             warnings.append(f"unknown top-level key '{key}' is ignored")
-    version = plan.get("version")
-    if version not in ACCEPTED_VERSIONS:
+    if plan.get("version") not in ACCEPTED_VERSIONS:
         errors.append(f"'version' must be {PLAN_VERSION}")
     if "mode" in plan and plan["mode"] not in MODES:
         errors.append(f"'mode' must be 'music_video' or 'free' (got {plan['mode']!r})")
-    if version in (1, 2) and plan.get("mode") == "free":
-        errors.append("'mode': 'free' needs 'version': 3")
-    mode = plan_mode(plan)
-    free = mode == "free"
+    free = plan_mode(plan) == "free"
     project = plan.get("project")
     if not isinstance(project, str) or not _NAME_RE.match(project):
         errors.append("'project' must be a short name made of letters, digits, '_' or '-'")
@@ -259,9 +250,8 @@ def validate(plan, song_duration: float | None = None):
     subjects_map = _check_subjects(plan.get("subjects", {}), "subjects", files_map, errors)
 
     start_video = plan.get("start_video")
-    start_frames = None
     if start_video is not None:
-        start_frames = _check_start_video(start_video, files_map, free, context, errors, warnings)
+        _check_start_video(start_video, files_map, free, context, errors, warnings)
     edit_video = plan.get("edit_video")
     edit_frames = None
     if edit_video is not None:
@@ -281,7 +271,166 @@ def validate(plan, song_duration: float | None = None):
         song_duration = None
     elif song_duration is None and isinstance(song.get("duration_seconds"), (int, float)):
         song_duration = float(song["duration_seconds"])
+    return free, context, files_map, subjects_map, start_video, edit_frames, song_duration
 
+
+def _validate_dialogue(clip, label, frames, free, errors, warnings):
+    if clip.get("lyrics", "") and free:
+        warnings.append(f"{label}: 'lyrics' is a music_video field; use 'dialogue' in free mode")
+    dialogue = clip.get("dialogue", [])
+    if dialogue and not free:
+        warnings.append(f"{label}: 'dialogue' is only checked in free mode")
+    if not isinstance(dialogue, list):
+        errors.append(f"{label}: 'dialogue' must be an array of {{speaker, text, language}} objects")
+        return
+    words = 0
+    for number, line in enumerate(dialogue, start=1):
+        where = f"{label}: dialogue line {number}"
+        if not isinstance(line, dict):
+            errors.append(f"{where}: must be an object with 'speaker' and 'text'")
+            continue
+        for key in line:
+            if key not in _DIALOGUE_KEYS and not key.startswith("_"):
+                warnings.append(f"{where}: unknown key '{key}' is ignored")
+        speaker, text = line.get("speaker"), line.get("text")
+        if not isinstance(speaker, str) or not SUBJECT_NAME_RE.match(speaker):
+            errors.append(f"{where}: 'speaker' must be the name of a subject (got {speaker!r})")
+        if not isinstance(text, str) or not text.strip():
+            errors.append(f"{where}: 'text' must be a non-empty string")
+            continue
+        words += len(text.split())
+        said = " ".join(str(clip.get(k) or "") for k in _TEXT_KEYS) + " " + str(clip.get("prompt_override") or "")
+        if _squash(text) not in _squash(said):
+            warnings.append(f"{where}: this text is not found in the prompt; H3 only says what the prompt contains")
+        if "language" in line and not isinstance(line["language"], str):
+            errors.append(f"{where}: 'language' must be a string such as 'French'")
+    if words and _is_int(frames) and frames > 0:
+        speaking = frames / FPS
+        rate = words / speaking
+        if rate > MAX_WORDS_PER_SECOND:
+            warnings.append(
+                f"{label}: {words} words in {speaking:.1f} s of new picture ({rate:.1f} words/s); "
+                f"above {MAX_WORDS_PER_SECOND:.0f} words/s speech gets rushed or cut - lengthen the clip or shorten the lines"
+            )
+
+
+def _validate_clip_entry(clip, index, free, context, start_video, files_map, subjects_map, names, errors, warnings):
+    label = f"clip {index}"
+    if not isinstance(clip, dict):
+        errors.append(f"{label}: must be an object")
+        return False
+    for key in clip:
+        if key not in _CLIP_KEYS and not key.startswith("_"):
+            warnings.append(f"{label}: unknown key '{key}' is ignored")
+    name = clip.get("name", f"clip_{index:03d}")
+    if not isinstance(name, str) or not _NAME_RE.match(name):
+        errors.append(f"{label}: 'name' may only contain letters, digits, '_' and '-'")
+    elif name in names:
+        errors.append(f"{label}: duplicate name '{name}'")
+    names.add(name)
+
+    cont = clip.get("continue", False)
+    if not isinstance(cont, bool):
+        errors.append(f"{label}: 'continue' must be true or false")
+    elif cont and index == 1 and start_video is None:
+        errors.append("clip 1: 'continue' must be false, there is no previous clip (or set 'start_video')")
+
+    frames = clip.get("frames")
+    continues = cont is True and (index > 1 or start_video is not None)
+    frames_ok = True
+    if not is_visible_length(frames, continues):
+        frames_ok = False
+        rule = "a multiple of 17 (it continues the previous clip)" if continues else "17k + 5"
+        if _is_int(frames) and frames > 0:
+            low, high = nearest_visible(frames, continues)
+            errors.append(f"{label}: 'frames' (visible length) must be {rule} (got {frames}; nearest legal values {low} and {high})")
+        else:
+            errors.append(f"{label}: 'frames' (visible length) must be an integer, {rule} (got {frames!r})")
+    elif frames > HARD_MAX_FRAMES:
+        errors.append(f"{label}: 'frames' ({frames}) is unreasonably long")
+    elif frames + (context if continues else 0) > SOFT_MAX_FRAMES:
+        warnings.append(f"{label}: {frames} visible frames ({frames / FPS:.1f} s){' plus the context' if continues else ''} "
+                        f"is longer than {SOFT_MAX_FRAMES} frames; generation will be slow")
+
+    _check_clip_fields(clip, label, files_map, subjects_map, errors, warnings)
+    _validate_dialogue(clip, label, frames, free, errors, warnings)
+    if "seed" in clip and (not _is_int(clip["seed"]) or clip["seed"] < 0):
+        errors.append(f"{label}: 'seed' must be a non-negative integer")
+    if "edit" in clip and clip["edit"] is not None and not isinstance(clip["edit"], bool):
+        errors.append(f"{label}: 'edit' must be true or false")
+    if "edit_start" in clip and clip["edit_start"] is not None:
+        es = clip["edit_start"]
+        if not (isinstance(es, (int, float)) and not isinstance(es, bool) and es >= 0):
+            errors.append(f"{label}: 'edit_start' must be a number of seconds, 0 or more")
+    return frames_ok
+
+
+def _validate_post_checks(plan, edit_frames, song_duration, errors, warnings):
+    normal = normalize(plan)
+    for clip in normal["clips"]:
+        errors += [f"clip {clip['index']}: {e}" for e in clip["compose"]["errors"]]
+        warnings += [f"clip {clip['index']}: {w}" for w in clip["compose"]["warnings"]]
+    if errors:
+        return
+    rows = timeline(normal)
+    if normal.get("edit_video"):
+        slices = edit_slices(normal)
+        has_per_clip = any(("edit" in c or "edit_start" in c) for c in plan.get("clips") or []) or edit_frames is None
+        edited = sum(1 for s in slices if s is not None)
+        if not edited and not has_per_clip and edit_frames:
+            errors.append(f"no clip ends before the end of the edited segment ({edit_frames / FPS:.3f} s): "
+                          "clip 1 must end within it")
+        prev_end = None
+        prev_idx = None
+        for clip, row, sl in zip(normal["clips"], rows, slices):
+            label = f"clip {row['index']}"
+            if sl is not None:
+                if not EDIT_MIN_FRAMES <= row["frames"] <= EDIT_MAX_FRAMES:
+                    errors.append(f"{label}: a clip that edits a video lasts 2 to 15 s ({EDIT_MIN_FRAMES} to {EDIT_MAX_FRAMES} "
+                                  f"frames), got {row['frames']}: H3 takes reference videos of that length")
+                if sl["gen_start"] < 0:
+                    errors.append(f"{label}: starts at {sl['vis_start'] / FPS:.2f} s, too early to continue the previous clip "
+                                  f"(needs {row['context'] / FPS:.2f} s of source video before its start)")
+                if prev_end is not None and sl["vis_start"] < prev_end:
+                    errors.append(f"{label}: edited interval starts at {sl['vis_start'] / FPS:.2f} s, before the end of clip "
+                                  f"{prev_idx} ({prev_end / FPS:.2f} s); edited intervals must stay in order without overlapping")
+                prev_end = sl["vis_end"]
+                prev_idx = row["index"]
+            elif _VIDEO_TAG_RE.search(clip["prompt"]):
+                errors.append(f"{label}: it does not edit the video, so its prompt cannot use <Video 1>")
+        if not has_per_clip and edit_frames:
+            if edited and edited < len(rows):
+                row = rows[edited]
+                if edit_frames - row["visible"] >= 17:
+                    warnings.append(f"clip {row['index']} ends {(row['end'] - edit_frames) / FPS:.2f} s after the end of the segment: "
+                                    f"it continues the video instead of editing it (the segment from {row['visible'] / FPS:.2f} s "
+                                    "is not edited)")
+            elif edited and edit_frames - rows[-1]["end"] >= FPS:
+                warnings.append(f"the clips cover {rows[-1]['end'] / FPS:.2f} s of the {edit_frames / FPS:.2f} s segment; "
+                                "the rest is not edited")
+    offset = song_offset(normal) / FPS
+    if song_duration is not None:
+        for row in rows:
+            if row["end_seconds"] - offset > song_duration + 1.0 / FPS:
+                errors.append(
+                    f"clip {row['index']}: ends at {row['end_seconds']:.3f} s, after the end of the song "
+                    f"({song_duration:.3f} s); shorten it or remove it"
+                )
+        if rows[-1]["end_seconds"] - offset < song_duration - 1.0:
+            warnings.append(
+                f"the plan ends at {rows[-1]['end_seconds'] - offset:.2f} s of the song but the song lasts {song_duration:.2f} s; "
+                "the end of the song has no picture"
+            )
+
+
+def validate(plan, song_duration: float | None = None):
+    """Return (errors, warnings). An empty error list means the plan is usable."""
+    errors, warnings = [], []
+    if not isinstance(plan, dict):
+        return ["the plan must be a JSON object"], warnings
+    free, context, files_map, subjects_map, start_video, edit_frames, song_duration = _validate_header(
+        plan, song_duration, errors, warnings
+    )
     clips = plan.get("clips")
     if not isinstance(clips, list) or not clips:
         errors.append("'clips' must be a non-empty array")
@@ -289,134 +438,12 @@ def validate(plan, song_duration: float | None = None):
     if len(clips) > MAX_CLIPS:
         errors.append(f"at most {MAX_CLIPS} clips are supported (got {len(clips)})")
 
-    names = set()
-    frames_ok = True
+    names, frames_ok = set(), True
     for index, clip in enumerate(clips, start=1):
-        label = f"clip {index}"
-        if not isinstance(clip, dict):
-            errors.append(f"{label}: must be an object")
+        if not _validate_clip_entry(clip, index, free, context, start_video, files_map, subjects_map, names, errors, warnings):
             frames_ok = False
-            continue
-        for key in clip:
-            if key not in _CLIP_KEYS and not key.startswith("_"):
-                warnings.append(f"{label}: unknown key '{key}' is ignored")
-        name = clip.get("name", f"clip_{index:03d}")
-        if not isinstance(name, str) or not _NAME_RE.match(name):
-            errors.append(f"{label}: 'name' may only contain letters, digits, '_' and '-'")
-        elif name in names:
-            errors.append(f"{label}: duplicate name '{name}'")
-        names.add(name)
-
-        cont = clip.get("continue", False)
-        if not isinstance(cont, bool):
-            errors.append(f"{label}: 'continue' must be true or false")
-        elif cont and index == 1 and start_video is None:
-            errors.append("clip 1: 'continue' must be false, there is no previous clip (or set 'start_video')")
-
-        frames = clip.get("frames")
-        continues = cont is True and (index > 1 or start_video is not None)
-        if not is_visible_length(frames, continues):
-            frames_ok = False
-            rule = "a multiple of 17 (it continues the previous clip)" if continues else "17k + 5"
-            if _is_int(frames) and frames > 0:
-                low, high = nearest_visible(frames, continues)
-                errors.append(f"{label}: 'frames' (visible length) must be {rule} (got {frames}; nearest legal values {low} and {high})")
-            else:
-                errors.append(f"{label}: 'frames' (visible length) must be an integer, {rule} (got {frames!r})")
-        else:
-            if frames > HARD_MAX_FRAMES:
-                errors.append(f"{label}: 'frames' ({frames}) is unreasonably long")
-            elif frames + (context if continues else 0) > SOFT_MAX_FRAMES:
-                warnings.append(f"{label}: {frames} visible frames ({frames / FPS:.1f} s){' plus the context' if continues else ''} "
-                                f"is longer than {SOFT_MAX_FRAMES} frames; generation will be slow")
-
-        _check_clip_fields(clip, label, files_map, subjects_map, errors, warnings)
-        lyrics = clip.get("lyrics", "")
-        if lyrics and free:
-            warnings.append(f"{label}: 'lyrics' is a music_video field; use 'dialogue' in free mode")
-        dialogue = clip.get("dialogue", [])
-        if dialogue and not free:
-            warnings.append(f"{label}: 'dialogue' is only checked in free mode")
-        if not isinstance(dialogue, list):
-            errors.append(f"{label}: 'dialogue' must be an array of {{speaker, text, language}} objects")
-            dialogue = []
-        words = 0
-        for number, line in enumerate(dialogue, start=1):
-            where = f"{label}: dialogue line {number}"
-            if not isinstance(line, dict):
-                errors.append(f"{where}: must be an object with 'speaker' and 'text'")
-                continue
-            for key in line:
-                if key not in _DIALOGUE_KEYS and not key.startswith("_"):
-                    warnings.append(f"{where}: unknown key '{key}' is ignored")
-            speaker, text = line.get("speaker"), line.get("text")
-            if not isinstance(speaker, str) or not SUBJECT_NAME_RE.match(speaker):
-                errors.append(f"{where}: 'speaker' must be the name of a subject (got {speaker!r})")
-            if not isinstance(text, str) or not text.strip():
-                errors.append(f"{where}: 'text' must be a non-empty string")
-                continue
-            words += len(text.split())
-            said = " ".join(str(clip.get(k) or "") for k in _TEXT_KEYS) + " " + str(clip.get("prompt_override") or "")
-            if _squash(text) not in _squash(said):
-                warnings.append(f"{where}: this text is not found in the prompt; H3 only says what the prompt contains")
-            if "language" in line and not isinstance(line["language"], str):
-                errors.append(f"{where}: 'language' must be a string such as 'French'")
-        if words and _is_int(frames) and frames > 0:
-            speaking = frames / FPS
-            rate = words / speaking
-            if rate > MAX_WORDS_PER_SECOND:
-                warnings.append(
-                    f"{label}: {words} words in {speaking:.1f} s of new picture ({rate:.1f} words/s); "
-                    f"above {MAX_WORDS_PER_SECOND:.0f} words/s speech gets rushed or cut - lengthen the clip or shorten the lines"
-                )
-        if "seed" in clip and (not _is_int(clip["seed"]) or clip["seed"] < 0):
-            errors.append(f"{label}: 'seed' must be a non-negative integer")
-
-    if frames_ok and not errors:            # what depends on the composed prompt of each clip
-        for clip in normalize(plan)["clips"]:
-            errors += [f"clip {clip['index']}: {e}" for e in clip["compose"]["errors"]]
-            warnings += [f"clip {clip['index']}: {w}" for w in clip["compose"]["warnings"]]
-    if frames_ok and not errors and edit_frames:
-        normal = normalize(plan)
-        rows = timeline(normal)
-        edited = edit_clip_count(normal)
-        if not edited:
-            errors.append(f"no clip ends before the end of the edited segment ({edit_frames / FPS:.3f} s): "
-                          "clip 1 must end within it")
-        for clip, row in zip(normal["clips"], rows):
-            label = f"clip {row['index']}"
-            if row["index"] <= edited:
-                if not EDIT_MIN_FRAMES <= row["frames"] <= EDIT_MAX_FRAMES:
-                    errors.append(f"{label}: a clip that edits a video lasts 2 to 15 s ({EDIT_MIN_FRAMES} to {EDIT_MAX_FRAMES} "
-                                  f"frames), got {row['frames']}: H3 takes reference videos of that length")
-            elif _VIDEO_TAG_RE.search(clip["prompt"]):
-                errors.append(f"{label}: it ends after the edited segment, so it continues the video instead of editing it; "
-                              "its prompt cannot use <Video 1>")
-        if edited and edited < len(rows):
-            row = rows[edited]
-            if edit_frames - row["visible"] >= 17:
-                warnings.append(f"clip {row['index']} ends {(row['end'] - edit_frames) / FPS:.2f} s after the end of the segment: "
-                                f"it continues the video instead of editing it (the segment from {row['visible'] / FPS:.2f} s "
-                                "is not edited)")
-        elif edited and edit_frames - rows[-1]["end"] >= FPS:
-            warnings.append(f"the clips cover {rows[-1]['end'] / FPS:.2f} s of the {edit_frames / FPS:.2f} s segment; "
-                            "the rest is not edited")
     if frames_ok and not errors:
-        normal = normalize(plan)
-        rows = timeline(normal)
-        offset = song_offset(normal) / FPS
-        if song_duration is not None:
-            for row in rows:
-                if row["end_seconds"] - offset > song_duration + 1.0 / FPS:
-                    errors.append(
-                        f"clip {row['index']}: ends at {row['end_seconds']:.3f} s, after the end of the song "
-                        f"({song_duration:.3f} s); shorten it or remove it"
-                    )
-            if rows[-1]["end_seconds"] - offset < song_duration - 1.0:
-                warnings.append(
-                    f"the plan ends at {rows[-1]['end_seconds'] - offset:.2f} s of the song but the song lasts {song_duration:.2f} s; "
-                    "the end of the song has no picture"
-                )
+        _validate_post_checks(plan, edit_frames, song_duration, errors, warnings)
     return errors, warnings
 
 
@@ -558,6 +585,24 @@ def _check_clip_fields(clip, label, plan_files, plan_subjects, errors, warnings)
         if not isinstance(at, (int, float)) or isinstance(at, bool) or at <= 0 or (seconds is not None and at >= seconds):
             errors.append(f"{label}: keyframe {k}: 'at' must be a number of seconds inside the clip"
                           + (f" (0 to {seconds:.3f})" if seconds else ""))
+    if isinstance(clip.get("description"), str):
+        _style, shots = split_shots(clip["description"])
+        if len(shots) > 1:
+            prev_t = 0.0
+            for s_idx, body in enumerate(shots[1:], start=2):
+                t = _shot_start_opt(body)
+                if t is None:
+                    continue
+                if t <= 0 or (seconds is not None and t >= seconds):
+                    warnings.append(
+                        f"{label}: [Shot {s_idx}] starts at {t:.2f} s, outside the visible clip length"
+                        + (f" (0 to {seconds:.2f} s)" if seconds else "")
+                    )
+                elif t <= prev_t:
+                    warnings.append(
+                        f"{label}: [Shot {s_idx}] ({t:.2f} s) must start after the previous shot ({prev_t:.2f} s)"
+                    )
+                prev_t = max(prev_t, t)
 
 
 def _check_start_video(spec, files_map, free, context, errors, warnings):
@@ -612,7 +657,7 @@ def _check_edit_video(spec, files_map, subjects_map, errors, warnings):
     if not number(start) or start < 0:
         errors.append("edit_video: 'start' must be a number of seconds, 0 or more")
         return None
-    if not number(end) or end <= start:
+    if end is not None and (not number(end) or end <= start):
         errors.append("edit_video: 'end' must be a number of seconds after 'start'")
         return None
     instruction = spec.get("instruction")
@@ -625,6 +670,8 @@ def _check_edit_video(spec, files_map, subjects_map, errors, warnings):
                     errors.append(f"edit_video: the instruction names @{name}, which is not defined in 'subjects'")
     if spec.get("sound", "original") not in EDIT_SOUND_CHOICES:
         errors.append(f"edit_video: 'sound' must be one of {', '.join(EDIT_SOUND_CHOICES)} (got {spec.get('sound')!r})")
+    if end is None:
+        return None
     frames = edit_video_frames(spec)
     if frames < EDIT_MIN_FRAMES:
         errors.append(f"edit_video: the segment lasts {frames / FPS:.2f} s; at least 2 s are needed")
@@ -637,15 +684,90 @@ def edit_video_frames(spec) -> int:
     return int(round(float(spec["end"]) * FPS)) - int(round(float(spec.get("start", 0)) * FPS))
 
 
+def _edit_spec(plan):
+    ev = (plan or {}).get("edit_video")
+    if not isinstance(ev, dict):
+        return None
+    if "start_frame" in ev:
+        return ev
+    start = ev.get("start", 0)
+    if not (isinstance(start, (int, float)) and not isinstance(start, bool) and start >= 0):
+        return None
+    start_frame = int(round(float(start) * FPS))
+    end = ev.get("end")
+    end_frame = frames = None
+    if isinstance(end, (int, float)) and not isinstance(end, bool) and end > start:
+        end_frame = int(round(float(end) * FPS))
+        frames = end_frame - start_frame
+    return {"ref": ev.get("ref"), "start_frame": start_frame, "end_frame": end_frame, "frames": frames,
+            "sound": ev.get("sound", "original"),
+            "instruction": ev.get("instruction") if isinstance(ev.get("instruction"), str) else None}
+
+
+def edit_slices(plan):
+    """Per-clip edited video slice info (aligned with plan['clips']): dict or None for each clip.
+    0.67: supports multiple non-contiguous intervals via clip['edit_start'] (seconds) and interleaved
+    pure-generated clips via clip['edit'] = False, while remaining 100% compatible with legacy single-segment plans."""
+    spec = _edit_spec(plan)
+    if not spec:
+        return [None] * len((plan or {}).get("clips") or [])
+    clips = (plan or {}).get("clips") or []
+    rows = timeline(plan)
+    cursor = spec["start_frame"]
+    end_frame = spec.get("end_frame")
+    per_clip_mode = end_frame is None
+    prev_vis_end = None
+    prev_was_edited = False
+    out = []
+    for clip, row in zip(clips, rows):
+        shown = row["end"] - row["visible"]
+        ctx = row["context"]
+        gen = row["frames"]
+        edit_flag = clip.get("edit")
+        raw_start = clip.get("edit_start")
+        has_start = isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool) and raw_start >= 0
+        if edit_flag is False:
+            out.append(None)
+            prev_was_edited = False
+            continue
+        if has_start:
+            per_clip_mode = True
+            vis_start = int(round(float(raw_start) * FPS))
+            vis_end = vis_start + shown
+            gen_start = vis_start - ctx
+            jump = prev_vis_end is not None and (not prev_was_edited or vis_start != prev_vis_end)
+            out.append({"index": row["index"], "vis_start": vis_start, "vis_end": vis_end,
+                        "gen_start": gen_start, "frames": gen, "shown": shown, "context": ctx,
+                        "explicit": True, "jump": jump})
+            cursor = vis_end
+            prev_vis_end = vis_end
+            prev_was_edited = True
+            continue
+        if edit_flag is True:
+            per_clip_mode = True
+        if not per_clip_mode and end_frame is not None and cursor + shown > end_frame:
+            out.append(None)
+            prev_was_edited = False
+            continue
+        vis_start = cursor
+        vis_end = vis_start + shown
+        gen_start = vis_start - ctx
+        out.append({"index": row["index"], "vis_start": vis_start, "vis_end": vis_end,
+                    "gen_start": gen_start, "frames": gen, "shown": shown, "context": ctx,
+                    "explicit": False, "jump": False})
+        cursor = vis_end
+        prev_vis_end = vis_end
+        prev_was_edited = True
+    return out
+
+
 def edit_slice(plan, index: int):
     """(first frame in the file, frames) of the source that clip ``index`` edits, or None."""
-    spec = plan.get("edit_video")
-    if not spec:
+    slices = edit_slices(plan)
+    if index < 1 or index > len(slices):
         return None
-    row = timeline(plan)[index - 1]
-    if row["end"] > spec["frames"]:
-        return None              # after the segment: this clip continues the video
-    return spec["start_frame"] + row["raw_start"], row["frames"]
+    sl = slices[index - 1]
+    return (sl["gen_start"], sl["frames"]) if sl else None
 
 
 def edit_instruction(plan):
@@ -657,12 +779,33 @@ def edit_instruction(plan):
 
 
 def edit_clip_count(plan) -> int:
-    """How many clips edit the video (normalized plan): those ending before the end of the segment. The
-    clips after them continue the video instead (no <Video 1>)."""
-    spec = plan.get("edit_video")
-    if not spec:
-        return 0
-    return sum(1 for row in timeline(plan) if row["end"] <= spec["frames"])
+    """How many clips edit the video."""
+    return sum(1 for sl in edit_slices(plan) if sl is not None)
+
+
+def edit_intervals(plan):
+    """Group edited clips into logical intervals on the source video:
+    [{start_frame, end_frame, clips: [1-based indices], slices: [...], explicit: bool}].
+    A new interval starts at the first edited clip, after an unedited clip, after a gap, or on an explicit edit_start."""
+    slices = edit_slices(plan)
+    intervals = []
+    cur = None
+    prev_edited = False
+    for sl in slices:
+        if sl is None:
+            prev_edited = False
+            continue
+        start_new = (cur is None) or (not prev_edited) or sl["explicit"] or (sl["vis_start"] != cur["end_frame"])
+        if start_new:
+            cur = {"start_frame": sl["vis_start"], "end_frame": sl["vis_end"],
+                   "clips": [sl["index"]], "slices": [sl], "explicit": sl["explicit"]}
+            intervals.append(cur)
+        else:
+            cur["end_frame"] = sl["vis_end"]
+            cur["clips"].append(sl["index"])
+            cur["slices"].append(sl)
+        prev_edited = True
+    return intervals
 
 
 def start_video_frames(spec) -> int:
@@ -697,11 +840,13 @@ def normalize(plan):
     edit = plan.get("edit_video")
     if isinstance(edit, dict):
         first = int(round(float(edit.get("start", 0)) * FPS))
+        has_end = edit.get("end") is not None
+        eframes = edit_video_frames(edit) if has_end else None
         out["edit_video"] = {
             "ref": edit["ref"],
             "start_frame": first,
-            "end_frame": first + edit_video_frames(edit),
-            "frames": edit_video_frames(edit),
+            "end_frame": (first + eframes) if has_end else None,
+            "frames": eframes,
             "sound": edit.get("sound", "original"),
             "instruction": edit.get("instruction") if isinstance(edit.get("instruction"), str) else None,
         }
@@ -739,6 +884,9 @@ def normalize(plan):
             "seed": int(seed),
             "lyrics": clip.get("lyrics", ""),
             "dialogue": [dict(line) for line in clip.get("dialogue", []) if isinstance(line, dict)],
+            **({"edit": clip["edit"]} if "edit" in clip and clip["edit"] is not None else {}),
+            **({"edit_start": float(clip["edit_start"])} if isinstance(clip.get("edit_start"), (int, float))
+               and not isinstance(clip.get("edit_start"), bool) else {}),
         })
     for clip, raw in zip(out["clips"], plan["clips"]):
         made = compose_clip(out, raw, clip["index"])
@@ -753,9 +901,14 @@ def _seconds_text(seconds: float) -> str:
     return f"{millis // 60000:02d}:{millis % 60000 // 1000:02d}.{millis % 1000:03d}"
 
 
+def _shot_start_opt(body: str) -> float | None:
+    match = re.match(r"\s*[Aa]t\s+(\d+):(\d+(?:\.\d+)?)", str(body or ""))
+    return int(match.group(1)) * 60 + float(match.group(2)) if match else None
+
+
 def _shot_start(body: str) -> float:
-    match = re.match(r"\s*At (\d+):(\d+(?:\.\d+)?)", body)
-    return int(match.group(1)) * 60 + float(match.group(2)) if match else 0.0
+    t = _shot_start_opt(body)
+    return t if t is not None else 0.0
 
 
 TIME_RE = re.compile(r"\b([Aa]t) (\d{1,2}):(\d{2}(?:\.\d+)?)")
@@ -887,6 +1040,124 @@ def mention_text(text, number, ids=None):
     return SPEAKER_RE.sub(one, str(text or ""))
 
 
+def _collect_clip_media(raw, subjects, names, uses, free, edit, continues, lead, errors, warnings):
+    pictures, voices = [], []
+    for name in names:
+        for pic in subjects[name].get("pictures") or []:
+            if pic.get("file") not in pictures:
+                pictures.append(pic["file"])
+    anchors = raw.get("anchors") or {}
+    first, last = anchors.get("first"), anchors.get("last")
+    keyframes = sorted(
+        ({**k, "at": (float(k["at"]) if isinstance(k.get("at"), (int, float)) else 0.0) + lead}
+         for k in anchors.get("keyframes") or [] if isinstance(k, dict)),
+        key=lambda k: k.get("at", 0),
+    )
+    if first and continues:
+        errors.append("a clip that continues the previous one cannot have a first-frame anchor: its first frames "
+                      "are those of the previous clip")
+    for file in [first] + [k.get("file") for k in keyframes] + [last]:
+        if file and file not in pictures:
+            pictures.append(file)
+    override = raw.get("prompt_override")
+    talking = speakers_of(raw, names)
+    for name in names:
+        voice = subjects[name].get("voice")
+        use = (uses.get(name) or {}).get("voice_use", DEFAULT_VOICE_USE)
+        if voice and not free:
+            warnings.append(f"the voice of @{name} is ignored in music_video mode")
+        elif voice and voice not in voices and wants_voice(use, name in talking, isinstance(override, str) and override.strip()):
+            voices.append(voice)
+    audio = (["<video sound>"] if edit else []) + voices
+    if len(pictures) > MAX_REFS:
+        errors.append(f"uses {len(pictures)} images; MiniMax H3 accepts at most {MAX_REFS}")
+    if len(voices) > MAX_VOICES:
+        errors.append(f"uses {len(voices)} voices; MiniMax H3 accepts at most {MAX_VOICES}")
+    if len(pictures) + len(voices) + (1 if edit else 0) > MAX_REF_FILES:
+        errors.append(f"uses more than {MAX_REF_FILES} reference files")
+    tasks = []
+    if edit:
+        tasks.append("video editing")
+    if continues:
+        tasks.append("video continuation")
+    if first or last or keyframes:
+        tasks.append("keyframe completion")
+    if any(subjects[n].get("pictures") for n in names):
+        tasks.append("reference generation")
+    if voices:
+        tasks.append("audio reference")
+    return pictures, voices, first, last, keyframes, audio, tasks
+
+
+def _compose_description(marked_desc, number, ids, free, continues, first, keyframes, last):
+    style, shots = split_shots(marked_desc)
+    opening = (CONTINUE_SENTENCE + (FREE_CONTINUE_SUFFIX if free else "")) if continues else ""
+    head = " ".join(x for x in (opening, f"The shot begins from {{picture:{first}}}." if first else "") if x)
+    if head:
+        shots[0] = (head + " " + shots[0]).strip()
+    starts = [0.0] + [_shot_start(b) for b in shots[1:]]
+    key_shot = []
+    for key in keyframes:
+        k = max(i for i, t in enumerate(starts) if t <= key["at"] or i == 0)
+        key_shot.append(k)
+        shots[k] = (shots[k] + f" At {_seconds_text(key['at'])}, the shot's keyframe corresponds to {{picture:{key['file']}}}.").strip()
+    if last:
+        shots[-1] = (shots[-1] + f" The shot ends on {{picture:{last}}}.").strip()
+    description = "\n".join(
+        ([mention_text(style, number, ids)] if style else [])
+        + [f"[Shot {i + 1}] {mention_text(b, number, ids)}".rstrip() for i, b in enumerate(shots)]
+    )
+    return shots, key_shot, description
+
+
+def _compose_defs_and_retention(subjects, names, uses, number, ids, shots, key_shot, first, keyframes, last, edit, voices):
+    defs, retention = [], []
+    for name in names:
+        sub, use = subjects[name], uses.get(name) or {}
+        kind = sub.get("kind", "person")
+        line = f"<Subject {number[name]}> is {KIND_WORDS[kind]}"
+        desc = mention_text(sub.get("description") or "", number, ids).strip().rstrip(".")
+        if desc:
+            line += f": {desc}"
+        if str(use.get("note") or "").strip():
+            line += f"; in this clip: {mention_text(use['note'], number, ids).strip().rstrip('.')}"
+        cites = [f"{(pic.get('role') or '').strip() or DEFAULT_ROLES[kind]} from {{picture:{pic['file']}}}"
+                 for pic in sub.get("pictures") or []]
+        if cites:
+            line += "; " + ", ".join(cites)
+        defs.append(line + ".")
+        seen = [f"[Shot {i + 1}]" for i, b in enumerate(shots) if re.search(rf"(?<![\w@])@{re.escape(name)}(?![\w-])", b)]
+        scope = f" (appears in {', '.join(seen)})" if seen else ""
+        keep = use.get("keep", DEFAULT_KEEP)
+        why = mention_text(use.get("note") or "", number, ids).strip() or KEEP_REASONS[keep]
+        retention.append(f"<Subject {number[name]}>{scope}: {KEEP_MARKERS[keep]} - {why}")
+    if first:
+        defs.append(f"{{picture:{first}}} is the first frame of [Shot 1].")
+        retention.append(f"{{picture:{first}}} ([Shot 1] first frame): fully_preserved - the shot begins exactly on this frame.")
+    for key, k in zip(keyframes, key_shot):
+        defs.append(f"{{picture:{key['file']}}} is a keyframe of [Shot {k + 1}] at {_seconds_text(key['at'])}.")
+        retention.append(f"{{picture:{key['file']}}} ([Shot {k + 1}] keyframe at {_seconds_text(key['at'])}): fully_preserved - "
+                         "the picture matches this frame at that moment.")
+    if last:
+        defs.append(f"{{picture:{last}}} is the last frame of [Shot {len(shots)}].")
+        retention.append(f"{{picture:{last}}} ([Shot {len(shots)}] last frame): fully_preserved - the shot ends exactly on this frame.")
+    if edit:
+        defs.append("<Video 1> is the source video for the target video edit.")
+        defs.append(f"{EDIT_AUDIO_MARK}<Audio 1> is the synchronized audio track of <Video 1> and is reused in the target video.")
+        retention.append("<Video 1> (source of the edit): partially_preserved - everything the edit does not change stays as in <Video 1>.")
+        retention.append(f"{EDIT_AUDIO_MARK}<Audio 1>: " + ("fully_copy - the sound of <Video 1> is kept as it is."
+                                                           if edit.get("sound") == "original" else
+                                                           "reference - the new sound follows the sound of <Video 1>."))
+    for name in names:
+        voice = subjects[name].get("voice")
+        if voice in voices:
+            ids.setdefault(name, len(ids) + 1)        # a voice that does not speak in this clip: the next number
+            defs.append(f"{{voice:{voice}}} is the voice-timbre reference for <Subject {number[name]}> (S{ids[name]}).")
+            marker = VOICE_MARKERS[(uses.get(name) or {}).get("voice_keep", DEFAULT_VOICE_KEEP)]
+            retention.append(f"{{voice:{voice}}}: {marker} - <Subject {number[name]}> speaks with this voice.")
+    return defs, retention
+
+
 def compose_clip(plan, raw, index):
     """The H3 prompt of clip ``index`` (normalized plan ``plan``, raw clip ``raw``), with {picture:FILE} and
     {voice:FILE} placeholders that resolve_prompt numbers. Returns
@@ -919,153 +1190,38 @@ def compose_clip(plan, raw, index):
     ids = {}                     # speakers: S1, S2… in the order they first speak (the shots, then the summary)
     dialogue = raw.get("dialogue") or []
     marked = {k: mark_speakers(raw.get(k) or "", number, dialogue, ids) for k in ("description", "summary")}
-    lead = 0.0
-    if continues and index - 1 < len(plan.get("clips") or []):
-        lead = int(plan["clips"][index - 1].get("context", 0)) / FPS
+    lead = int(plan["clips"][index - 1].get("context", 0)) / FPS if continues and index - 1 < len(plan.get("clips") or []) else 0.0
     marked["description"] = shift_times(marked["description"], lead)
 
-    def mention(text):
-        return mention_text(text, number, ids)
-
-    pictures, voices = [], []
-    for name in names:
-        for pic in subjects[name].get("pictures") or []:
-            if pic.get("file") not in pictures:
-                pictures.append(pic["file"])
-    anchors = raw.get("anchors") or {}
-    first, last = anchors.get("first"), anchors.get("last")
-    keyframes = sorted(({**k, "at": (float(k["at"]) if isinstance(k.get("at"), (int, float)) else 0.0) + lead} for k in anchors.get("keyframes") or [] if isinstance(k, dict)),
-                       key=lambda k: k.get("at", 0))
-    if first and continues:
-        errors.append("a clip that continues the previous one cannot have a first-frame anchor: its first frames "
-                      "are those of the previous clip")
-    for file in [first] + [k.get("file") for k in keyframes] + [last]:
-        if file and file not in pictures:
-            pictures.append(file)
-    override = raw.get("prompt_override")
-    talking = speakers_of(raw, names)
-    for name in names:
-        voice = subjects[name].get("voice")
-        use = (uses.get(name) or {}).get("voice_use", DEFAULT_VOICE_USE)
-        if voice and not free:
-            warnings.append(f"the voice of @{name} is ignored in music_video mode")
-        elif voice and voice not in voices and wants_voice(use, name in talking, isinstance(override, str) and override.strip()):
-            voices.append(voice)
-    audio = (["<video sound>"] if edit else []) + voices
-    if len(pictures) > MAX_REFS:
-        errors.append(f"uses {len(pictures)} images; MiniMax H3 accepts at most {MAX_REFS}")
-    if len(voices) > MAX_VOICES:
-        errors.append(f"uses {len(voices)} voices; MiniMax H3 accepts at most {MAX_VOICES}")
-    if len(pictures) + len(voices) + (1 if edit else 0) > MAX_REF_FILES:
-        errors.append(f"uses more than {MAX_REF_FILES} reference files")
-
-    tasks = []
-    if edit:
-        tasks.append("video editing")
-    if continues:
-        tasks.append("video continuation")
-    if first or last or keyframes:
-        tasks.append("keyframe completion")
-    if any(subjects[n].get("pictures") for n in names):
-        tasks.append("reference generation")
-    if voices:
-        tasks.append("audio reference")
+    pictures, voices, first, last, keyframes, audio, tasks = _collect_clip_media(
+        raw, subjects, names, uses, free, edit, continues, lead, errors, warnings
+    )
     legend = {"subjects": names, "pictures": pictures, "audio": audio, "video": bool(edit)}
+    shots, key_shot, description = _compose_description(marked["description"], number, ids, free, continues, first, keyframes, last)
+    defs, retention = _compose_defs_and_retention(subjects, names, uses, number, ids, shots, key_shot, first, keyframes, last, edit, voices)
 
-    # ---- detailed_description: the opening sentence and the anchors placed in their shots
-    style, shots = split_shots(marked["description"])
-    opening = ""
-    if continues:
-        opening = CONTINUE_SENTENCE + (FREE_CONTINUE_SUFFIX if free else "")
-    head = " ".join(x for x in (opening, f"The shot begins from {{picture:{first}}}." if first else "") if x)
-    if head:
-        shots[0] = (head + " " + shots[0]).strip()
-    starts = [0.0] + [_shot_start(b) for b in shots[1:]]
-    key_shot = []
-    for key in keyframes:
-        k = max(i for i, t in enumerate(starts) if t <= key["at"] or i == 0)
-        key_shot.append(k)
-        shots[k] = (shots[k] + f" At {_seconds_text(key['at'])}, the shot's keyframe corresponds to {{picture:{key['file']}}}.").strip()
-    if last:
-        shots[-1] = (shots[-1] + f" The shot ends on {{picture:{last}}}.").strip()
-    description = "\n".join(([mention(style)] if style else []) + [f"[Shot {i + 1}] {mention(b)}".rstrip() for i, b in enumerate(shots)])
-
-    # ---- subject_definitions
-    defs = []
-    for name in names:
-        sub, use = subjects[name], uses.get(name) or {}
-        kind = sub.get("kind", "person")
-        line = f"<Subject {number[name]}> is {KIND_WORDS[kind]}"
-        desc = mention(sub.get("description") or "").strip().rstrip(".")
-        if desc:
-            line += f": {desc}"
-        if str(use.get("note") or "").strip():
-            line += f"; in this clip: {mention(use['note']).strip().rstrip('.')}"
-        cites = [f"{(pic.get('role') or '').strip() or DEFAULT_ROLES[kind]} from {{picture:{pic['file']}}}"
-                 for pic in sub.get("pictures") or []]
-        if cites:
-            line += "; " + ", ".join(cites)
-        defs.append(line + ".")
-    if first:
-        defs.append(f"{{picture:{first}}} is the first frame of [Shot 1].")
-    for key, k in zip(keyframes, key_shot):
-        defs.append(f"{{picture:{key['file']}}} is a keyframe of [Shot {k + 1}] at {_seconds_text(key['at'])}.")
-    if last:
-        defs.append(f"{{picture:{last}}} is the last frame of [Shot {len(shots)}].")
-    if edit:
-        defs.append("<Video 1> is the source video for the target video edit.")
-        defs.append(f"{EDIT_AUDIO_MARK}<Audio 1> is the synchronized audio track of <Video 1> and is reused in the target video.")
-    for name in names:
-        voice = subjects[name].get("voice")
-        if voice in voices:
-            ids.setdefault(name, len(ids) + 1)        # a voice that does not speak in this clip: the next number
-            defs.append(f"{{voice:{voice}}} is the voice-timbre reference for <Subject {number[name]}> (S{ids[name]}).")
-
-    # ---- summary
-    summary = mention(marked["summary"]).strip()
+    summary = mention_text(marked["summary"], number, ids).strip()
     if edit:
         summary = " ".join(x for x in ("The target video is an edited version of <Video 1>.",
-                                        mention(instruction).strip() if instruction else "", summary) if x)
+                                        mention_text(instruction, number, ids).strip() if instruction else "", summary) if x)
     if tasks:
         summary = f"[{' + '.join(tasks)}{AUDIO_REUSE_MARK if edit else ''}] {summary}".strip()
 
-    # ---- retention_analysis
-    retention = []
-    for name in names:
-        use = uses.get(name) or {}
-        seen = [f"[Shot {i + 1}]" for i, b in enumerate(shots) if re.search(rf"(?<![\w@])@{re.escape(name)}(?![\w-])", b)]
-        scope = f" (appears in {', '.join(seen)})" if seen else ""
-        keep = use.get("keep", DEFAULT_KEEP)
-        why = mention(use.get("note") or "").strip() or KEEP_REASONS[keep]
-        retention.append(f"<Subject {number[name]}>{scope}: {KEEP_MARKERS[keep]} - {why}")
-    if first:
-        retention.append(f"{{picture:{first}}} ([Shot 1] first frame): fully_preserved - the shot begins exactly on this frame.")
-    for key, k in zip(keyframes, key_shot):
-        retention.append(f"{{picture:{key['file']}}} ([Shot {k + 1}] keyframe at {_seconds_text(key['at'])}): fully_preserved - "
-                         "the picture matches this frame at that moment.")
-    if last:
-        retention.append(f"{{picture:{last}}} ([Shot {len(shots)}] last frame): fully_preserved - the shot ends exactly on this frame.")
-    if edit:
-        retention.append("<Video 1> (source of the edit): partially_preserved - everything the edit does not change stays as in <Video 1>.")
-        retention.append(f"{EDIT_AUDIO_MARK}<Audio 1>: " + ("fully_copy - the sound of <Video 1> is kept as it is."
-                                                           if edit.get("sound") == "original" else
-                                                           "reference - the new sound follows the sound of <Video 1>."))
-    for name in names:
-        voice = subjects[name].get("voice")
-        if voice in voices:
-            marker = VOICE_MARKERS[(uses.get(name) or {}).get("voice_keep", DEFAULT_VOICE_KEEP)]
-            retention.append(f"{{voice:{voice}}}: {marker} - <Subject {number[name]}> speaks with this voice.")
-
-    parts = ["\n".join(defs), summary, "\n".join(retention), description,
-             mention(raw.get("soundscape") or "").strip(), mention(raw.get("music") or "").strip() or ("None." if free else "")]
+    parts = [
+        "\n".join(defs), summary, "\n".join(retention), description,
+        mention_text(raw.get("soundscape") or "", number, ids).strip(),
+        mention_text(raw.get("music") or "", number, ids).strip() or ("None." if free else ""),
+    ]
     prompt = "\n\n".join(f"{section}\n{text}".rstrip() for section, text in zip(_PROMPT_SECTIONS, parts))
-    if isinstance(override, str) and override.strip():
+    override = raw.get("prompt_override")
+    has_override = isinstance(override, str) and bool(override.strip())
+    if has_override:
         ids = {}
         prompt = _from_override(mark_speakers(override, number, dialogue, ids), number, legend, errors, warnings, ids)
     return {"prompt": prompt, "refs": pictures + voices, "legend": legend, "tasks": tasks,
             "speakers": sorted(([n, k] for n, k in ids.items()), key=lambda x: x[1]),
             "files": {n: dict(files[n]) for n in pictures + voices if n in files},
-            "errors": errors, "warnings": warnings, "override": bool(isinstance(override, str) and override.strip())}
+            "errors": errors, "warnings": warnings, "override": has_override}
 
 
 def snapshot_defs(raw_plan, plan, index):
@@ -1283,10 +1439,18 @@ def format_timeline(plan) -> str:
         )
     edit = plan.get("edit_video")
     if edit:
-        lines.append(
-            f"   edits the video '{edit['ref']}' {edit['start_frame'] / FPS:.3f}-{edit['end_frame'] / FPS:.3f} s of the file "
-            f"({edit['frames']} frames), {'original' if edit['sound'] == 'original' else 'generated'} sound in the final video"
-        )
+        ivs = edit_intervals(plan)
+        if ivs:
+            spans = ", ".join(f"{iv['start_frame'] / FPS:.2f}-{iv['end_frame'] / FPS:.2f} s" for iv in ivs)
+            lines.append(
+                f"   edits the video '{edit['ref']}' ({spans}), "
+                f"{'original' if edit['sound'] == 'original' else 'generated'} sound in the final video"
+            )
+        elif edit.get("end_frame") is not None:
+            lines.append(
+                f"   edits the video '{edit['ref']}' {edit['start_frame'] / FPS:.3f}-{edit['end_frame'] / FPS:.3f} s of the file "
+                f"({edit['frames']} frames), {'original' if edit['sound'] == 'original' else 'generated'} sound in the final video"
+            )
     for clip, row in zip(plan["clips"], timeline(plan)):
         lines.append(
             f"{row['index']:>4}  {row['name'][:24]:<24}  {row['frames']:>6}  {row['raw_start_seconds']:>9.3f}  "
@@ -1416,8 +1580,13 @@ def _start_video_payload(plan, index: int):
     """What a start video adds to a fingerprint (nothing without one, so older fingerprints stay the same):
     the segment for clip 1 when it continues it, and where the song lies under the clips."""
     edit = plan.get("edit_video")
-    if edit:      # with raw_start: the slice of the file (the clips after the segment have none)
-        return {"edit_video": [edit["ref"], edit["start_frame"]]} if edit_slice(plan, index) else {}
+    if edit:      # with raw_start: the slice of the file (the clips not editing the video have none)
+        sl = edit_slice(plan, index)
+        if not sl:
+            return {}
+        row = timeline(plan)[index - 1]
+        # sl[0] - row["raw_start"] equals edit["start_frame"] for every legacy contiguous clip (preserving v8 fingerprints)
+        return {"edit_video": [edit["ref"], sl[0] - row["raw_start"]]}
     spec = plan.get("start_video")
     if not spec:
         return {}

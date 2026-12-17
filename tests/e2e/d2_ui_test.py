@@ -3,7 +3,7 @@ takes in a row at the top of the band), ▶▶ of a branch = the master line, �
 « duplicate » in the branch header, « + new branch » (empty or from a file), the frozen master plan (clips and subjects
 read-only, a clip added at the end), « New branch with this plan… »."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, restart_mock, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, restart_mock, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8245"; M = "http://127.0.0.1:8771"
 OK = []
@@ -29,7 +29,7 @@ def line_takes():
     recs = [t["record"] for c in call(S, P + "/takes")["clips"] for t in c["takes"]]
     return sorted((r for r in recs if r["studio"].get("line")), key=lambda r: r["saved_at"])
 restart_mock()
-root = "/tmp/h3s_d2"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_d2"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8245", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("d2_srv.log", "w"))
 time.sleep(1.5)

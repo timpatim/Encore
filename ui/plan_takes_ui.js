@@ -349,10 +349,19 @@
             const ev = H3.editVideo(p);
             const media = window.H3Editor && H3Editor.media;
             file = ev && media && media.startVideoFile ? media.startVideoFile() : null;
-            const raw = record.studio && record.studio.raw_start;
+            const st = record.studio || {};
+            const raw = st.raw_start;
             if (!file || raw === undefined || raw === null || !frames || !w || !hgt || !hasPreview(record.id)) return null;
-            if (!H3.editSlice(p, index)) return null;          // a clip after the segment edits nothing
-            start = Number(ev.start_frame || 0) + Number(raw); end = start + frames;
+            const pclip = st.portion && st.portion.clip;
+            if (pclip && pclip.edit === false) return null;
+            const slice = H3.editSlice(p, index);
+            const hasOwnSlice = Array.isArray(st.edit_slice) && st.edit_slice.length >= 2;
+            const hasOwnStart = pclip && typeof pclip.edit_start === "number" && Number.isFinite(pclip.edit_start);
+            if (!hasOwnSlice && !hasOwnStart && !slice) return null;          // a clip that does not edit the video
+            if (hasOwnSlice) start = Number(st.edit_slice[0]);
+            else if (hasOwnStart) start = Math.max(0, H3.pyRound(pclip.edit_start * FPS) - Number(st.context || 0));
+            else start = Number(slice[0]);
+            end = start + frames;
         } else if (!w || !hgt) return null;
         const L = (key, o) => _t((src ? "faces." : "takes.") + key, o);
         let mode = "edited";
@@ -1143,6 +1152,7 @@
                 h("button", { class: "small tk-master", title: _t("takes.master_plan_title"), onclick: () => T.studio.openPlanScreen({ branch: br.id, leaf: null }) }, _t("takes.master_plan_button")),
                 fillButton(br),
                 h("button", { class: "small tk-dup", title: _t("takes.duplicate_branch_title"), onclick: () => window.H3Branch.create({ how: "copy", source: br.id, duplicate: true }) }, _t("takes.duplicate_branch")),
+                h("button", { class: "small tk-merge", title: _t("takes.merge_branch_title"), onclick: () => window.H3Merge && window.H3Merge.open(br.id) }, _t("takes.merge_branch")),
                 h("button", { class: "small danger", title: _t("takes.delete_the_branch_what_is_in"),
                     disabled: T.jobs.some((j) => (j.status === "queued" || j.status === "running") && (j.branch || defBranch()) === br.id) || null,
                     onclick: () => T.studio.deleteBranch(br.id) }, _t("takes.delete"))));
@@ -1942,15 +1952,23 @@
         requestAnimationFrame(() => srcWatch.observe(video));
     }
     // 0.53: the clips of a branch: the plan open for its own branch (changes not saved yet), else its master plan's lengths
-    function branchPlan(branch) {
+    function branchPlan(branch, forMaster = false) {
         const p = plan();
         const open = T.studio.openBranch ? T.studio.openBranch() : null;
+        const twig = T.studio.twig ? T.studio.twig() : null;
         const line = T.studio.line ? T.studio.line(branch) : null;
-        if (!line || !open || open === branch) return p;
-        return { ...p, clips: line.map((c, i) => ({ ...((p.clips || [])[i] || {}), frames: c.frames, continue: c.continue })) };
+        if (!line) return p;
+        // Use the open plan directly only when it actually is this branch's master plan (or a twig slot on the open twig)
+        if (open && open === branch && (!forMaster || !(twig && twig.leaf))) return p;
+        return { ...p, clips: line.map((c, i) => {
+            const base = { ...((p.clips || [])[i] || {}), frames: c.frames, continue: c.continue };
+            if ("edit" in c) base.edit = c.edit; else delete base.edit;
+            if ("edit_start" in c) base.edit_start = c.edit_start; else delete base.edit_start;
+            return base;
+        }) };
     }
-    function sourceThumb(index, branch, owner = "") {
-        const p = withSegment(branchPlan(branch), branch);
+    function sourceThumb(index, branch, owner = "", forMaster = false) {
+        const p = withSegment(branchPlan(branch, forMaster), branch);
         if (!p.edit_video) return null;
         const media = window.H3Editor && H3Editor.media;
         const file = media && media.startVideoFile ? media.startVideoFile() : null;
@@ -2040,7 +2058,7 @@
     // an empty cell of the master line: the clip of the master plan, generated once, in order (the first one only)
     function cellCard(cell) {
         const clip = cell.clip || {};
-        const src = sourceThumb(cell.index, cell.branch);     // an edited video: the slice this clip edits (0.52.4: every cell)
+        const src = sourceThumb(cell.index, cell.branch, "", true);     // an edited video: the slice this clip edits (0.52.4: every cell)
         return h("div", { class: `tk-card tk-cell${cell.active ? " active" : ""}${src ? " has-src" : ""}`, "data-cell": `${cell.branch}:${cell.index}`,
             style: `left:${cell.x}px;top:${cell.y}px;width:${COLW}px;height:${CARD_H}px`,
             title: cell.active ? _t("takes.line_cell_title", { index: cell.index }) + (src ? "\n" + _t("takes.edit_source_hint") : "")

@@ -5,7 +5,7 @@ the latent sent to it is cut back (video and audio steps of the planned length).
 « short version »), the viewer's « Long version » button shows the whole file with its parts marked. A take made
 without it is never cut; a branch copied keeps the setting; the song gets silence after its end (music video)."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 sys.path.insert(0, ENCORE); from encore import latents, prepare, workflows  # noqa: E402
 from pathlib import Path  # noqa: E402
 from playwright.async_api import async_playwright
@@ -30,7 +30,7 @@ def run():
 def make(body):
     r = call(S, P + "/generate", dict({"clip": 1, "branch": "b1", "random": True}, **body))
     run()
-    return r, json.load(open("/tmp/mock_last_prompt.json")), call(M, "/test/cap", {})
+    return r, json.load(open(tmp("mock_last_prompt.json"))), call(M, "/test/cap", {})
 def record(take_id):
     for c in call(S, P + "/takes")["clips"]:
         for t in c["takes"]:
@@ -54,7 +54,7 @@ def duration_of(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], capture_output=True, text=True).stdout.strip()
     return float(out or 0)
 
-root = "/tmp/h3s_u1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_u1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8262", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("u1_srv.log", "w"))
 time.sleep(1.5)

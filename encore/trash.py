@@ -158,7 +158,7 @@ def _new_entry(path: Path, kind, label):
 
 
 def _write_entry(folder: Path, entry):
-    (folder / "entry.json").write_text(json.dumps(entry, indent=1, ensure_ascii=False), encoding="utf-8")
+    takes.write_json_atomic(folder / "entry.json", entry, indent=1)
 
 
 def _clean_selection(path: Path, gone):

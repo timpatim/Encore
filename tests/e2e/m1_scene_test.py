@@ -3,7 +3,7 @@ one still needs the clip before. The master plan freezes only the clips launched
 editable (in a timed plan, their length stays before the last clip launched). ▶▶ then fills what is missing and the
 assembly takes the scene made first."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8256"; M = "http://127.0.0.1:8771"
 OK = []
@@ -24,7 +24,7 @@ def run():
         if jobs and all(j["status"] in ("done", "error", "cancelled") for j in jobs): break
     return call(S, P + "/jobs")["jobs"]
 
-root = "/tmp/h3s_m1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_m1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8256", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("m1_srv.log", "w"))
 time.sleep(1.5)

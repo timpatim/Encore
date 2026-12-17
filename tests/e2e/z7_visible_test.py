@@ -4,7 +4,7 @@ lead-in sentence); the times of the texts count from the visible start (moved by
 that continues); the assembled video lasts the sum of the lengths. A v7 plan is converted when imported; a project made
 before 0.64 is listed but does not open."""
 import json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture  # noqa: E402
 S = "http://127.0.0.1:8286"; M = "http://127.0.0.1:8771"
 OK = []
 def check(name, cond, info=""):
@@ -26,7 +26,7 @@ def run():
         if js and all(j["status"] in ("done", "error", "cancelled") for j in js): break
     return jobs()
 
-root = "/tmp/h3s_z7"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z7"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8286", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z7_srv.log", "w"))
 time.sleep(1.5)

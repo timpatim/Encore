@@ -1,6 +1,6 @@
 """v0.25: the fixes of the audit (lot A)."""
 import asyncio, glob, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, restart_mock, stop_mock, plan_screen, takes_screen, launch_go  # noqa: E402
 sys.path.insert(0, ENCORE)
 S = "http://127.0.0.1:8237"; M = "http://127.0.0.1:8771"
 OK = []
@@ -18,12 +18,12 @@ def call(path, body=None, method=None, base=S):
 def run_mock():
     try: raw_req("/test/run", {}, base=M)
     except Exception: pass                     # nothing in the mock's queue
-root = "/tmp/h3s_v25"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v25"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 restart_mock()
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8237", "--no-browser", "--config", cfg], cwd=ENCORE,
-                       stdout=subprocess.DEVNULL, stderr=open("/tmp/v25_srv.log", "w"))
+                       stdout=subprocess.DEVNULL, stderr=open(tmp("v25_srv.log"), "w"))
 time.sleep(1.5)
 P = "/api/projects/rue"
 def upload(path, data):
@@ -68,7 +68,7 @@ try:
     time.sleep(2.5)
     j = next(x for x in jobs() if x["id"] == job["id"])
     check("job sent to ComfyUI", j.get("dispatched"), j)
-    subprocess.run(["pkill", "-f", "mock_studio.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # ComfyUI stops
+    stop_mock()   # ComfyUI stops
     time.sleep(3)
     restart_mock()                                   # a new ComfyUI: empty queue and history
     for _ in range(20):

@@ -4,7 +4,7 @@ that took the deleted take over gets a free clip there instead of losing what fo
 queue neither blocks the deletion of the take before it nor is cancelled with the generation before it; the takes of
 the master line launched in any order stay on one row."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8263"; M = "http://127.0.0.1:8771"
 OK = []
@@ -34,7 +34,7 @@ def selected():
 def take_ids():
     return {t["id"] for c in call(S, P + "/takes")["clips"] for t in c["takes"]}
 
-root = "/tmp/h3s_r1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_r1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8263", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("r1_srv.log", "w"))
 time.sleep(1.5)

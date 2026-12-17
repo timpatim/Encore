@@ -328,8 +328,19 @@
         box.append(h("div", { class: "tl-head" },
             h("span", {}, _t("plan.length"), h("b", {}, sec(total - first, 2))),
             sv ? h("span", {}, _t("plan.starts_from_video"), h("b", {}, `${sv.ref} ${secv(sv.frames / FPS, 2)}`)) : null,
-            H3.editVideo(S.plan) ? (() => { const ev = H3.editVideo(S.plan); return h("span", { class: "tl-edit", title: _t("plan.edit_video_timeline_title"), onclick: () => openSettings() },
-                _t("plan.edits_video"), h("b", {}, `${ev.ref} ${secv(ev.start_frame / FPS, 2)} → ${secv(ev.end_frame / FPS, 2)}`)); })() : null,
+            H3.editVideo(S.plan) ? (() => {
+                const ev = H3.editVideo(S.plan);
+                const ivs = H3.editIntervals(S.plan);
+                const desc = ivs.length > 1
+                    ? `${ev.ref} (${ivs.length} ${_t("plan.fs_intervals_pl")})`
+                    : ivs.length === 1
+                        ? `${ev.ref} ${secv(ivs[0].start_frame / FPS, 2)} → ${secv(ivs[0].end_frame / FPS, 2)}`
+                        : ev.end_frame !== null
+                            ? `${ev.ref} ${secv(ev.start_frame / FPS, 2)} → ${secv(ev.end_frame / FPS, 2)}`
+                            : ev.ref;
+                return h("span", { class: "tl-edit", title: _t("plan.edit_video_timeline_title"), onclick: () => openSettings() },
+                    _t("plan.edits_video"), h("b", {}, desc));
+            })() : null,
             h("span", {}, h("b", {}, rows.length), " clips"),
             h("span", {}, h("b", {}, nScenes), nScenes > 1 ? _t("plan.scenes_continuous_shots") : _t("plan.scene_continuous_shot")),
             h("span", {}, "mode ", h("b", {}, isFree() ? _t("plan.free") : _t("plan.music_video"))),
@@ -349,16 +360,92 @@
             }, h("span", { class: "n" }, "▶"), h("span", {}, sv.ref), " ", h("span", { class: "d" }, secv(sv.frames / FPS))));
             if (songAt > 0 && songDur !== null) tl.append(h("div", { class: "songend", style: `left:${songAt * pps}px` }, h("span", {}, _t("plan.start_of_the_song"))));
         }
-        const editedTl = H3.editClipCount(S.plan);
+        const slicesTl = H3.editSlices(S.plan);
+        const tlTip = h("div", { class: "tl-tip", hidden: true });
+        tl.append(tlTip);
         rows.forEach((r, i) => {
             const st = clipStatus(r.index);
             const left = x(r.visible), w = Math.max(x(r.end) - x(r.visible) - 1, 3);
+            const durLabel = h("span", { class: "d" }, secv((r.end - r.visible) / FPS));
+            const canResize = !isLocked(i) && !S.lockLength.has(r.index);
+            const handle = canResize ? h("div", {
+                class: "tl-handle", "data-clip-handle": String(r.index),
+                title: _t("plan.tl_resize_hint"),
+                onclick: (e) => e.stopPropagation(),
+            }) : null;
+            const sl = slicesTl[i];
+            const srcNote = sl ? `\n🎞 ${secv(sl.vis_start / FPS, 2)} → ${secv(sl.vis_end / FPS, 2)}` : "";
             const block = h("div", {
                 class: `block${i === S.sel ? " sel" : ""}${st.e ? " has-err" : ""}${st.w ? " has-warn" : ""}`,
                 style: `left:${left}px;width:${w}px;background:${SCENE_COLORS[scenes[i] % SCENE_COLORS.length]}`,
-                title: `#${r.index} ${r.name}\n${r.continue ? _t("plan.continuation") : r.index === 1 ? _t("plan.start") : _t("plan.new_scene_cut")}\n${sec(r.visible)} → ${sec(r.end)}\n${_t("plan.n_frames", { n: r.shown })}`,
+                title: `#${r.index} ${r.name}\n${r.continue ? _t("plan.continuation") : r.index === 1 ? _t("plan.start") : _t("plan.new_scene_cut")}\n${sec(r.visible)} → ${sec(r.end)}\n${_t("plan.n_frames", { n: r.shown })}${srcNote}`,
                 onclick: () => select(i),
-            }, h("span", { class: "n" }, r.index), i < editedTl ? h("span", { title: _t("plan.edits_the_video_hint") }, "🎞 ") : null, h("span", {}, r.name), " ", h("span", { class: "d" }, secv((r.end - r.visible) / FPS)));
+            }, h("span", { class: "n" }, r.index), sl ? h("span", { title: _t("plan.edits_the_video_hint") }, "🎞 ") : null, h("span", {}, r.name), " ", durLabel, handle);
+            if (handle) {
+                handle.addEventListener("pointerdown", (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (handle.setPointerCapture) try { handle.setPointerCapture(e.pointerId); } catch (_) { /* synthetic */ }
+                    handle.classList.add("dragging");
+                    const clip = clips()[i];
+                    const nextClip = i + 1 < clips().length ? clips()[i + 1] : null;
+                    const canRollNext = !!(nextClip && !isLocked(i + 1) && !S.lockLength.has(r.index + 1));
+                    const cont = !!clip.continue && (i > 0 || !!sv);
+                    const nextCont = !!(nextClip && nextClip.continue);
+                    const minF = cont ? 34 : 39;
+                    const nextMinF = nextCont ? 34 : 39;
+                    const startX = e.clientX;
+                    const origF = clip.frames;
+                    const origNextF = nextClip ? nextClip.frames : 0;
+                    let curF = origF, curNextF = origNextF, rollMode = false;
+                    const onMove = (ev) => {
+                        const dxFrames = ((ev.clientX - startX) / pps) * FPS;
+                        let targetF = H3.snapVisible(Math.round(origF + dxFrames), cont);
+                        targetF = Math.max(minF, Math.min(413, targetF));
+                        let delta = targetF - origF;
+                        rollMode = !!(ev.shiftKey && canRollNext);
+                        if (rollMode) {
+                            const maxAdd = origNextF - nextMinF;
+                            const maxSub = 413 - origNextF;
+                            delta = Math.max(-maxSub, Math.min(maxAdd, delta));
+                            delta = Math.round(delta / 17) * 17;
+                            targetF = origF + delta;
+                            if (targetF < minF || targetF > 413) return;
+                            curNextF = origNextF - delta;
+                        } else {
+                            curNextF = origNextF;
+                        }
+                        curF = targetF;
+                        const newW = Math.max(x(curF) - 1, 3);
+                        block.style.width = `${newW}px`;
+                        durLabel.textContent = secv(curF / FPS);
+                        tlTip.hidden = false;
+                        tlTip.style.left = `${left + newW}px`;
+                        tlTip.textContent = rollMode
+                            ? `#${r.index}: ${curF} im. (${secv(curF / FPS, 2)}) ↔ #${r.index + 1}: ${curNextF} im. (${secv(curNextF / FPS, 2)})`
+                            : `#${r.index}: ${curF} im. (${secv(curF / FPS, 2)})`;
+                    };
+                    const onUp = () => {
+                        window.removeEventListener("pointermove", onMove);
+                        window.removeEventListener("pointerup", onUp);
+                        window.removeEventListener("pointercancel", onUp);
+                        handle.classList.remove("dragging");
+                        tlTip.hidden = true;
+                        if (curF !== origF || (rollMode && curNextF !== origNextF)) {
+                            clip.frames = curF;
+                            if (rollMode && nextClip) nextClip.frames = curNextF;
+                            if (S.sel !== i) S.sel = i;
+                            changed(true);
+                        } else {
+                            block.style.width = `${w}px`;
+                            durLabel.textContent = secv((r.end - r.visible) / FPS);
+                        }
+                    };
+                    window.addEventListener("pointermove", onMove);
+                    window.addEventListener("pointerup", onUp);
+                    window.addEventListener("pointercancel", onUp);
+                });
+            }
             tl.append(block);
             if (r.context) {
                 tl.append(h("div", {
@@ -370,13 +457,24 @@
         });
         if (songDur !== null) tl.append(h("div", { class: "songend", style: `left:${(songDur + songAt) * pps}px` }, h("span", {}, _t("plan.end_of_the_song"))));
         const evt = H3.editVideo(S.plan);
-        if (evt) tl.append(h("div", { class: "songend segend", style: `left:${x(evt.frames)}px`, title: _t("plan.segment_end_title") }, h("span", {}, _t("plan.segment_end"))));
+        const hasPerClipEdit = clips().some((c) => "edit" in c || "edit_start" in c);
+        if (evt && evt.frames && !hasPerClipEdit) tl.append(h("div", { class: "songend segend", style: `left:${x(evt.frames)}px`, title: _t("plan.segment_end_title") }, h("span", {}, _t("plan.segment_end"))));
         const wrap = h("div", { class: "tl-wrap" }, tl);
         box.append(wrap);
         box.append(h("div", { class: "tl-legend" },
             h("span", {}, h("i", { style: "background:#3a6ea5" }), _t("plan.one_color_per_scene")),
             h("span", {}, h("i", { class: "", style: `background:repeating-linear-gradient(90deg,${H3Theme.c("rgba(255,255,255,.35)")} 0 2px,transparent 2px 5px)` }), _t("plan.context_taken_over_continuation")),
             h("span", {}, "✂ " + _t("plan.cut"))));
+        if (S.plan.edit_video && typeof H3Filmstrip !== "undefined") {
+            H3Filmstrip.render(box, {
+                plan: S.plan, sel: S.sel, locked: S.locked, isLocked, sceneColors: SCENE_COLORS,
+                media: (window.H3Editor && window.H3Editor.media) || null,
+                select: (idx) => select(idx),
+                changed, toast,
+                redraw: () => renderTimeline(),
+                setContinue,
+            });
+        }
         const selBlock = tl.querySelector(".block.sel");
         if (selBlock) {
             const l = selBlock.offsetLeft;
@@ -402,7 +500,9 @@
         const c = curClip();
         const made = S.compose && S.compose.clips ? S.compose.clips[S.sel] : null;
         return {
-            plan: S.plan, clip: c, index: S.sel + 1, free: isFree(), prevClip: S.sel > 0 ? clips()[S.sel - 1] : null,
+            plan: S.plan, clip: c, index: S.sel + 1, free: isFree(),
+            prevClip: S.sel > 0 ? clips()[S.sel - 1] : null,
+            nextClip: S.sel + 1 < clips().length ? clips()[S.sel + 1] : null,
             changed, toast, lastLanguage: () => lastLanguage(c), redraw: () => { renderPalette(); renderEditor(); },
             media: (window.H3Editor && window.H3Editor.media) || null,
             messages: S.messages.filter((m) => m.clip === S.sel + 1),
@@ -560,7 +660,7 @@
         let stopAt = null;
         const playSegment = h("button", { class: "small", disabled: !player || null, onclick: () => {
             const n = segment();
-            if (!n || !player) return;
+            if (!n || n.end_frame === null || !player) return;
             player.currentTime = n.start_frame / FPS; stopAt = n.end_frame / FPS; player.play();
         } }, _t("plan.start_video_play"));
         const sizeWarn = h("div", { class: "hint sv-size", hidden: true });
@@ -569,6 +669,11 @@
         function showInfo() {
             const n = segment();
             if (!n) { info.textContent = _t("plan.start_video_invalid"); return; }
+            if (n.end_frame === null) {
+                const ivs = H3.framesLegal(p) ? H3.editIntervals(p) : [];
+                info.textContent = ivs.length ? ivs.map((iv) => `${secv(iv.start_frame / FPS, 2)} → ${secv(iv.end_frame / FPS, 2)}`).join(" · ") : "";
+                return;
+            }
             const moved = !editing && Math.abs(n.start_frame / FPS - (sv.start ?? 0)) > 1e-6;
             const dur = player && Number.isFinite(player.duration) && player.videoWidth ? player.duration : null;
             info.textContent = _t(editing ? "plan.edit_video_used" : "plan.start_video_used",
@@ -577,7 +682,7 @@
                 + (dur !== null && n.end_frame / FPS > dur + 0.01 ? " " + _t("plan.start_video_after_end", { v0: secv(dur, 2) }) : "");
             if (editing && H3.framesLegal(p)) {
                 const edited = H3.editClipCount(p), total = clips().length;
-                info.textContent += " " + (edited < total ? _t("plan.edit_video_clips_split", { v0: edited ? `1–${edited}` : "—", v1: `${edited + 1}–${total}` })
+                info.textContent += " " + (edited < total ? _t("plan.edit_video_clips_split", { v0: edited ? `${edited}` : "—", v1: `${total - edited}` })
                     : _t("plan.edit_video_clips_all", { count: total }));
             }
         }
@@ -658,7 +763,13 @@
                 catch (err) { splitBtn.disabled = false; state.textContent = ""; H3Dialog.alert(err.message); return; }
                 const made = H3.editCuts(n.frames, cuts.map((c) => c - n.start_frame), H3.contextOf(p), +maxSel.value);
                 if (!made.length) { splitBtn.disabled = false; state.textContent = ""; H3Dialog.alert(_t("plan.edit_video_too_short")); return; }
-                p.clips = made.map((c, i) => editClip(c, i + 1)).concat(keptAfter);
+                const keptNames = new Set(keptAfter.map((c) => c.name));
+                p.clips = made.map((c, i) => {
+                    let k = i + 1, nm;
+                    do { nm = `edit_${String(k++).padStart(2, "0")}`; } while (keptNames.has(nm));
+                    keptNames.add(nm);
+                    return { ...editClip(c, i + 1), name: nm };
+                }).concat(keptAfter);
                 // 0.53.4: the segment ends where the clips end (H3's lengths: the last moments may not fit in a clip)
                 const covered = H3.timeline(p)[made.length - 1].end;
                 if (covered < n.frames) {
@@ -747,7 +858,8 @@
             h("button", { onclick: () => moveClip(1), disabled: lockedSel || S.sel < 0 || S.sel >= clips().length - 1 || null, title: _t("plan.move_down") }, "↓"),
             h("button", { class: "danger", onclick: deleteClip, disabled: lockedSel || S.sel < 0 || clips().length < 2 || null, title: _t("plan.delete_the_selected_clip") }, "✕")));
         const rows = H3.framesLegal(S.plan) ? H3.timeline(S.plan) : null;
-        const edited = rows ? H3.editClipCount(S.plan) : 0;
+        const slicesList = rows ? H3.editSlices(S.plan) : [];
+        const edited = slicesList.filter(Boolean).length;
         const ev = S.plan.edit_video;
         if (ev) {               // the common instruction of the edited video, worked like a prompt
             const users = edited;
@@ -760,15 +872,17 @@
         clips().forEach((c, i) => {
             const st = clipStatus(i + 1);
             const r = rows ? rows[i] : null;
-            const isEdit = i < edited;
+            const sl = slicesList[i] || null;
+            const isEdit = !!sl;
             const own = isEdit && c.defs && typeof c.defs === "object" && "edit_instruction" in c.defs;
             const lock = isLocked(i);
             list.append(h("div", { class: `clipitem${i === S.sel ? " sel" : ""}${lock ? " locked" : ""}`, "data-clip": i + 1, onclick: () => select(i),
                 title: lock ? (S.frozen && !S.lockedTakes[i + 1] ? _t("plan.frozen_clip_title") : _t("plan.locked_clip_title", { take: S.lockedTakes[i + 1] || "?" })) : null },
                 h("span", { class: "num" }, (lock ? "🔒" : "") + (i + 1)),
-                h("span", { class: "nm", title: c.name + (isEdit ? "\n" + _t("plan.edits_the_video_hint") : "") }, (isEdit ? "🎞 " : "") + (c.continue ? "↪ " : i ? "✂ " : "") + (c.name || "")),
+                h("span", { class: "nm", title: c.name + (isEdit ? `\n${_t("plan.edits_the_video_hint")} (${secv(sl.vis_start / FPS, 1)} → ${secv(sl.vis_end / FPS, 1)})` : "") }, (isEdit ? "🎞 " : "") + (c.continue ? "↪ " : i ? "✂ " : "") + (c.name || "")),
                 h("span", { class: `dot ${st.e ? "e" : st.w ? "w" : ""}` }),
                 h("span", { class: "meta" }, (r ? `${sec(r.visible, 1)} → ${sec(r.end, 1)} · ${_t("plan.n_fr", { n: c.frames })}` : _t("plan.n_frames", { n: c.frames }))
+                    + (sl ? ` · 🎞 ${secv(sl.vis_start / FPS, 1)}→${secv(sl.vis_end / FPS, 1)}` : "")
                     + (own ? " · " + _t("plan.own_text") : ""))));
         });
         list.scrollTop = scroll;
@@ -790,7 +904,7 @@
         clips().splice(at, 0, newClip(at + 1, S.plan, prev));
         // edited video: a clip added after the segment continues the video, it cannot name <Video 1>
         const added = clips()[at];
-        if (S.plan.edit_video && H3.framesLegal(S.plan) && at + 1 > H3.editClipCount(S.plan)
+        if (S.plan.edit_video && H3.framesLegal(S.plan) && !H3.editSlice(S.plan, at + 1)
             && H3.TEXT_KEYS.some((k) => /<Video \d+>/.test(added[k] || ""))) {
             setContinue(added, at > 0);
             for (const k of H3.TEXT_KEYS) if (/<Video \d+>/.test(added[k] || "")) added[k] = k === "description" ? "[Shot 1] " : "";
@@ -881,9 +995,12 @@
         ed.append(h("div", { class: "msgs", id: "clipMsgs" }));
 
         if (!free) ed.append(songCard(c));
-        else ed.append(renderDialogue(c));
+        else if (S.plan.edit_video && typeof H3Filmstrip !== "undefined") {
+            const evCard = H3Filmstrip.renderClipCard(c, n, { plan: S.plan, isLocked, changed, setContinue });
+            if (evCard) ed.append(evCard);
+        }
 
-        // prompt
+        // prompt (includes unified Shot Assistant & dialogues in free mode)
         ed.append(renderPrompt(c, n));
 
         const notes = h("details", { class: "card plan-notes" }, h("summary", {}, _t("plan.clip_notes")),
@@ -1095,14 +1212,15 @@
             h("button", { class: "rt-open", onclick: () => openRetouch(null) }, _t("retouch.open"))));
         function drawInfo() {
             const rows = H3.framesLegal(S.plan) ? H3.timeline(S.plan) : [];
-            const edited = rows.length ? H3.editClipCount(S.plan) : 0;
+            const slices = rows.length ? H3.editSlices(S.plan) : [];
+            const editedNums = slices.filter(Boolean).map((s) => s.index);
             const own = [];
-            clips().forEach((c, i) => { if (i < edited && c.defs && typeof c.defs === "object" && "edit_instruction" in c.defs) own.push(i + 1); });
+            clips().forEach((c, i) => { if (slices[i] && c.defs && typeof c.defs === "object" && "edit_instruction" in c.defs) own.push(i + 1); });
             const named = H3.mentions(ev.instruction || "");
             const subjects = S.plan.subjects || {};
             info.replaceChildren(...[
                 h("div", { class: "lab" }, _t("plan.common_instruction_users")),
-                h("div", {}, edited ? _t("plan.clips_list", { v0: `1–${edited}` }) : _t("plan.common_instruction_nobody"),
+                h("div", {}, editedNums.length ? _t("plan.clips_list", { v0: editedNums.join(", ") }) : _t("plan.common_instruction_nobody"),
                     own.length ? h("span", { class: "hint" }, " · " + _t("plan.common_instruction_own", { v0: own.join(", ") })) : null),
                 named.length ? h("div", { class: "lab" }, _t("plan.common_instruction_subjects")) : null,
                 named.length ? h("div", {}, ...named.map((n) => h("span", { class: `sx-chip ${n in subjects ? "sx-chipS" : "sx-chipX"} instr-chip` }, "@" + n))) : null].filter(Boolean));

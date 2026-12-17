@@ -3,6 +3,185 @@
 Versions of Encore (called H3 Studio up to 0.16). Each version is delivered as `Encore_vX.Y.zip`.
 Since 0.50, Encore no longer needs the ComfyUI plugin ComfyUI-H3-ClipPlan (up to 0.49: 4.0 or newer).
 
+## 0.69.4
+
+- **Auto scene intervals: target final duration mode & ~5 s default clip length.**
+  - Added **By target final duration** as the default sizing mode in the filmstrip's **✨ Auto…** modal: specify the
+    desired final assembled duration (clips end-to-end), and Encore automatically computes how many ~5 s clips to place
+    across the selected scenes (spreading evenly across scenes, overflowing to longer scenes when a short scene caps
+    out, or picking evenly spaced scenes when the target duration is shorter than 1 clip per scene).
+  - Default clip duration in the Auto modal is now **~5.2 s** (`124` frames for scene starts, `119` frames / `5.0 s`
+    visible for continued clips). Both existing per-scene modes (*By clips / scene* and *By excerpt duration / scene*)
+    remain available.
+
+## 0.69.3
+
+- **Fix model & LoRA changes occasionally dropped in Project Settings.**
+  - Changing a project-level setting in *The project* (`essenceBox`) while Project Settings is open no longer detaches
+    the modal's edited settings object from `P.settings` (`applyProject` now updates `P.settings` in place and skips
+    clobbering pending settings saves; `essenceBox` flushes pending settings before `PUT /essence`).
+  - Discrete changes in Project Settings (model/VAE/encoder/LoRA dropdowns, checkboxes, add/remove LoRA) now save
+    immediately (0 ms delay) instead of waiting 300 ms, typed numeric/text fields also sync on `input`, and
+    `generate`/`fillBranch`/`assemble` await `flushSaves()` before sending jobs to the server.
+  - Hardened `H3Pick` filterable dropdowns (`preventScroll: true` on focus, `overscroll-behavior: contain` on the list)
+    and invalidated the server text cache explicitly in `takes.write_text_atomic`.
+
+## 0.69.2
+
+- **Fix Curtain & Side-by-Side comparison offset on multi-interval edited clips.** `compareView()` in the Takes viewer
+  now uses the take's actual source video slice (`record.studio.edit_slice`, `portion.clip.edit_start - context`, or
+  `H3.editSlice(p, index)`) instead of the legacy `edit_video.start_frame + raw_start` formula, so the original passage
+  in Curtain and Side-by-Side modes always stays frame-aligned with the edited clip. New takes also record their exact
+  `edit_slice` in `record.studio`, and `exports.py` safely handles plans with an omitted `edit_video.end`.
+
+## 0.69.1
+
+- **Fix desync when deleting, splitting, resizing, or merging a clip before already-generated clips.** Added
+  `POST /branches/<id>/remove-clips` (`projects.remove_branch_clips`) to shift following takes back down on disk
+  (`clip_NNN`, `raw_start`, suites, `selection.json`) when deleting or shrinking an unlaunched interval before a
+  generated clip, and routed all filmstrip clip-count changes before `S.locked` (delete `✕`, single-clip split `✂`,
+  merge bridge, and append/prepend/shrink resize) atomically through the server so `plan.clips` and `takes/` never go
+  out of sync. Also ensured reloading after pre-take insertion/removal always opens the branch's master plan.
+
+## 0.69.0
+
+- **Insert new intervals before or between already-generated clips (in-place take shifting).** Dragging on an empty
+  area of the source filmstrip before a generated clip is no longer blocked: Encore inserts the new clips directly into
+  the current branch (`POST /branches/<id>/insert-clips`) and cleanly shifts all following takes on disk (`clip_NNN`,
+  `raw_start`, anchored `edit_start`, twig suites, and `selection.json`) while leaving other branches untouched and
+  refusing only if a job is running in the branch or if inserting would split a generated `continue: true` chain.
+  Newly inserted clips before an explicitly anchored generated clip remain fully editable and resizable.
+
+## 0.68.3
+
+- **Fix missing edited-video clip preview thumbnails in the Takes view.** `projects.master_line()` and `P.lines` in
+  `plan_studio.js` now preserve per-clip `edit` and `edit_start` fields (instead of stripping them to `{frames,
+  continue}`), and master-line cells (`cellCard`) now always read their branch's master line so source video preview
+  thumbnails display accurately for every multi-interval clip across all branches.
+
+## 0.68.2
+
+- **Auto-center source filmstrip on clip selection.** Selecting an edited clip (from the clip list or global timeline)
+  now automatically scrolls the zoomed source filmstrip to center on that clip's interval (and seeks the preview player
+  when open), without jumping when clicking directly on the filmstrip itself.
+
+## 0.68.1
+
+- **Fix filmstrip timestamp drift & add high-precision zoomed filmstrip sprites.** Fixed three compounding sources of
+  visual shift between the source filmstrip and the edited video slice: (1) `previews.filmstrip` now uses exact uniform
+  sampling `fps=total/span:start_time=0:round=down` (with `tpad` tail padding) instead of `(total + 0.45)/dur`,
+  eliminating progressive drift across the strip (and versioned the cache filename so old sprites refresh automatically);
+  (2) canvas tiles now sample at their **left edge** instead of their center (eliminating the systematic half-tile
+  shift); (3) short videos (`< 10 s`) no longer inflate the filmstrip timeline to 10 s. Zooming in (`≥ 1.8×`) now
+  automatically loads a high-resolution local filmstrip sprite for the visible range (`?start=&end=`) for accurate
+  placement, the drag rubber-band snaps to the exact covered H3 length, and non-open branch thumbnails in the Takes tab
+  now preserve `edit` / `edit_start`.
+
+## 0.68.0
+
+- **Cancel generations from the mobile queue page.** Running and waiting jobs on the mobile page (`mobile.html`) now
+  have a touch-friendly **✕** cancel button with a confirmation dialog, backed by `POST /api/queue/cancel` on the
+  mobile server (protected by the `X-Encore: 1` header and same-origin check; all other `POST` endpoints remain
+  refused).
+
+## 0.67.4
+
+- **Fix ntfy notifications toggle not saving immediately.** Toggling the **ntfy** checkbox on the Projects screen now
+  saves immediately to `config.json` (matching the other toggles on that screen), instead of reverting when leaving
+  and reopening the Projects screen without clicking *Save*.
+
+## 0.67.3
+
+- **Automatic scene-interval mode (`✨ Auto…`) on the source filmstrip.** Detects macro-scenes across the entire source
+  video (`GET /resources/detect-scenes` using windowed color-histogram novelty + dark-fade detection, automatically
+  calibrated to the video's duration) or splits into evenly spaced chapters, then places a centered interval in the
+  middle of each scene — configurable either **by number of clips** (e.g. 2–3 clips per scene) or **by excerpt
+  duration** (e.g. 15 s per scene), with optional local shot-cut snapping (`ffmpeg`), live per-scene thumbnail preview
+  with checkboxes, and safe replacement of unlocked clips while preserving locked takes.
+
+## 0.67.2
+
+- **Fix duplicate clip names when creating multi-clip intervals.** Batch clip creation on the source filmstrip
+  (drag-create, extend/prepend resize, merge bridge) and shot-cut splitting now share a single set of reserved names
+  across the entire batch so two newly created clips can never receive the same `edit_XX` name.
+
+## 0.67.1
+
+- **Filmstrip visual & zoom polish.** Replaced stretched background filmstrip with a sharp `112 px` 2D Lanczos JPEG
+  sprite sheet rendered on a HiDPI `<canvas>` at true native video aspect ratio at every zoom level (never squished or
+  stretched); doubled track height (`104 px`); redesigned interval overlays with a vivid solid top header bar and
+  100%-brightness unobstructed video frames inside edited intervals (with unused regions subtly dimmed for instant
+  contrast); added **Shift + mouse wheel** zoom anchored on the cursor (up to 40x) and a **⊞ Intervals** button to zoom
+  directly onto the span covered by your intervals.
+
+## 0.67.0
+
+- **Multi-interval video editing & DaVinci-style source video filmstrip.** Edited-video branches are no longer restricted
+  to a single contiguous segment: each clip can follow the previous edited clip, jump to a later chronological interval
+  (`edit_start`), or switch to pure generation (`edit: false`, keeping H3's sound between edited intervals), while
+  preserving 100% compatibility and take fingerprints for existing v8 projects.
+- **Graphical clip-creation assistant on the source filmstrip.** Displays a cached continuous thumbnail strip of the
+  entire source video (`GET /resources/filmstrip`) with colored overlays for each edited interval, collapsible synced
+  video preview, zoom controls, and direct mouse manipulation: drag empty space to create an interval with a **live
+  clip-count indicator** and preview dividers (regular chunks or automatic `ffmpeg` shot cuts), drag an interval to move
+  its clips together, drag left/right handles to resize with smart clip recalculation (preserving existing prompts),
+  **split** an interval in two (`✂`), **merge** consecutive intervals (`🔗`), or delete (`✕`). Moving to a non-contiguous
+  interval automatically switches `continue` to `false` while letting you re-enable `continue = true` manually.
+- **Multi-interval original audio assembly.** When assembling an edited-video branch with original audio, `assembler.py`
+  now extracts original audio per contiguous interval span and preserves H3's generated sound on interleaved unedited
+  clips.
+
+## 0.66.3
+
+- **Export plan button.** Added an **Export plan** button in the Plan screen toolbar (next to *Import a plan…*) to
+  download the currently displayed master or selection plan as a `.plan.json` file.
+
+## 0.66.2
+
+- **Draggable timeline junctions (shots & clips).** Drag the seam handles directly on the internal clip mini-timeline
+  to adjust shot timestamps (`At 00:xx.xxx`) and keyframe positions live (updating shot inputs, H3 shifted times, and
+  per-shot speaking rates in real time; hold `Alt` for 0.05 s steps). Drag the right-edge handle of any unlocked clip
+  on the global timeline to resize its length along the legal 17-frame grid (hold `Shift` to roll the cut with the next
+  clip without shifting later clips).
+
+## 0.66.1
+
+- **Shot Assistant fixes.** Mini-timeline now highlights the matching shot on hover (clearing cleanly on mouse leave)
+  instead of leaving a sticky outline on click; removed stray `"null"` text under the mini-timeline when no overflow
+  warning is shown; fixed speaker detection for inline-introduced lines so a location subject (e.g. `at @place`) is
+  never mistaken for the speaker, preserving the real speaker (`person` / `dialogue.speaker`) and avoiding duplicate
+  `@speaker says:` prefixes on serialization.
+
+## 0.66.0
+
+- **Shot Assistant in the Plan editor (no raw `[Shot N]` / `At 00:xx.xxx` syntax needed).** Replaces the raw
+  `description` textarea with a dedicated **Visual style** field (copied from the previous clip when adding a new
+  clip), an interactive **internal clip mini-timeline** showing shot segments, keyframes, and automatic H3 context
+  offset (`↪ +1.63 s` on `continue` clips) with 1-click timestamp fitting, per-shot cards with start-time inputs
+  and sliders, quick **Framing / Camera / H3 tips** dropdowns, and a continuity preview of the previous clip's end.
+- **Unified dialogues inside shots (free mode).** Removes the duplicate top « Lines » form: spoken lines are now
+  edited directly as ordered **Line** blocks inside each shot (Speaker, optional delivery/tone, Language, spoken
+  text — no `<d>[Language]…</d>` markup needed), automatically synced with `clip.dialogue`, with both global and
+  **per-shot speaking-rate alerts** (`> 3 words/s`).
+- **Cleaner clip layout & full v8 project compatibility.** Empty **Anchors** and free-mode **Music** sections
+  collapse cleanly by default, and existing v8 projects and takes stay untouched and valid.
+
+## 0.65.0
+
+- **Plan merge into a new branch (« Merge with plan… »).** Compare a branch (its master plan and generated
+  takes) with an imported `.json` plan to create a merged branch that preserves all compatible takes (with
+  remapped clip indices and updated `raw_start`). Supports 1→N clip splits, additions, deletions (with warning),
+  label mismatches (manual pairing/unlinking), per-clip plan text choices, automatic subject/file copy renaming on
+  conflicts (`@name → @name_2`), clickable explicit blockers, per-interval musical timing brackets, cascade
+  continuity locks (`↪`), and video thumbnails of takes (double-click to enlarge).
+- **Import a clip from a plan into « New take ».** Button **Import from plan…** in the `New take` / `Next clip`
+  launch panel locates the clip with the same label (or opens a clip picker), validates duration and continuity in
+  musical/timed mode with explicit blockers (and an option to adapt timing), and embeds the clip's subjects/files
+  into the take without modifying the branch's master plan.
+- **Maintainability & Windows E2E support.** Split `Engine` into modular mixins, decomposed `Handler.route()` and
+  `plan_core.validate()`/`compose_clip()`, switched JSON/text writes to atomic writes with locked caches, and enabled
+  native Windows execution for the unit and Playwright E2E test suites.
+
 ## 0.64.0
 
 - **Clip lengths are the visible lengths.** A clip's length, in the plan and in the editor, is what it adds to the

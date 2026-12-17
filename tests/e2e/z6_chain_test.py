@@ -3,7 +3,7 @@ over (selection empty or in another branch). The user's case: clips 1-6 made on 
 🗑 on 4, 🗑 on 6, 6 launched again on the master line → was « the chain of takes is broken at <take of 5> »; the
 assembly from 6 too. Restoring 4 from the trash gives the whole chain back (the link of 5 was kept)."""
 import json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture  # noqa: E402
 S = "http://127.0.0.1:8284"; M = "http://127.0.0.1:8771"
 OK = []
 def check(name, cond, info=""):
@@ -29,7 +29,7 @@ def gen(body):
 def take_ids():
     return {t["id"] for c in call(S, P + "/takes")["clips"] for t in c["takes"]}
 
-root = "/tmp/h3s_z6"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z6"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8284", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z6_srv.log", "w"))
 time.sleep(1.5)

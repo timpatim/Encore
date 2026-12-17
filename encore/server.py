@@ -21,7 +21,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import mdpage, engine as engine_mod, comfy_setup, downloads, exports
+from . import mdpage, engine as engine_mod, comfy_setup, downloads, exports, merge
 from . import folders, latents, mobile, notify, plan_core, plans, previews, projects, resources, takeplan, takes, trash
 from .projects import StudioError
 
@@ -261,13 +261,15 @@ def make_handler(studio: Studio):
             self.wfile.write(body)
 
         def send_html(self, text):
-            body = text.encode("utf-8")
+            self.send_bytes(text.encode("utf-8"), "text/html; charset=utf-8")
+
+        def send_bytes(self, data: bytes, content_type: str, cache_control: str = "no-store"):
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache_control)
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(data)
 
         def send_page(self):
             """index.html with the chosen language and the locale files put in it"""
@@ -355,8 +357,8 @@ def make_handler(studio: Studio):
             lock = set()
             frozen = twig.get("frozen")
             if not leaf and frozen and plans.timed(twig["plan"]):
-                # 0.53.6: in a timed plan, the free clips before the last one launched keep their length and link
-                lock |= {i for i in range(1, int(frozen["clips"])) if i not in frozen["launched"]}
+                # 0.53.6 / 0.69: free clips whose timing would shift a later launched clip keep their length and link
+                lock |= plans.locked_timing_clips(twig["plan"], frozen)
             if lock:
                 out["lock_length"] = sorted(lock)
             return out
@@ -379,9 +381,12 @@ def make_handler(studio: Studio):
             for branch in projects.read_meta(path)["branches"]:
                 master = data["masters"].get(branch["id"]) or {}
                 frozen = plans.frozen_of(path, branch["id"], pending=studio.engine._pending_takes(name))
-                out["masters"][branch["id"]] = {"clips": [{"name": c.get("name") or "", "continue": bool(c.get("continue"))}
-                                                          for c in master.get("clips") or [] if isinstance(c, dict)],
-                                                "frozen": frozen["clips"] if frozen else 0}
+                out["masters"][branch["id"]] = {
+                    "clips": [{"name": c.get("name") or "", "continue": bool(c.get("continue")),
+                               **({"edit": c["edit"]} if "edit" in c else {}),
+                               **({"edit_start": c["edit_start"]} if "edit_start" in c else {})}
+                              for c in master.get("clips") or [] if isinstance(c, dict)],
+                    "frozen": frozen["clips"] if frozen else 0}
             return out
 
         # ---------------------------------------------------------- routing
@@ -471,43 +476,43 @@ def make_handler(studio: Studio):
             self.handle_any("DELETE")
 
         def route(self, method, parts, query):
-            root = studio.root
             if method == "GET" and (not parts or parts == ["index.html"]):
                 return self.send_page()
             if parts[:1] == ["files"] and method == "GET" and len(parts) >= 3:
-                path = projects.project_dir(root, parts[1])
+                path = projects.project_dir(studio.root, parts[1])
                 return self.send_file(projects.safe_join(path, "/".join(parts[2:])))
             if parts[:1] != ["api"]:
                 return self.send_json({"error": _t("server.not_found")}, 404)
             api = parts[1:]
             if api == ["ping"]:
                 return self.send_json({"app": "encore", "version": projects.STUDIO_VERSION})
-            if api == ["queue"] and method == "GET":
-                return self.send_json(dict(studio.engine.queue_state(), comfy=studio.watch.public()))
-            if api == ["log"] and method == "GET":      # 0.53.1: the error log (Installation screen)
-                folder = log.folder()
-                return self.send_json({"text": log.read(), "folder": str(folder) if folder else None,
-                                       "file": str(folder / log.FILE) if folder else None})
+            if api[:1] in (["setup"], ["models"]):
+                return self._route_setup_and_models(method, api, query)
+            if api[:1] == ["projects"] and len(api) >= 2:
+                return self._route_project(method, api[1], api[2:], query)
+            return self._route_system(method, api, query)
+
+        def _route_setup_and_models(self, method, api, query):
             if api == ["setup"] and method == "GET":
                 return self.send_json(studio.setup_status())
             if api == ["setup", "config"] and method == "PUT":
                 body = self.json_body() or {}
                 studio.set_config({k: body[k] for k in ("comfy_dir", "comfy_python") if k in body})
                 if body.get("check_python"):
-                    root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
-                    exe, _kind, note = comfy_setup.find_python(root, studio.config.get("comfy_python") or "")
+                    comfy_root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
+                    exe, _kind, note = comfy_setup.find_python(comfy_root, studio.config.get("comfy_python") or "")
                     ok, text = comfy_setup.check_python(exe) if exe else (False, note or _t("server.comfyui_s_python_unknown"))
                     studio.set_config({"comfy_python_check": {"python": exe, "ok": ok, "text": text}})
                 return self.send_json(studio.setup_status())
             if api == ["setup", "install"] and method == "POST":
                 body = self.json_body() or {}
-                root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
-                if root is None:
+                comfy_root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
+                if comfy_root is None:
                     raise StudioError(_t("server.first_give_the_comfyui_folder"))
-                exe, _kind, note = comfy_setup.find_python(root, studio.config.get("comfy_python") or "")
+                exe, _kind, note = comfy_setup.find_python(comfy_root, studio.config.get("comfy_python") or "")
                 if not exe:
                     raise StudioError(note or _t("server.comfyui_s_python_unknown"))
-                studio.installer.start(root, exe, comfy_setup.find_git(), body.get("packs") or [])
+                studio.installer.start(comfy_root, exe, comfy_setup.find_git(), body.get("packs") or [])
                 return self.send_json(studio.setup_status())
             if api == ["setup", "done"] and method == "POST":
                 st = studio.setup_status()
@@ -516,16 +521,26 @@ def make_handler(studio: Studio):
                 studio.set_config({"setup_done": True})
                 return self.send_json(studio.setup_status())
             if api == ["models"] and method == "GET":
-                root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
-                return self.send_json({"comfy_root": str(root) if root else None,
-                                       "items": studio.downloads.listing(root, with_sizes=query.get("sizes") == "1")})
+                comfy_root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
+                return self.send_json({"comfy_root": str(comfy_root) if comfy_root else None,
+                                       "items": studio.downloads.listing(comfy_root, with_sizes=query.get("sizes") == "1")})
             if api == ["models", "download"] and method == "POST":
                 body = self.json_body() or {}
-                root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
-                return self.send_json({"jobs": studio.downloads.start(root, str(body.get("id") or ""))})
+                comfy_root = comfy_setup.comfy_root(studio.config.get("comfy_dir"))
+                return self.send_json({"jobs": studio.downloads.start(comfy_root, str(body.get("id") or ""))})
             if api == ["models", "cancel"] and method == "POST":
                 body = self.json_body() or {}
                 return self.send_json({"jobs": studio.downloads.cancel(str(body.get("id") or ""))})
+            return self.send_json({"error": _t("server.not_found")}, 404)
+
+        def _route_system(self, method, api, query):
+            root = studio.root
+            if api == ["queue"] and method == "GET":
+                return self.send_json(dict(studio.engine.queue_state(), comfy=studio.watch.public()))
+            if api == ["log"] and method == "GET":      # 0.53.1: the error log (Installation screen)
+                folder = log.folder()
+                return self.send_json({"text": log.read(), "folder": str(folder) if folder else None,
+                                       "file": str(folder / log.FILE) if folder else None})
             if api == ["comfy", "status"] and method == "GET":
                 return self.send_json(studio.watch.public())
             if api == ["comfy", "check"] and method == "POST":
@@ -533,33 +548,16 @@ def make_handler(studio: Studio):
                 time.sleep(0.8)
                 return self.send_json(studio.watch.public())
             if api[:1] == ["queue"] and len(api) == 2 and method == "POST":
-                body = self.json_body() or {}
-                action = api[1]
-                if action == "pause":
-                    return self.send_json(studio.engine.queue_pause("now" if body.get("mode") == "now" else "after"))
-                if action == "resume":
-                    return self.send_json(studio.engine.queue_resume())
-                if action == "move":
-                    return self.send_json(studio.engine.queue_move(body.get("group"), body.get("before")))
-                if action == "suspend":
-                    return self.send_json(studio.engine.queue_suspend(body.get("group"), bool(body.get("suspended", True))))
-                if action == "cancel":
-                    return self.send_json(studio.engine.queue_cancel(list(body.get("ids") or [])))
-                if action == "clear-finished":          # 0.57: the finished list emptied
-                    return self.send_json(studio.engine.finished_clear())
-                raise StudioError(_t("server.unknown_queue_action"))
+                return self._route_queue_action(api[1], self.json_body() or {})
             if api == ["notify", "test"] and method == "POST":
                 # 0.51: « Send a test »: sent now, even when notifications are off, with the state of the queue
                 q = studio.engine.queue_state()
-                waiting, running = q["waiting"], len(q["sent"])
                 result = notify.publish(studio.config, _t("notify.test_title"),
-                                        "\n".join([_t("notify.test_body"), notify.queue_line(waiting, running)]),
+                                        "\n".join([_t("notify.test_body"), notify.queue_line(q["waiting"], len(q["sent"]))]),
                                         force=True, wait=True)
                 return self.send_json(dict(result or {}, last=dict(notify.LAST)))
             if api == ["config"]:
-                if method == "GET":
-                    return self.send_json(studio.public_config())
-                return self.send_json(studio.set_config(self.json_body()))
+                return self.send_json(studio.public_config() if method == "GET" else studio.set_config(self.json_body()))
             if api == ["dirs"]:
                 if method == "GET":
                     return self.send_json(folders.list_dirs(query.get("path", "")))
@@ -588,291 +586,388 @@ def make_handler(studio: Studio):
                 root.mkdir(parents=True, exist_ok=True)
                 return self.send_json(projects.create_project(root, body.get("name"), body.get("mode", "free"),
                                                               projects.load_defaults(studio.defaults_path)))
-            if len(api) >= 2 and api[0] == "projects":
-                name = api[1]
-                rest = api[2:]
-                if not rest and method == "GET":
-                    return self.send_json(projects.read_project(root, name))
-                if rest == ["summary"] and method == "GET":         # what deleting it would remove
-                    return self.send_json(dict(projects.project_summary(root, name), busy=studio.engine.project_busy(name)))
-                if not rest and method == "DELETE":                  # for good (the page asks first)
-                    if studio.engine.project_busy(name):
-                        raise StudioError(_t("server.project_busy"), code="busy")
-                    out = projects.delete_project(root, name, studio.config.get("comfy_dir"))
-                    studio.engine.forget_project(name)
-                    return self.send_json(out)
-                if rest == ["plan"] and method == "GET":
-                    # the plan of a twig (leaf = its last take) or the master plan of a branch (no leaf)
-                    return self.send_json(self.twig_plan(name, query.get("branch"), query.get("leaf") or None))
-                if rest == ["plan"] and method == "PUT":
-                    body = self.json_body() or {}
-                    branch = body.get("branch") or query.get("branch")
-                    leaf = body.get("leaf", query.get("leaf")) or None
-                    plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
-                    if not branch:          # no target: the plan of the selection (what GET /projects/<name> gives)
-                        selected = projects.selected_plan(projects.project_dir(root, name))
-                        branch, leaf = selected["branch"], selected["leaf"]
-                    if not branch:
-                        raise StudioError(_t("server.plan_branch_missing"))
-                    out = projects.save_plan(root, name, plan, branch, leaf)
-                    return self.send_json(dict(out, **self.twig_plan(name, branch, leaf)))
-                if rest == ["plan", "compose"] and method == "POST":
-                    # the composed H3 prompt of every clip of a plan being edited (nothing saved)
-                    body = self.json_body() or {}
-                    plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
-                    plan = dict(plan, project=projects.project_dir(root, name).name)
-                    return self.send_json(plan_core.preview(plan))
-                if rest == ["settings"] and method == "PUT":
-                    body = self.json_body()
-                    if self._stale(name, "settings"):
-                        return self.send_json({"settings": projects.read_meta(projects.project_dir(root, name)).get("settings"), "stale": True})
-                    return self.send_json(projects.save_settings(root, name, body))
-                if rest == ["import-plan"] and method == "POST":
-                    data = self.body()
-                    filename = query.get("filename", "plan.json")
-                    out = projects.import_plan(root, name, data, filename, query.get("branch") or None,
-                                               keep=query.get("keep", "1") != "0")
-                    out["project"] = projects.read_project(root, name)
-                    return self.send_json(out)
-                if rest == ["takes"] and method == "GET":
-                    path = projects.project_dir(root, name)
-                    return self.send_json(self.takes_listing(name))
-                if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "plan" and method == "GET":
-                    return self.send_json(studio.engine.job_plan(name, rest[1]))
-                if len(rest) == 4 and rest[0] == "takes" and rest[3] == "plan" and method == "GET" and rest[1].isdigit():
-                    return self.send_json(takeplan.take_plan(root, name, int(rest[1]), rest[2]))
-                if rest == ["selection"] and method == "PUT":
-                    path = projects.project_dir(root, name)
-                    body = self.json_body() or {}
-                    if self._stale(name, "selection"):
-                        return self.send_json(dict(self.takes_listing(name), stale=True))
-                    takes.save_selection(path, None, body.get("selection") or {}, fits=plans.fits_map(path),
-                                         pending=studio.engine._pending_takes(name))
-                    return self.send_json(self.takes_listing(name))
-                if rest == ["generate"] and method == "POST":
-                    body = self.json_body() or {}
-                    job = studio.engine.generate(
-                        name, body.get("clip"), after=body.get("after"), plan_from=body.get("plan_from"), entry=body.get("entry"),
-                        seed=body.get("seed"), branch=body.get("branch"), loras=body.get("loras"),
-                        upscale_settings=body.get("upscale_settings"), edit_instruction=body.get("edit_instruction"),
-                        line=bool(body.get("line")))
-                    # 0.59: a next clip the master plan has not: it becomes its next clip (the generation is queued anyway)
-                    if body.get("add_to_master") and not body.get("line") and isinstance(body.get("entry"), dict):
-                        try:
-                            master = projects.add_master_clip(studio.root, name, job.get("branch"), int(body.get("clip")), body["entry"])
-                        except StudioError as exc:
-                            log.warning("next clip not added to the master plan", project=name, error=str(exc))
-                            master, job = None, dict(job, master_error=str(exc))
-                        if master:
-                            job = dict(job, master_added=True, master_plan=master)
-                    return self.send_json(job)
-                if len(rest) == 3 and rest[0] == "branches" and rest[2] == "fill" and method == "POST":
-                    body = self.json_body() or {}
-                    return self.send_json(studio.engine.fill_twig(name, rest[1], leaf=body.get("leaf") or None,
-                                                                  dry_run=bool(body.get("dry_run", True)),
-                                                                  assemble=bool(body.get("assemble", True))))
-                if rest == ["retouch", "export"] and method == "POST":
-                    # 0.53: « Images à retoucher »: the frames of an edited video, in a folder of the project and a zip
-                    body = self.json_body() or {}
-                    from . import retouch
-                    return self.send_json(retouch.export(root, name, body.get("branch") or "", body.get("plan"), body.get("picks"),
-                                                         studio.config))
-                if rest == ["branches"] and method == "POST":
-                    # « + nouvelle branche »: empty, from a plan file (?how=file&filename=…, the file as body), or a
-                    # duplicate of a branch, with or without the clips of a twig ({how: copy|clips, source, leaf, upto | keep})
-                    if query.get("how") == "file":
-                        out = projects.new_branch(root, name, "file", data=self.body(), filename=query.get("filename", "plan.json"),
-                                                  label=query.get("name"), keep_from=query.get("keep_from") or None)
-                    else:
-                        body = self.json_body() or {}
-                        out = projects.new_branch(root, name, body.get("how") or "empty", source=body.get("source"),
-                                                  leaf=body.get("leaf"), upto=body.get("upto"), label=body.get("name"), keep=body.get("keep"))
-                    out["project"] = projects.read_project(root, name)
-                    return self.send_json(out)
-                if len(rest) == 2 and rest[0] == "branches" and method == "PUT":
-                    body = self.json_body() or {}
-                    if self._stale(name, "branch:" + rest[1] + ":" + ",".join(sorted(body))):
-                        meta = projects.read_meta(projects.project_dir(root, name))
-                        return self.send_json({"branch": projects.find_branch(meta["branches"], rest[1]), "branches": meta["branches"], "stale": True})
-                    if any(k in body for k in ("song", "width", "height", "ref_image_size")):
-                        meta = projects.read_meta(projects.project_dir(root, name))
-                        branch = projects.find_branch(meta["branches"], rest[1])
-                        default = meta["branches"][0]["id"]
-                        changed = ("song" in body and (body["song"] or "") != (branch.get("song") or "")) \
-                            or any(k in body and int(body[k]) != int(branch.get(k) or 0) for k in ("width", "height")) \
-                            or ("ref_image_size" in body and body["ref_image_size"] != branch.get("ref_image_size"))
-                        if changed and studio.engine.active_in_branch(name, rest[1], default):
-                            raise StudioError(_t("server.generations_of_this_branch_are_waiting"))
-                    return self.send_json(projects.update_branch(root, name, rest[1], body))
-                if len(rest) == 2 and rest[0] == "branches" and method == "DELETE":
-                    meta = projects.read_meta(projects.project_dir(root, name))
-                    projects.find_branch(meta["branches"], rest[1])
-                    if studio.engine.active_in_branch(name, rest[1], meta["branches"][0]["id"]):
-                        raise StudioError(_t("server.generations_or_an_assembly_of_this"))
-                    return self.send_json(projects.delete_branch(root, name, rest[1], query.get("confirm") == "1"))
-                if rest == ["infos"] and method == "GET":
-                    rel = query.get("file", "")
-                    if not rel.startswith("exports/") or not rel.endswith(".infos.md"):
-                        raise StudioError(_t("server.invalid_info_sheet"))
-                    file = projects.safe_join(projects.project_dir(root, name), rel)
-                    if not file.is_file():
-                        return self.send_json({"error": _t("server.info_sheet_not_found")}, 404)
-                    base = f"/files/{name}/"
-                    json_rel = rel[:-3] + ".json"
-                    color = None
-                    try:            # the colour of the video's branch, as in the Prises tab
-                        info = json.loads(projects.safe_join(projects.project_dir(root, name), json_rel).read_text(encoding="utf-8"))
-                        bid = (info.get("branch") or info.get("branche") or {}).get("id")      # "branche": before 0.25
-                        color = next((b.get("color") for b in projects.read_meta(projects.project_dir(root, name))["branches"] if b["id"] == bid), None)
-                    except (OSError, ValueError, StudioError):
-                        pass
-                    body = mdpage.page(file.read_text(encoding="utf-8"), file.name[:-9],
-                                       source_url=base + rel + "?t=1",
-                                       json_url=base + json_rel + "?t=1" if projects.safe_join(projects.project_dir(root, name), json_rel).is_file() else None,
-                                       color=color)
-                    return self.send_html(body)
-                if rest == ["assemble"] and method == "POST":
-                    body = self.json_body() or {}
-                    if body.get("job"):
-                        return self.send_json(studio.engine.assemble(name, None, None, job_id=body["job"]))
-                    if not body.get("clip") or not body.get("take"):
-                        raise StudioError(_t("server.assembly_give_the_last_take_of"))
-                    return self.send_json(studio.engine.assemble(name, body["clip"], body["take"]))
-                if rest == ["convert-latents"]:
-                    # 0.50: the takes' latents written by the plugin (.pt) rewritten in MultiRef's format, once
-                    path = projects.project_dir(root, name)
-                    return self.send_json(latents.start_conversion(path) if method == "POST" else latents.conversion(path))
-                if rest == ["exports"] and method == "DELETE":     # 0.53.1: an assembled video into the trash
+            return self.send_json({"error": _t("server.not_found")}, 404)
+
+        def _route_queue_action(self, action, body):
+            if action == "pause":
+                return self.send_json(studio.engine.queue_pause("now" if body.get("mode") == "now" else "after"))
+            if action == "resume":
+                return self.send_json(studio.engine.queue_resume())
+            if action == "move":
+                return self.send_json(studio.engine.queue_move(body.get("group"), body.get("before")))
+            if action == "suspend":
+                return self.send_json(studio.engine.queue_suspend(body.get("group"), bool(body.get("suspended", True))))
+            if action == "cancel":
+                return self.send_json(studio.engine.queue_cancel(list(body.get("ids") or [])))
+            if action == "clear-finished":          # 0.57: the finished list emptied
+                return self.send_json(studio.engine.finished_clear())
+            raise StudioError(_t("server.unknown_queue_action"))
+
+        def _route_project(self, method, name, rest, query):
+            root = studio.root
+            if not rest and method == "GET":
+                return self.send_json(projects.read_project(root, name))
+            if rest == ["summary"] and method == "GET":         # what deleting it would remove
+                return self.send_json(dict(projects.project_summary(root, name), busy=studio.engine.project_busy(name)))
+            if not rest and method == "DELETE":                  # for good (the page asks first)
+                if studio.engine.project_busy(name):
+                    raise StudioError(_t("server.project_busy"), code="busy")
+                out = projects.delete_project(root, name, studio.config.get("comfy_dir"))
+                studio.engine.forget_project(name)
+                return self.send_json(out)
+            if rest[:1] in (["plan"], ["import-plan"], ["use-plan"], ["merge-plan"]):
+                return self._route_project_plan(method, name, rest, query)
+            if rest[:1] == ["branches"]:
+                return self._route_project_branches(method, name, rest, query)
+            if rest[:1] == ["resources"]:
+                return self._route_project_resources(method, name, rest, query)
+            if rest == ["settings"] and method == "PUT":
+                body = self.json_body()
+                if self._stale(name, "settings"):
+                    return self.send_json({"settings": projects.read_meta(projects.project_dir(root, name)).get("settings"), "stale": True})
+                return self.send_json(projects.save_settings(root, name, body))
+            if rest == ["essence"] and method == "PUT":
+                if studio.engine.active(name):
+                    raise StudioError(_t("server.generations_of_this_branch_are_waiting"))
+                return self.send_json(projects.set_essence(root, name, self.json_body() or {}))
+            if rest == ["start-video"] and method == "PUT":
+                return self.send_json(projects.set_start_video_file(root, name, (self.json_body() or {}).get("file")))
+            if rest == ["infos"] and method == "GET":
+                return self._route_project_infos(name, query)
+            if rest == ["exports"]:
+                if method == "DELETE":     # 0.53.1: an assembled video into the trash
                     return self.send_json(dict(trash.delete_export(root, name, query.get("file", "")),
                                                exports=exports.list_exports(projects.project_dir(root, name))))
-                if rest == ["exports"] and method == "GET":
+                if method == "GET":
                     return self.send_json({"exports": exports.list_exports(projects.project_dir(root, name))})
-                # 0.55: RelayVSR, a take or an assembled video made ×2 / ×4
-                if rest == ["vsr"] and method == "GET":
-                    return self.send_json(studio.engine.vsr_state(name))
-                if rest == ["vsr"] and method == "POST":
+            if rest == ["retouch", "export"] and method == "POST":
+                # 0.53: « Images à retoucher »: the frames of an edited video, in a folder of the project and a zip
+                body = self.json_body() or {}
+                from . import retouch
+                return self.send_json(retouch.export(root, name, body.get("branch") or "", body.get("plan"), body.get("picks"),
+                                                     studio.config))
+            if rest == ["convert-latents"]:
+                # 0.50: the takes' latents written by the plugin (.pt) rewritten in MultiRef's format, once
+                path = projects.project_dir(root, name)
+                return self.send_json(latents.start_conversion(path) if method == "POST" else latents.conversion(path))
+            return self._route_project_takes_and_jobs(method, name, rest, query)
+
+        def _route_project_plan(self, method, name, rest, query):
+            root = studio.root
+            if rest == ["plan"] and method == "GET":
+                # the plan of a twig (leaf = its last take) or the master plan of a branch (no leaf)
+                return self.send_json(self.twig_plan(name, query.get("branch"), query.get("leaf") or None))
+            if rest == ["plan"] and method == "PUT":
+                body = self.json_body() or {}
+                branch = body.get("branch") or query.get("branch")
+                leaf = body.get("leaf", query.get("leaf")) or None
+                plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
+                if not branch:          # no target: the plan of the selection (what GET /projects/<name> gives)
+                    selected = projects.selected_plan(projects.project_dir(root, name))
+                    branch, leaf = selected["branch"], selected["leaf"]
+                if not branch:
+                    raise StudioError(_t("server.plan_branch_missing"))
+                out = projects.save_plan(root, name, plan, branch, leaf)
+                return self.send_json(dict(out, **self.twig_plan(name, branch, leaf)))
+            if rest == ["plan", "compose"] and method == "POST":
+                # the composed H3 prompt of every clip of a plan being edited (nothing saved)
+                body = self.json_body() or {}
+                plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
+                plan = dict(plan, project=projects.project_dir(root, name).name)
+                return self.send_json(plan_core.preview(plan))
+            if rest == ["import-plan"] and method == "POST":
+                data = self.body()
+                filename = query.get("filename", "plan.json")
+                out = projects.import_plan(root, name, data, filename, query.get("branch") or None,
+                                           keep=query.get("keep", "1") != "0")
+                out["project"] = projects.read_project(root, name)
+                return self.send_json(out)
+            if rest == ["use-plan"] and method == "POST":
+                body = self.json_body() or {}
+                return self.send_json(projects.use_twig_plan(root, name, body.get("branch"), body.get("leaf"),
+                                                             body.get("name"), pending=studio.engine._pending_takes(name)))
+            if rest == ["merge-plan", "analyze"] and method == "POST":
+                return self.send_json(merge.analyze(root, name, query.get("branch") or "", self.body(), query.get("filename", "plan.json")))
+            if rest == ["merge-plan", "validate"] and method == "POST":
+                body = self.json_body() or {}
+                path = projects.project_dir(root, name)
+                merged, blockers, warnings, info = merge.validate_merge(
+                    path, str(body.get("branch") or ""), body.get("new_plan") or {},
+                    body.get("blocks") or [], body.get("old_keep") or {}, body.get("clip_source") or {},
+                    keep_media=bool(body.get("keep_media", True)),
+                )
+                return self.send_json({
+                    "merged_plan": merged, "blockers": blockers, "warnings": warnings,
+                    "renamed_subjects": info.get("renamed_subjects") or {}, "renamed_files": info.get("renamed_files") or {},
+                })
+            if rest == ["merge-plan", "apply"] and method == "POST":
+                return self.send_json(merge.apply(root, name, self.json_body() or {}))
+            if rest == ["merge-plan", "clip"] and method == "POST":
+                pick = query.get("pick")
+                exp_f = query.get("expected_frames")
+                exp_c = query.get("expected_continue")
+                return self.send_json(merge.extract_clip(
+                    root, name, query.get("branch") or "", self.body(), query.get("filename", "plan.json"),
+                    leaf_id=query.get("leaf") or None,
+                    clip_index=int(query.get("clip") or 1),
+                    target_name=query.get("name") or "",
+                    pick_index=int(pick) if pick and pick.isdigit() else None,
+                    expected_frames=int(exp_f) if exp_f and exp_f.isdigit() else None,
+                    expected_continue=(exp_c == "1") if exp_c in ("0", "1") else None,
+                    adapt_timing=query.get("adapt") == "1",
+                ))
+            return self.send_json({"error": _t("server.not_found")}, 404)
+
+        def _route_project_branches(self, method, name, rest, query):
+            root = studio.root
+            if rest == ["branches"] and method == "POST":
+                # « + nouvelle branche »: empty, from a plan file (?how=file&filename=…, the file as body), or a
+                # duplicate of a branch, with or without the clips of a twig ({how: copy|clips, source, leaf, upto | keep})
+                if query.get("how") == "file":
+                    out = projects.new_branch(root, name, "file", data=self.body(), filename=query.get("filename", "plan.json"),
+                                              label=query.get("name"), keep_from=query.get("keep_from") or None)
+                else:
                     body = self.json_body() or {}
-                    if body.get("export"):
-                        return self.send_json(studio.engine.vsr_export(name, body["export"], body.get("scale")))
-                    return self.send_json(studio.engine.vsr_take(name, str(body.get("take") or ""), body.get("scale")))
-                if rest == ["vsr"] and method == "DELETE":
-                    trash.delete_upscaled(root, name, query.get("take", ""), query.get("scale"))
-                    return self.send_json(studio.engine.vsr_state(name))
-                # 0.63: ↻ refaire en gardant la suite
-                if rest == ["retake"] and method == "GET":
-                    return self.send_json(studio.engine.retake_info(name, query.get("take", "")))
-                if rest == ["retake"] and method == "POST":
-                    body = self.json_body() or {}
-                    return self.send_json(studio.engine.retake(name, str(body.get("take") or ""), body.get("copy") or "tree",
-                                                               body.get("seed")))
-                # 0.61: the faces of a take refined (FaceRefine)
-                if rest == ["faces"] and method == "GET":
-                    return self.send_json(studio.engine.faces_state(name))
-                if rest == ["faces"] and method == "POST":
-                    body = self.json_body() or {}
-                    return self.send_json(studio.engine.faces_take(name, str(body.get("take") or ""), body.get("faces")))
-                if rest == ["faces"] and method == "DELETE":
-                    trash.delete_faces(root, name, query.get("take", ""))
-                    return self.send_json(studio.engine.faces_state(name))
-                if rest == ["jobs"] and method == "GET":
-                    projects.project_dir(root, name)
-                    return self.send_json(studio.engine.list_jobs(name))
-                if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "preview" and method == "GET":
-                    preview = studio.engine.preview(name, rest[1])
-                    if not preview:
-                        return self.send_json({"error": _t("server.no_preview")}, 404)
-                    data, mime = preview
-                    self.send_response(200)
-                    self.send_header("Content-Type", mime)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Cache-Control", "max-age=60")   # each version has its own address (?s=)
-                    self.end_headers()
-                    self.wfile.write(data)
-                    return None
-                if rest == ["cancel"] and method == "POST":
-                    return self.send_json(studio.engine.cancel(name, (self.json_body() or {}).get("ids") or []))
-                if rest == ["remove-job"] and method == "POST":
-                    return self.send_json(studio.engine.remove(name, (self.json_body() or {}).get("id")))
-                # chantier A, A3: deleting a take (with the takes made after it) and the trash
-                if rest == ["takes", "delete"] and method == "POST":
-                    body = self.json_body() or {}
-                    busy = set()
-                    for j in studio.engine.active(name):
-                        # 0.54.2: a new scene waiting does not hold the take it was timed after (it needs nothing of it)
-                        busy.update(x for x in (j.get("take_id"), (j.get("studio") or {}).get("predecessor") if j.get("parentToken") else None) if x)
-                    out = trash.delete_take(root, name, str(body.get("take") or ""), bool(body.get("confirm")), busy)
-                    if out.get("deleted"):
-                        out["project"] = projects.read_project(root, name)
-                    return self.send_json(out)
-                if rest == ["use-plan"] and method == "POST":
-                    body = self.json_body() or {}
-                    return self.send_json(projects.use_twig_plan(root, name, body.get("branch"), body.get("leaf"),
-                                                                 body.get("name"), pending=studio.engine._pending_takes(name)))
-                if rest == ["trash"] and method == "GET":
-                    return self.send_json(trash.listing(root, name))
-                if rest == ["trash"] and method == "DELETE":
-                    return self.send_json(trash.erase(root, name))
-                if len(rest) == 3 and rest[0] == "trash" and rest[2] == "restore" and method == "POST":
-                    return self.send_json(trash.restore(root, name, rest[1]))
-                if len(rest) == 2 and rest[0] == "trash" and method == "DELETE":
-                    return self.send_json(trash.erase(root, name, rest[1]))
-                if rest == ["essence"] and method == "PUT":
-                    if studio.engine.active(name):
+                    out = projects.new_branch(root, name, body.get("how") or "empty", source=body.get("source"),
+                                              leaf=body.get("leaf"), upto=body.get("upto"), label=body.get("name"), keep=body.get("keep"))
+                out["project"] = projects.read_project(root, name)
+                return self.send_json(out)
+            if len(rest) == 3 and rest[2] == "fill" and method == "POST":
+                body = self.json_body() or {}
+                return self.send_json(studio.engine.fill_twig(name, rest[1], leaf=body.get("leaf") or None,
+                                                              dry_run=bool(body.get("dry_run", True)),
+                                                              assemble=bool(body.get("assemble", True))))
+            if len(rest) == 3 and rest[2] == "insert-clips" and method == "POST":
+                body = self.json_body() or {}
+                meta = projects.read_meta(projects.project_dir(root, name))
+                default = meta["branches"][0]["id"] if meta["branches"] else None
+                if studio.engine.active_in_branch(name, rest[1], default):
+                    raise StudioError(_t("server.generations_of_this_branch_are_waiting"))
+                return self.send_json(projects.insert_branch_clips(root, name, rest[1], int(body.get("at") or 0),
+                                                                   body.get("clips") or []))
+            if len(rest) == 3 and rest[2] == "remove-clips" and method == "POST":
+                body = self.json_body() or {}
+                meta = projects.read_meta(projects.project_dir(root, name))
+                default = meta["branches"][0]["id"] if meta["branches"] else None
+                if studio.engine.active_in_branch(name, rest[1], default):
+                    raise StudioError(_t("server.generations_of_this_branch_are_waiting"))
+                return self.send_json(projects.remove_branch_clips(root, name, rest[1], int(body.get("at") or 0),
+                                                                   int(body.get("count") or 1)))
+            if len(rest) == 2 and method == "PUT":
+                body = self.json_body() or {}
+                if self._stale(name, "branch:" + rest[1] + ":" + ",".join(sorted(body))):
+                    meta = projects.read_meta(projects.project_dir(root, name))
+                    return self.send_json({"branch": projects.find_branch(meta["branches"], rest[1]), "branches": meta["branches"], "stale": True})
+                if any(k in body for k in ("song", "width", "height", "ref_image_size")):
+                    meta = projects.read_meta(projects.project_dir(root, name))
+                    branch = projects.find_branch(meta["branches"], rest[1])
+                    default = meta["branches"][0]["id"]
+                    changed = ("song" in body and (body["song"] or "") != (branch.get("song") or "")) \
+                        or any(k in body and int(body[k]) != int(branch.get(k) or 0) for k in ("width", "height")) \
+                        or ("ref_image_size" in body and body["ref_image_size"] != branch.get("ref_image_size"))
+                    if changed and studio.engine.active_in_branch(name, rest[1], default):
                         raise StudioError(_t("server.generations_of_this_branch_are_waiting"))
-                    return self.send_json(projects.set_essence(root, name, self.json_body() or {}))
-                if rest == ["start-video"] and method == "PUT":
-                    return self.send_json(projects.set_start_video_file(root, name, (self.json_body() or {}).get("file")))
-                if rest == ["resources", "preview"]:
-                    rel = query.get("path", "")
-                    if method == "GET":
-                        return self.send_json(previews.status(root, name, rel))
-                    if method == "POST":
-                        return self.send_json(previews.start(root, name, rel, studio.config))
-                    if method == "DELETE":
-                        return self.send_json(previews.cancel(root, name, rel))
-                if rest == ["resources", "duration"] and method == "GET":  # 0.53.3: the length of a project video
-                    return self.send_json({"seconds": previews.video_duration(root, name, query.get("path", ""), studio.config)})
-                if rest == ["resources", "scenes"] and method == "GET":    # changes of shot in a segment
-                    return self.send_json(previews.scene_cuts(root, name, query.get("path", ""), int(query.get("start") or 0),
-                                                              int(query.get("end") or 0), studio.config))
-                if rest == ["resources", "thumb"]:      # the start video's segment, small (Takes tab)
-                    rel, first, last = query.get("path", ""), int(query.get("start") or 0), int(query.get("end") or 0)
-                    if method == "GET":
-                        return self.send_json(previews.thumb_status(root, name, rel, first, last))
-                    if method == "POST":
-                        return self.send_json(previews.thumb_start(root, name, rel, first, last, studio.config))
-                if rest == ["resources", "compare"]:    # 0.55.1: an edit take's original passage, at its size
-                    args = (query.get("path", ""), int(query.get("start") or 0), int(query.get("end") or 0),
-                            int(query.get("w") or 0), int(query.get("h") or 0))
-                    if method == "GET":
-                        return self.send_json(previews.compare_status(root, name, *args))
-                    if method == "POST":
-                        return self.send_json(previews.compare_start(root, name, *args, studio.config))
-                if rest == ["resources", "usage"] and method == "GET":
-                    return self.send_json(resources.usage(root, name, query.get("path", ""), studio.engine.files_waiting(name)))
-                if rest == ["resources", "usages"] and method == "GET":     # every file: used, by takes only, unused
-                    return self.send_json(resources.usages(root, name, studio.engine.files_waiting(name)))
-                if rest == ["resources", "delete-unused"] and method == "POST":
-                    body = self.json_body() or {}
-                    out = resources.delete_unused(root, name, list(body.get("paths") or []), studio.engine.files_waiting(name),
-                                                  comfy_dir=studio.config.get("comfy_dir"))
-                    studio.engine.uploaded = {}         # sent again if they are ever imported back
-                    return self.send_json(out)
-                if rest == ["resources"] and method == "DELETE":
-                    out = resources.delete(root, name, query.get("path", ""), confirm=query.get("confirm") == "1",
-                                           comfy_dir=studio.config.get("comfy_dir"), busy=studio.engine.files_waiting(name))
-                    if out.get("sha"):        # sent again if it is ever imported back
-                        studio.engine.uploaded = {k: v for k, v in studio.engine.uploaded.items() if v != out["sha"]}
-                    return self.send_json(out)
-                if rest == ["resources"]:
-                    if method == "GET":
-                        return self.send_json(projects.list_resources(root, name))
-                    if method == "POST":
-                        length = int(self.headers.get("Content-Length") or 0)
-                        if length > MAX_RESOURCE:
-                            raise StudioError(_t("server.file_too_big"))
-                        return self.send_json(projects.add_resource_stream(root, name, query.get("kind", ""), query.get("filename", ""),
-                                                                           self.rfile, length))
+                return self.send_json(projects.update_branch(root, name, rest[1], body))
+            if len(rest) == 2 and method == "DELETE":
+                meta = projects.read_meta(projects.project_dir(root, name))
+                projects.find_branch(meta["branches"], rest[1])
+                if studio.engine.active_in_branch(name, rest[1], meta["branches"][0]["id"]):
+                    raise StudioError(_t("server.generations_or_an_assembly_of_this"))
+                return self.send_json(projects.delete_branch(root, name, rest[1], query.get("confirm") == "1"))
+            return self.send_json({"error": _t("server.not_found")}, 404)
+
+        def _route_project_infos(self, name, query):
+            root = studio.root
+            rel = query.get("file", "")
+            if not rel.startswith("exports/") or not rel.endswith(".infos.md"):
+                raise StudioError(_t("server.invalid_info_sheet"))
+            pdir = projects.project_dir(root, name)
+            file = projects.safe_join(pdir, rel)
+            if not file.is_file():
+                return self.send_json({"error": _t("server.info_sheet_not_found")}, 404)
+            base = f"/files/{name}/"
+            json_rel = rel[:-3] + ".json"
+            color = None
+            try:            # the colour of the video's branch, as in the Prises tab
+                info = json.loads(projects.safe_join(pdir, json_rel).read_text(encoding="utf-8"))
+                bid = (info.get("branch") or info.get("branche") or {}).get("id")      # "branche": before 0.25
+                color = next((b.get("color") for b in projects.read_meta(pdir)["branches"] if b["id"] == bid), None)
+            except (OSError, ValueError, StudioError):
+                pass
+            body = mdpage.page(file.read_text(encoding="utf-8"), file.name[:-9],
+                               source_url=base + rel + "?t=1",
+                               json_url=base + json_rel + "?t=1" if projects.safe_join(pdir, json_rel).is_file() else None,
+                               color=color)
+            return self.send_html(body)
+
+        def _route_project_takes_and_jobs(self, method, name, rest, query):
+            root = studio.root
+            if rest == ["takes"] and method == "GET":
+                projects.project_dir(root, name)
+                return self.send_json(self.takes_listing(name))
+            if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "plan" and method == "GET":
+                return self.send_json(studio.engine.job_plan(name, rest[1]))
+            if len(rest) == 4 and rest[0] == "takes" and rest[3] == "plan" and method == "GET" and rest[1].isdigit():
+                return self.send_json(takeplan.take_plan(root, name, int(rest[1]), rest[2]))
+            if rest == ["selection"] and method == "PUT":
+                path = projects.project_dir(root, name)
+                body = self.json_body() or {}
+                if self._stale(name, "selection"):
+                    return self.send_json(dict(self.takes_listing(name), stale=True))
+                takes.save_selection(path, None, body.get("selection") or {}, fits=plans.fits_map(path),
+                                     pending=studio.engine._pending_takes(name))
+                return self.send_json(self.takes_listing(name))
+            if rest == ["generate"] and method == "POST":
+                body = self.json_body() or {}
+                job = studio.engine.generate(
+                    name, body.get("clip"), after=body.get("after"), plan_from=body.get("plan_from"), entry=body.get("entry"),
+                    seed=body.get("seed"), branch=body.get("branch"), loras=body.get("loras"),
+                    upscale_settings=body.get("upscale_settings"), edit_instruction=body.get("edit_instruction"),
+                    line=bool(body.get("line")))
+                # 0.59: a next clip the master plan has not: it becomes its next clip (the generation is queued anyway)
+                if body.get("add_to_master") and not body.get("line") and isinstance(body.get("entry"), dict):
+                    try:
+                        master = projects.add_master_clip(studio.root, name, job.get("branch"), int(body.get("clip")), body["entry"])
+                    except StudioError as exc:
+                        log.warning("next clip not added to the master plan", project=name, error=str(exc))
+                        master, job = None, dict(job, master_error=str(exc))
+                    if master:
+                        job = dict(job, master_added=True, master_plan=master)
+                return self.send_json(job)
+            if rest == ["assemble"] and method == "POST":
+                body = self.json_body() or {}
+                if body.get("job"):
+                    return self.send_json(studio.engine.assemble(name, None, None, job_id=body["job"]))
+                if not body.get("clip") or not body.get("take"):
+                    raise StudioError(_t("server.assembly_give_the_last_take_of"))
+                return self.send_json(studio.engine.assemble(name, body["clip"], body["take"]))
+            # 0.55: RelayVSR, a take or an assembled video made ×2 / ×4
+            if rest == ["vsr"] and method == "GET":
+                return self.send_json(studio.engine.vsr_state(name))
+            if rest == ["vsr"] and method == "POST":
+                body = self.json_body() or {}
+                if body.get("export"):
+                    return self.send_json(studio.engine.vsr_export(name, body["export"], body.get("scale")))
+                return self.send_json(studio.engine.vsr_take(name, str(body.get("take") or ""), body.get("scale")))
+            if rest == ["vsr"] and method == "DELETE":
+                trash.delete_upscaled(root, name, query.get("take", ""), query.get("scale"))
+                return self.send_json(studio.engine.vsr_state(name))
+            # 0.63: ↻ refaire en gardant la suite
+            if rest == ["retake"] and method == "GET":
+                return self.send_json(studio.engine.retake_info(name, query.get("take", "")))
+            if rest == ["retake"] and method == "POST":
+                body = self.json_body() or {}
+                return self.send_json(studio.engine.retake(name, str(body.get("take") or ""), body.get("copy") or "tree",
+                                                           body.get("seed")))
+            # 0.61: the faces of a take refined (FaceRefine)
+            if rest == ["faces"] and method == "GET":
+                return self.send_json(studio.engine.faces_state(name))
+            if rest == ["faces"] and method == "POST":
+                body = self.json_body() or {}
+                return self.send_json(studio.engine.faces_take(name, str(body.get("take") or ""), body.get("faces")))
+            if rest == ["faces"] and method == "DELETE":
+                trash.delete_faces(root, name, query.get("take", ""))
+                return self.send_json(studio.engine.faces_state(name))
+            if rest == ["jobs"] and method == "GET":
+                projects.project_dir(root, name)
+                return self.send_json(studio.engine.list_jobs(name))
+            if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "preview" and method == "GET":
+                preview = studio.engine.preview(name, rest[1])
+                if not preview:
+                    return self.send_json({"error": _t("server.no_preview")}, 404)
+                return self.send_bytes(preview[0], preview[1], "max-age=60")   # each version has its own address (?s=)
+            if rest == ["cancel"] and method == "POST":
+                return self.send_json(studio.engine.cancel(name, (self.json_body() or {}).get("ids") or []))
+            if rest == ["remove-job"] and method == "POST":
+                return self.send_json(studio.engine.remove(name, (self.json_body() or {}).get("id")))
+            # chantier A, A3: deleting a take (with the takes made after it) and the trash
+            if rest == ["takes", "delete"] and method == "POST":
+                body = self.json_body() or {}
+                busy = set()
+                for j in studio.engine.active(name):
+                    # 0.54.2: a new scene waiting does not hold the take it was timed after (it needs nothing of it)
+                    busy.update(x for x in (j.get("take_id"), (j.get("studio") or {}).get("predecessor") if j.get("parentToken") else None) if x)
+                out = trash.delete_take(root, name, str(body.get("take") or ""), bool(body.get("confirm")), busy)
+                if out.get("deleted"):
+                    out["project"] = projects.read_project(root, name)
+                return self.send_json(out)
+            if rest == ["trash"] and method == "GET":
+                return self.send_json(trash.listing(root, name))
+            if rest == ["trash"] and method == "DELETE":
+                return self.send_json(trash.erase(root, name))
+            if len(rest) == 3 and rest[0] == "trash" and rest[2] == "restore" and method == "POST":
+                return self.send_json(trash.restore(root, name, rest[1]))
+            if len(rest) == 2 and rest[0] == "trash" and method == "DELETE":
+                return self.send_json(trash.erase(root, name, rest[1]))
+            return self.send_json({"error": _t("server.not_found")}, 404)
+
+        def _route_project_resources(self, method, name, rest, query):
+            root = studio.root
+            if rest == ["resources", "preview"]:
+                rel = query.get("path", "")
+                if method == "GET":
+                    return self.send_json(previews.status(root, name, rel))
+                if method == "POST":
+                    return self.send_json(previews.start(root, name, rel, studio.config))
+                if method == "DELETE":
+                    return self.send_json(previews.cancel(root, name, rel))
+            if rest == ["resources", "duration"] and method == "GET":  # 0.53.3: the length of a project video
+                return self.send_json({"seconds": previews.video_duration(root, name, query.get("path", ""), studio.config)})
+            if rest == ["resources", "filmstrip"] and method == "GET":  # 0.67: continuous thumbnail strip for edit_video
+                opt_f = lambda k: float(query[k]) if query.get(k) not in (None, "") else None  # noqa: E731
+                return self.send_json(previews.filmstrip(
+                    root, name, query.get("path", ""), studio.config,
+                    int(query.get("count") or 80), start=opt_f("start"), end=opt_f("end"),
+                ))
+            if rest == ["resources", "scenes"] and method == "GET":    # changes of shot in a segment
+                return self.send_json(previews.scene_cuts(root, name, query.get("path", ""), int(query.get("start") or 0),
+                                                          int(query.get("end") or 0), studio.config))
+            if rest == ["resources", "detect-scenes"] and method == "GET":  # 0.67.3: auto-calibrated macro-scene detection
+                opt_f = lambda k: float(query[k]) if query.get(k) not in (None, "") else None  # noqa: E731
+                opt_i = lambda k: int(query[k]) if query.get(k) not in (None, "") else None  # noqa: E731
+                return self.send_json(previews.detect_scenes(
+                    root, name, query.get("path", ""), studio.config,
+                    min_scene=opt_f("min_scene"), max_scenes=opt_i("max_scenes"),
+                    sensitivity=opt_f("sensitivity") if opt_f("sensitivity") is not None else 0.5,
+                ))
+            if rest == ["resources", "thumb"]:      # the start video's segment, small (Takes tab)
+                rel, first, last = query.get("path", ""), int(query.get("start") or 0), int(query.get("end") or 0)
+                if method == "GET":
+                    return self.send_json(previews.thumb_status(root, name, rel, first, last))
+                if method == "POST":
+                    return self.send_json(previews.thumb_start(root, name, rel, first, last, studio.config))
+            if rest == ["resources", "compare"]:    # 0.55.1: an edit take's original passage, at its size
+                args = (query.get("path", ""), int(query.get("start") or 0), int(query.get("end") or 0),
+                        int(query.get("w") or 0), int(query.get("h") or 0))
+                if method == "GET":
+                    return self.send_json(previews.compare_status(root, name, *args))
+                if method == "POST":
+                    return self.send_json(previews.compare_start(root, name, *args, studio.config))
+            if rest == ["resources", "usage"] and method == "GET":
+                return self.send_json(resources.usage(root, name, query.get("path", ""), studio.engine.files_waiting(name)))
+            if rest == ["resources", "usages"] and method == "GET":     # every file: used, by takes only, unused
+                return self.send_json(resources.usages(root, name, studio.engine.files_waiting(name)))
+            if rest == ["resources", "delete-unused"] and method == "POST":
+                body = self.json_body() or {}
+                out = resources.delete_unused(root, name, list(body.get("paths") or []), studio.engine.files_waiting(name),
+                                              comfy_dir=studio.config.get("comfy_dir"))
+                studio.engine.uploaded = {}         # sent again if they are ever imported back
+                return self.send_json(out)
+            if rest == ["resources"] and method == "DELETE":
+                out = resources.delete(root, name, query.get("path", ""), confirm=query.get("confirm") == "1",
+                                       comfy_dir=studio.config.get("comfy_dir"), busy=studio.engine.files_waiting(name))
+                if out.get("sha"):        # sent again if it is ever imported back
+                    studio.engine.uploaded = {k: v for k, v in studio.engine.uploaded.items() if v != out["sha"]}
+                return self.send_json(out)
+            if rest == ["resources"]:
+                if method == "GET":
+                    return self.send_json(projects.list_resources(root, name))
+                if method == "POST":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > MAX_RESOURCE:
+                        raise StudioError(_t("server.file_too_big"))
+                    return self.send_json(projects.add_resource_stream(root, name, query.get("kind", ""), query.get("filename", ""),
+                                                                       self.rfile, length))
             return self.send_json({"error": _t("server.not_found")}, 404)
 
     return Handler

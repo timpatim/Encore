@@ -1,7 +1,7 @@
 """v0.31: resources — big files imported piece by piece (progress window, cancel leaves nothing), deletion refused
 while the project uses a file, after a warning when only a checkpoint or takes need it, directly otherwise."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8242"; M = "http://127.0.0.1:8771"
 OK = []
@@ -16,7 +16,7 @@ def call(base, path, body=None, method=None, raw=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
 
-root = "/tmp/h3s_v31"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v31"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8242", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v31_srv.log", "w"))
 time.sleep(1.5)
@@ -29,7 +29,7 @@ for f in (fixture("fillette.png"), fixture("rue.png")):
 LONG = "a_very_long_file_name_for_a_song_that_never_fits_in_its_box_at_all.wav"
 call(S, f"{P}/resources?kind=songs&filename={LONG}", raw=open(fixture("v20_song.wav"), "rb").read(), method="POST")
 call(S, f"{P}/resources?kind=images&filename=another_picture_with_a_name_much_too_long_for_the_grid.png", raw=open(fixture("rue.png"), "rb").read() + b"x", method="POST")
-big = "/tmp/v31_big.mp4"
+big = tmp("v31_big.mp4")
 with open(big, "wb") as handle:
     handle.write(open(fixture("v30_intro.mp4"), "rb").read())
     handle.write(os.urandom(40 * 1024 * 1024))
@@ -62,8 +62,8 @@ try:
     # 0.42: no checkpoints any more; no take was made with it: deleted at once
     done = call(S, f"{P}/resources?path=refs/videos/big.mp4", method="DELETE")
     check("a file nothing uses any more: deleted at once", done.get("deleted") == "refs/videos/big.mp4" and not os.path.exists(f"{VID}/big.mp4"), done)
-    shutil.copy(fixture("v30_intro.mp4"), "/tmp/v31_small.mp4")
-    call(S, f"{P}/resources?kind=videos&filename=small.mp4", raw=open("/tmp/v31_small.mp4", "rb").read(), method="POST")
+    shutil.copy(fixture("v30_intro.mp4"), tmp("v31_small.mp4"))
+    call(S, f"{P}/resources?kind=videos&filename=small.mp4", raw=open(tmp("v31_small.mp4"), "rb").read(), method="POST")
     free = call(S, f"{P}/resources?path=refs/videos/small.mp4", method="DELETE")
     check("an unused file: deleted at once", free.get("deleted") and not os.path.exists(f"{VID}/small.mp4"), free)
     check("a path outside the resources is refused", "error" in call(S, f"{P}/resources?path=plan.json", method="DELETE"))

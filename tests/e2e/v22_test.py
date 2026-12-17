@@ -1,11 +1,11 @@
 import asyncio, json, os, shutil, subprocess, sys, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8235"; M = "http://127.0.0.1:8771"
-root = "/tmp/h3s_v22"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
-shutil.copytree("/tmp/h3s_v20/projets", root + "/projets"); shutil.copytree("/tmp/h3s_v20b/projets/rue", root + "/projets/rue")
+root = tmp("h3s_v22"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+shutil.copytree(tmp("h3s_v20/projets"), root + "/projets"); shutil.copytree(tmp("h3s_v20b/projets/rue"), root + "/projets/rue")
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "theme": "light"}, open(cfg, "w"))
-srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8235", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("/tmp/v22_srv.log", "w"))
+srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8235", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open(tmp("v22_srv.log"), "w"))
 time.sleep(1.5)
 async def close(page):
     for _ in range(3):

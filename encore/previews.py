@@ -162,6 +162,105 @@ def compare_start(root, name, rel, start_frame, end_frame, width, height, config
     return _start(path, file, out, out, config, cut, scale, 18)
 
 
+# ---- 0.67: continuous filmstrip sprite sheet of a source video (DaVinci-style strip in the Plan tab)
+FILMSTRIP_HEIGHT = 112
+
+
+def _jpeg_size(path: Path):
+    """Read (width, height) from a JPEG SOF header without external dependencies."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    i = 2
+    n = len(data)
+    while i + 4 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > n:
+            break
+        seg_len = (data[i] << 8) | data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if i + 7 <= n:
+                h = (data[i + 3] << 8) | data[i + 4]
+                w = (data[i + 5] << 8) | data[i + 6]
+                return w, h
+            break
+        i += seg_len
+    return None
+
+
+def filmstrip_rel(rel, cols: int, rows: int, start_ms: int = 0, end_ms: int = 0):
+    suffix = f"_{int(start_ms)}_{int(end_ms)}" if end_ms > start_ms else ""
+    return f"{PREVIEW_DIR}/filmstrips/{rel}_{int(cols)}x{int(rows)}_{FILMSTRIP_HEIGHT}_v2{suffix}.jpg"
+
+
+def filmstrip(root, name, rel, config, count: int = 80, start=None, end=None):
+    """Build (once, cached by mtime) a crisp 2D JPEG sprite sheet of `rel` covering [start, end] (default [0, duration])
+    at exact uniform timestamps t_k = start + k * ((end - start) / count)."""
+    path, file = _video(root, name, rel)
+    dur = duration_of(file, config)
+    if not dur or dur <= 0:
+        return {"path": None, "duration": 0, "start": 0, "end": 0, "step": 0, "count": 0, "cols": 0, "rows": 0, "thumb_w": 0, "thumb_h": 0}
+    s0 = max(0.0, min(dur, float(start))) if start is not None else 0.0
+    s1 = max(s0, min(dur, float(end))) if end is not None else float(dur)
+    span = s1 - s0
+    if span < 0.25:
+        s0, s1, span = 0.0, float(dur), float(dur)
+    ranged = s0 > 0.001 or s1 < dur - 0.001
+    want = max(8, min(100, int(count or 80)))
+    want = min(want, max(8, int(round(span * 12))))
+    cols = min(10, want)
+    rows = max(1, math.ceil(want / cols))
+    total = cols * rows
+    out_rel = filmstrip_rel(rel, cols, rows, int(round(s0 * 1000)) if ranged else 0, int(round(s1 * 1000)) if ranged else 0)
+    target = projects.safe_join(path, out_rel)
+    if not (target.is_file() and target.stat().st_mtime >= file.stat().st_mtime):
+        ffmpeg = find_ffmpeg(config)
+        if not ffmpeg:
+            raise StudioError(_t("previews.no_ffmpeg"), code="no_ffmpeg")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name[:-4] + ".part.jpg")
+        # Exact uniform grid: frame k sits at t_k = s0 + k * (span / total), padded at the tail so tile always fills
+        fps_expr = f"{total / span:.6f}"
+        seek = ["-ss", f"{s0:.4f}", "-t", f"{span + 0.1:.4f}"] if ranged else []
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", *seek, "-i", str(file), "-an",
+               "-vf", f"fps=fps={fps_expr}:start_time=0:round=down,tpad=stop_mode=clone:stop_duration=1,"
+                      f"scale=-2:{FILMSTRIP_HEIGHT}:flags=lanczos,tile={cols}x{rows}",
+               "-frames:v", "1", "-q:v", "3", str(part)]
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120, **_no_window())
+            if out.returncode != 0 or not part.is_file():
+                raise RuntimeError((out.stderr or "").strip()[-300:] or f"ffmpeg {out.returncode}")
+            os.replace(part, target)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise StudioError(_t("previews.failed", error=str(exc)[:300])) from exc
+    size = _jpeg_size(target)
+    thumb_w = (size[0] // cols) if size else int(round(FILMSTRIP_HEIGHT * 16 / 9))
+    thumb_h = (size[1] // rows) if size else FILMSTRIP_HEIGHT
+    return {
+        "path": out_rel, "duration": round(float(dur), 4),
+        "start": round(s0, 4), "end": round(s1, 4), "step": round(span / total, 6),
+        "count": total, "cols": cols, "rows": rows,
+        "thumb_w": thumb_w, "thumb_h": thumb_h,
+    }
+
+
 # ---- changes of shot in a segment (edited video: one new scene per shot)
 SCENE_THRESHOLD = 0.35
 
@@ -187,6 +286,154 @@ def scene_cuts(root, name, rel, start_frame, end_frame, config):
     return {"cuts": cuts}
 
 
+# ---- 0.67.3: auto-calibrated scene detection (macro-scenes, not individual shot/reverse-shot cuts)
+_scenes_cache = {}
+
+
+def auto_scene_params(duration: float):
+    """Calibrate (min_scene_sec, max_scenes, sample_fps) automatically from video duration."""
+    dur = max(1.0, float(duration))
+    min_scene = max(6.0, min(240.0, round(dur / 12.0, 1)))
+    max_scenes = max(2, min(14, int(round((dur / 12.0) ** 0.55)) + 1))
+    sample_fps = max(0.25, min(2.0, 240.0 / dur))
+    return {"min_scene": min_scene, "max_scenes": max_scenes, "sample_fps": round(sample_fps, 4)}
+
+
+def _find_scenes_from_frames(raw: bytes, sample_fps: float, duration: float,
+                             min_scene: float, max_scenes: int, sensitivity: float = 0.5):
+    """Detect macro-scenes from 32x18 RGB24 sampled frames using windowed 64-bin color histogram novelty + dark fades."""
+    frame_bytes = 32 * 18 * 3
+    n = len(raw) // frame_bytes
+    if n < 6 or duration < min_scene * 1.4:
+        return [{"start": 0.0, "end": round(duration, 3), "duration": round(duration, 3),
+                 "mid": round(duration / 2.0, 3), "score": 0.0}]
+
+    pixels = 32 * 18
+    inv_p = 1.0 / pixels
+    hists = []
+    lumas = []
+    for idx in range(n):
+        base = idx * frame_bytes
+        chunk = raw[base:base + frame_bytes]
+        hist = [0.0] * 64
+        luma_sum = 0
+        for p in range(0, frame_bytes, 3):
+            r, g, b = chunk[p], chunk[p + 1], chunk[p + 2]
+            hist[((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6)] += inv_p
+            luma_sum += (3 * r + 6 * g + b)
+        hists.append(hist)
+        lumas.append(luma_sum * inv_p * 0.1)
+
+    w = max(2, min(8, int(round(min_scene * sample_fps * 0.3))))
+    if 2 * w >= n:
+        w = max(1, (n - 1) // 2)
+
+    scores = [0.0] * n
+    for i in range(w, n - w):
+        h_before = [0.0] * 64
+        h_after = [0.0] * 64
+        lb = la = 0.0
+        for k in range(i - w, i):
+            hk = hists[k]
+            lb += lumas[k]
+            for b in range(64):
+                h_before[b] += hk[b]
+        for k in range(i, i + w):
+            hk = hists[k]
+            la += lumas[k]
+            for b in range(64):
+                h_after[b] += hk[b]
+        inv_w = 1.0 / w
+        hist_diff = 0.5 * sum(abs(h_before[b] - h_after[b]) * inv_w for b in range(64))
+        luma_diff = abs((la - lb) * inv_w) / 255.0
+        dark_bonus = 0.25 if lumas[i] < 14.0 and max(lb * inv_w, la * inv_w) > 25.0 else 0.0
+        scores[i] = hist_diff + 0.35 * luma_diff + dark_bonus
+
+    sens = max(0.05, min(0.95, float(sensitivity)))
+    interior = scores[w:n - w]
+    mean = sum(interior) / max(1, len(interior))
+    var = sum((x - mean) ** 2 for x in interior) / max(1, len(interior))
+    std = math.sqrt(var)
+    min_abs = 0.42 - 0.30 * sens
+    thresh = max(min_abs, mean + (1.25 - 1.0 * sens) * std)
+
+    edge_pad = min_scene * 0.55
+    peaks = []
+    for i in range(w, n - w):
+        s = scores[i]
+        if s >= thresh and s >= scores[i - 1] and s >= scores[i + 1]:
+            t = i / sample_fps
+            if edge_pad <= t <= duration - edge_pad:
+                peaks.append((s, t))
+    peaks.sort(key=lambda x: -x[0])
+
+    chosen = []
+    for s, t in peaks:
+        if len(chosen) >= max(1, int(max_scenes)) - 1:
+            break
+        if all(abs(t - prev_t) >= min_scene for prev_t, _ in chosen):
+            chosen.append((t, s))
+    chosen.sort(key=lambda x: x[0])
+
+    bounds = [(0.0, 0.0)] + chosen + [(duration, 0.0)]
+    scenes = []
+    for k in range(len(bounds) - 1):
+        a, _ = bounds[k]
+        b, sc = bounds[k + 1]
+        if b - a >= 2.5:
+            scenes.append({
+                "start": round(a, 3),
+                "end": round(b, 3),
+                "duration": round(b - a, 3),
+                "mid": round((a + b) / 2.0, 3),
+                "score": round(sc, 3),
+            })
+    return scenes or [{"start": 0.0, "end": round(duration, 3), "duration": round(duration, 3),
+                       "mid": round(duration / 2.0, 3), "score": 0.0}]
+
+
+def detect_scenes(root, name, rel, config, min_scene=None, max_scenes=None, sensitivity: float = 0.5):
+    """Detect macro-scenes across the whole video, auto-calibrating defaults from duration. Cached by file mtime."""
+    _path, file = _video(root, name, rel)
+    dur = duration_of(file, config)
+    if not dur or dur <= 0:
+        return {"duration": 0, "scenes": [], "params": auto_scene_params(1.0)}
+    auto = auto_scene_params(dur)
+    ms = float(min_scene) if min_scene is not None and float(min_scene) > 0 else auto["min_scene"]
+    mx = int(max_scenes) if max_scenes is not None and int(max_scenes) > 0 else auto["max_scenes"]
+    sens = max(0.05, min(0.95, float(sensitivity if sensitivity is not None else 0.5)))
+    sample_fps = auto["sample_fps"]
+
+    # Cache the raw sampled RGB frames per (file, mtime, sample_fps) so re-tuning sensitivity/max_scenes is instant!
+    fkey = (str(file), file.stat().st_mtime_ns, sample_fps)
+    raw = _scenes_cache.get(fkey)
+    if raw is None:
+        ffmpeg = find_ffmpeg(config)
+        if not ffmpeg:
+            raise StudioError(_t("previews.no_ffmpeg"), code="no_ffmpeg")
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", str(file), "-an",
+               "-vf", f"fps={sample_fps:.4f},scale=32:18:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        try:
+            out = subprocess.run(cmd, capture_output=True, timeout=300, **_no_window())
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise StudioError(_t("previews.scenes_failed", error=str(exc)[:300])) from exc
+        if out.returncode != 0:
+            err = (out.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+            raise StudioError(_t("previews.scenes_failed", error=err or f"ffmpeg {out.returncode}"))
+        raw = out.stdout
+        if len(_scenes_cache) > 12:
+            _scenes_cache.clear()
+        _scenes_cache[fkey] = raw
+
+    scenes = _find_scenes_from_frames(raw, sample_fps, dur, ms, mx, sens)
+    return {
+        "duration": round(float(dur), 4),
+        "scenes": scenes,
+        "params": {"min_scene": ms, "max_scenes": mx, "sensitivity": sens,
+                   "auto_min_scene": auto["min_scene"], "auto_max_scenes": auto["max_scenes"]},
+    }
+
+
 def cancel(root, name, rel):
     path = projects.project_dir(root, name)
     with _lock:
@@ -208,11 +455,12 @@ def remove(path: Path, rel):
     except (OSError, StudioError):
         pass
     try:
-        thumbs = projects.safe_join(path, f"{PREVIEW_DIR}/thumbs/{rel}").parent
-        prefix = Path(rel).name + "_"
-        for item in thumbs.iterdir() if thumbs.is_dir() else ():
-            if item.name.startswith(prefix) and item.name.endswith(".mp4"):
-                item.unlink()
+        for folder, ext in (("thumbs", ".mp4"), ("filmstrips", ".jpg")):
+            thumbs = projects.safe_join(path, f"{PREVIEW_DIR}/{folder}/{rel}").parent
+            prefix = Path(rel).name + "_"
+            for item in thumbs.iterdir() if thumbs.is_dir() else ():
+                if item.name.startswith(prefix) and item.name.endswith(ext):
+                    item.unlink()
     except (OSError, StudioError):
         pass
 

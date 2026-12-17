@@ -21,7 +21,7 @@ const H3 = (() => {
     const EDIT_MIN_FRAMES = 48, EDIT_MAX_FRAMES = 360;    // a reference video lasts 2 to 15 s
     const PLAN_VERSION = 8;      // 0.64: 'frames' is the visible length
     const CLIP_KEYS = new Set(["name", "frames", "continue", "anchors", "subjects", "summary", "description", "soundscape", "music",
-        "prompt_override", "defs", "seed", "lyrics", "dialogue", "notes"]);
+        "prompt_override", "defs", "seed", "lyrics", "dialogue", "notes", "edit", "edit_start"]);
     const FILE_KINDS = ["image", "voice", "video"];
     const SUBJECT_KINDS = ["person", "place", "object", "outfit", "style", "action", "pose"];
     const KEEPS = ["identical", "partial", "attribute", "loose"], VOICE_KEEPS = ["exact", "partial", "timbre", "loose"];
@@ -150,26 +150,105 @@ const H3 = (() => {
     // The edited video segment as core.normalize gives it, or null.
     function editVideo(plan) {
         const ev = plan && plan.edit_video;
-        if (!ev || typeof ev !== "object" || !isNumber(ev.end)) return null;
+        if (!ev || typeof ev !== "object") return null;
         const start = ev.start ?? 0;
-        if (!isNumber(start) || start < 0 || ev.end <= start) return null;
-        const startFrame = pyRound(start * FPS), frames = pyRound(ev.end * FPS) - startFrame;
-        return { ref: ev.ref, start_frame: startFrame, end_frame: startFrame + frames, frames, sound: ev.sound || "original",
+        if (!isNumber(start) || start < 0) return null;
+        const startFrame = pyRound(start * FPS);
+        let endFrame = null, frames = null;
+        if (ev.end !== undefined && ev.end !== null) {
+            if (!isNumber(ev.end) || ev.end <= start) return null;
+            endFrame = pyRound(ev.end * FPS);
+            frames = endFrame - startFrame;
+        }
+        return { ref: ev.ref, start_frame: startFrame, end_frame: endFrame, frames, sound: ev.sound || "original",
             instruction: typeof ev.instruction === "string" ? ev.instruction : null };
     }
     const instructionOf = (plan) => (plan && plan.edit_video && typeof plan.edit_video.instruction === "string" ? plan.edit_video.instruction : null);
-    // core.edit_clip_count: the clips ending before the end of the segment edit it; the next ones continue the video
-    function editClipCount(plan) {
+    // 0.67 (core.edit_slices): per-clip edited slice info aligned with plan.clips (entry or null)
+    function editSlices(plan) {
         const ev = editVideo(plan);
-        if (!ev) return 0;
-        return timeline(plan).filter((r) => r.end <= ev.frames).length;
+        const clips = (plan && plan.clips) || [];
+        if (!ev) return clips.map(() => null);
+        const rows = timeline(plan);
+        let cursor = ev.start_frame;
+        const endFrame = ev.end_frame;
+        let perClipMode = endFrame === null;
+        let prevVisEnd = null;
+        let prevWasEdited = false;
+        const out = [];
+        for (let i = 0; i < clips.length; i++) {
+            const clip = clips[i], row = rows[i];
+            if (!row) { out.push(null); prevWasEdited = false; continue; }
+            const shown = row.end - row.visible;
+            const ctx = row.context;
+            const gen = row.frames;
+            const editFlag = clip.edit;
+            const rawStart = clip.edit_start;
+            const hasStart = isNumber(rawStart) && rawStart >= 0;
+            if (editFlag === false) {
+                out.push(null);
+                prevWasEdited = false;
+                continue;
+            }
+            if (hasStart) {
+                perClipMode = true;
+                const visStart = pyRound(rawStart * FPS);
+                const visEnd = visStart + shown;
+                const genStart = visStart - ctx;
+                const jump = prevVisEnd !== null && (!prevWasEdited || visStart !== prevVisEnd);
+                out.push({ index: row.index, vis_start: visStart, vis_end: visEnd, gen_start: genStart,
+                    frames: gen, shown, context: ctx, explicit: true, jump });
+                cursor = visEnd;
+                prevVisEnd = visEnd;
+                prevWasEdited = true;
+                continue;
+            }
+            if (editFlag === true) perClipMode = true;
+            if (!perClipMode && endFrame !== null && cursor + shown > endFrame) {
+                out.push(null);
+                prevWasEdited = false;
+                continue;
+            }
+            const visStart = cursor;
+            const visEnd = visStart + shown;
+            const genStart = visStart - ctx;
+            out.push({ index: row.index, vis_start: visStart, vis_end: visEnd, gen_start: genStart,
+                frames: gen, shown, context: ctx, explicit: false, jump: false });
+            cursor = visEnd;
+            prevVisEnd = visEnd;
+            prevWasEdited = true;
+        }
+        return out;
+    }
+    // core.edit_clip_count: how many clips edit the video
+    function editClipCount(plan) {
+        return editSlices(plan).filter(Boolean).length;
     }
     // (first frame in the file, frames) of the source that clip `index` edits, or null (core.edit_slice)
     function editSlice(plan, index) {
-        const ev = editVideo(plan);
-        if (!ev) return null;
-        const row = timeline(plan)[index - 1];
-        return row && row.end <= ev.frames ? [ev.start_frame + row.raw_start, row.frames] : null;
+        const slices = editSlices(plan);
+        const sl = slices[index - 1];
+        return sl ? [sl.gen_start, sl.frames] : null;
+    }
+    // 0.67 (core.edit_intervals): group edited clips into logical intervals on the source video
+    function editIntervals(plan) {
+        const slices = editSlices(plan);
+        const intervals = [];
+        let cur = null, prevEdited = false;
+        for (const sl of slices) {
+            if (!sl) { prevEdited = false; continue; }
+            const startNew = !cur || !prevEdited || sl.explicit || sl.vis_start !== cur.end_frame;
+            if (startNew) {
+                cur = { start_frame: sl.vis_start, end_frame: sl.vis_end, clips: [sl.index], slices: [sl], explicit: sl.explicit };
+                intervals.push(cur);
+            } else {
+                cur.end_frame = sl.vis_end;
+                cur.clips.push(sl.index);
+                cur.slices.push(sl);
+            }
+            prevEdited = true;
+        }
+        return intervals;
     }
     // Clips that cover an edited segment of `segFrames` frames: a new scene at each cut of the video (cuts: frames from
     // the start of the segment), a shot longer than a clip split in parts that continue each other. 0.64: visible
@@ -326,10 +405,27 @@ const H3 = (() => {
             for (const k of ["first", "last"]) if (a[k] != null && !image(a[k])) err(_t("check.anchor_not_image", { which: _t("check.anchor_" + k) }), n);
             const continues = !!clip.continue && (n > 1 || !!plan.start_video);
             if (a.first && continues) err(_t("check.anchor_first_on_continue"), n);
-            const secs = isRun(clip.frames) ? clip.frames / FPS : null;
+            const secs = isInt(clip.frames) && clip.frames > 0 ? clip.frames / FPS : null;
             for (const k of a.keyframes || []) {
                 if (!k || !image(k.file)) err(_t("check.anchor_not_image", { which: _t("check.anchor_keyframe") }), n);
                 else if (!isNumber(k.at) || k.at <= 0 || (secs !== null && k.at >= secs)) err(_t("check.keyframe_inside", { v0: secs === null ? "?" : secs.toFixed(3) }), n);
+            }
+            if (typeof clip.description === "string") {
+                const pieces = clip.description.split(/\[Shot \d+\]/);
+                if (pieces.length > 2) {
+                    let prevT = 0;
+                    for (let si = 2; si < pieces.length; si++) {
+                        const m = /^\s*[Aa]t\s+(\d+):(\d+(?:\.\d+)?)/.exec(pieces[si]);
+                        if (!m) continue;
+                        const t = Number(m[1]) * 60 + Number(m[2]);
+                        if (t <= 0 || (secs !== null && t >= secs)) {
+                            warn(_t("check.shot_time_outside", { shot: si, at: t.toFixed(2), max: secs === null ? "?" : secs.toFixed(2) }), n);
+                        } else if (t <= prevT) {
+                            warn(_t("check.shot_time_order", { shot: si, at: t.toFixed(2), prev: prevT.toFixed(2) }), n);
+                        }
+                        if (t > prevT) prevT = t;
+                    }
+                }
             }
         }
         const sub = { files, subjects };
@@ -411,16 +507,18 @@ const H3 = (() => {
                 if (!isVideo(ev.ref)) err(_t("check.edit_video_ref_not_declared", { ref: String(ev.ref) }));
                 const start = ev.start ?? 0;
                 if (!isNumber(start) || start < 0) err(_t("check.edit_video_start_must_be"));
-                else if (!isNumber(ev.end) || ev.end <= start) err(_t("check.edit_video_end_must_be"));
+                else if (ev.end !== undefined && ev.end !== null && (!isNumber(ev.end) || ev.end <= start)) err(_t("check.edit_video_end_must_be"));
                 else {
                     if (ev.instruction !== undefined && ev.instruction !== null) {
                         if (typeof ev.instruction !== "string") err(_t("check.edit_instruction_must_be_text"));
                         else for (const n of mentions(ev.instruction)) if (!(n in subjectsMap)) err(_t("check.edit_instruction_unknown_subject", { name: n }));
                     }
                     if (!EDIT_SOUND_CHOICES.includes(ev.sound ?? "original")) err(_t("check.edit_video_sound_choices", { v0: JSON.stringify(ev.sound) }));
-                    const frames = editVideo(plan).frames;
-                    if (frames < EDIT_MIN_FRAMES) err(_t("check.edit_video_too_short", { v0: (frames / FPS).toFixed(2) }));
-                    else editFrames = frames;
+                    if (ev.end !== undefined && ev.end !== null) {
+                        const frames = editVideo(plan).frames;
+                        if (frames < EDIT_MIN_FRAMES) err(_t("check.edit_video_too_short", { v0: (frames / FPS).toFixed(2) }));
+                        else editFrames = frames;
+                    }
                 }
             }
         }
@@ -488,22 +586,36 @@ const H3 = (() => {
                 if (rate > MAX_WORDS_PER_SECOND) warn(_t("check.words_in_s_of_new_picture", { words, v1: speaking.toFixed(1), v2: rate.toFixed(1) }), n);
             }
             if ("seed" in clip && clip.seed !== null && (!isInt(clip.seed) || clip.seed < 0)) err(_t("check.seed_must_be_a_positive_integer"), n);
+            if ("edit" in clip && clip.edit !== null && clip.edit !== undefined && typeof clip.edit !== "boolean") err(_t("check.edit_must_be_bool"), n);
+            if ("edit_start" in clip && clip.edit_start !== null && clip.edit_start !== undefined && (!isNumber(clip.edit_start) || clip.edit_start < 0)) err(_t("check.edit_start_must_be"), n);
         });
 
-        if (framesOk && editFrames && !out.some((m) => m.level === "error")) {
+        if (framesOk && ev && !out.some((m) => m.level === "error")) {
             const rows = timeline(plan);
-            const edited = editClipCount(plan);
-            if (!edited) err(_t("check.edit_no_clip_inside", { v0: (editFrames / FPS).toFixed(3) }));
+            const slices = editSlices(plan);
+            const hasPerClip = clips.some((c) => "edit" in c || "edit_start" in c) || editFrames === null;
+            const edited = slices.filter(Boolean).length;
+            if (!edited && !hasPerClip && editFrames) err(_t("check.edit_no_clip_inside", { v0: (editFrames / FPS).toFixed(3) }));
+            let prevEnd = null, prevIdx = null;
             rows.forEach((row, k) => {
-                if (row.index <= edited) {
+                const sl = slices[k];
+                if (sl) {
                     if (row.frames < EDIT_MIN_FRAMES || row.frames > EDIT_MAX_FRAMES) err(_t("check.edit_clip_length", { frames: row.frames }), row.index);
-                } else if (TEXT_KEYS.some((key) => /<Video \d+>/.test(plan.clips[k][key] || ""))) err(_t("check.edit_video_tag_after_segment"), row.index);
+                    if (sl.gen_start < 0) err(_t("check.edit_continue_too_early", { v0: (sl.vis_start / FPS).toFixed(2), v1: (row.context / FPS).toFixed(2) }), row.index);
+                    if (prevEnd !== null && sl.vis_start < prevEnd) err(_t("check.edit_overlap", { v0: (sl.vis_start / FPS).toFixed(2), prev: prevIdx, v1: (prevEnd / FPS).toFixed(2) }), row.index);
+                    prevEnd = sl.vis_end;
+                    prevIdx = row.index;
+                } else if (TEXT_KEYS.some((key) => /<Video \d+>/.test(plan.clips[k][key] || ""))) {
+                    err(_t("check.edit_video_tag_after_segment"), row.index);
+                }
             });
-            if (edited && edited < rows.length) {
-                const row = rows[edited];
-                if (editFrames - row.visible >= 17) warn(_t("check.edit_clip_past_segment", { n: row.index, v0: ((row.end - editFrames) / FPS).toFixed(2), v1: (row.visible / FPS).toFixed(2) }));
-            } else if (edited && editFrames - rows[rows.length - 1].end >= FPS) {
-                warn(_t("check.edit_rest_not_edited", { v0: (rows[rows.length - 1].end / FPS).toFixed(2), v1: (editFrames / FPS).toFixed(2) }));
+            if (!hasPerClip && editFrames) {
+                if (edited && edited < rows.length) {
+                    const row = rows[edited];
+                    if (editFrames - row.visible >= 17) warn(_t("check.edit_clip_past_segment", { n: row.index, v0: ((row.end - editFrames) / FPS).toFixed(2), v1: (row.visible / FPS).toFixed(2) }));
+                } else if (edited && editFrames - rows[rows.length - 1].end >= FPS) {
+                    warn(_t("check.edit_rest_not_edited", { v0: (rows[rows.length - 1].end / FPS).toFixed(2), v1: (editFrames / FPS).toFixed(2) }));
+                }
             }
         }
         if (framesOk && !out.some((m) => m.level === "error")) {
@@ -535,7 +647,7 @@ const H3 = (() => {
         FPS, MAX_CLIPS, SOFT_MAX_FRAMES, DEFAULT_CONTEXT, DEFAULT_FEATHER, SECTIONS, NAME_RE, MODES,
         CONTINUE_SENTENCE, FREE_CONTINUE_SUFFIX,
         isRun, largestRun, isVisible, nearestVisible, snapVisible, snapContext, isAvBoundary, avContextValues, mode, timeline, framesLegal, validate,
-        PLAN_VERSION, startVideo, startRow, fitSegment, finalStart, songOffset, pyRound, editVideo, editSlice, editCuts, EDIT_MAX_FRAMES, editClipCount,
+        PLAN_VERSION, startVideo, startRow, fitSegment, finalStart, songOffset, pyRound, editVideo, editSlices, editSlice, editIntervals, editCuts, EDIT_MIN_FRAMES, EDIT_MAX_FRAMES, editClipCount,
         contextOf, squash, mentions, mentionRe, definitions, clipSubjects, clipFiles, speakersOf, instructionOf,
         FILE_KINDS, SUBJECT_KINDS, KEEPS, VOICE_KEEPS, VOICE_USES, TEXT_KEYS, SUBJECT_NAME_RE, MAX_REFS, MAX_VOICES, MAX_REF_FILES,
         takeBranch, usablePrefix,

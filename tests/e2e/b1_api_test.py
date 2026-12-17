@@ -1,7 +1,7 @@
 """Chantier B, lot B1 (API): plan v7 (files, subjects, anchors), the prompt composed by the server and the one written
 by hand, what reaches ComfyUI, the files a plan uses (resources), ▶▶ while a generation of the branch runs."""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture, restart_mock  # noqa: E402
 S = "http://127.0.0.1:8243"; M = "http://127.0.0.1:8771"
 OK = []
 
@@ -23,7 +23,7 @@ def check(label, cond, detail=""):
 
 
 restart_mock()
-root = "/tmp/h3s_b1api"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_b1api"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "fr"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8243", "--no-browser", "--config", cfg], cwd=ENCORE,
@@ -78,7 +78,7 @@ try:
     cap = call(M, "/test/cap", {})
     check("clip 1 made", bool(t1), job_of(j1).get("error"))
     check("ComfyUI gets the composed prompt", (cap["r2v"]["prompt"] or "") == c1["prompt"], (cap["r2v"]["prompt"] or "")[:300])
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     # 0.50: one LoadImage per picture of the clip, wired in the order of <Picture i>
     images = [k for k, n in wf.items() if n["class_type"] == "LoadImage"]
     r2v = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]

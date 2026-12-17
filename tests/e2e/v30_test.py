@@ -3,7 +3,7 @@ same for every branch), clip 1 continuing the segment (context read from the fil
 assembly with or without the segment, and the interface (plan settings without « null », timeline, start video
 column of the Takes tab, resources)."""
 import asyncio, copy, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 sys.path.insert(0, ENCORE)
 from encore import plan_core, takes as takes_mod, projects  # noqa: E402
 from playwright.async_api import async_playwright
@@ -38,7 +38,7 @@ def last_export():
     folder = f"{root}/projets/rue/exports"
     return max((os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".mp4")), key=os.path.getmtime)
 
-root = "/tmp/h3s_v30"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v30"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8241", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v30_srv.log", "w"))
 time.sleep(1.5)
@@ -79,7 +79,7 @@ try:
     gen({"clip": 1, "branch": "b1", "random": True})
     jobs = call(S, P + "/jobs")["jobs"]
     check("clip 1 continuing the video: generated", jobs and jobs[-1]["status"] == "done", [(j["status"], j.get("error")) for j in jobs])
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     # 0.50: the end of the start video, cut by Encore, read by VHS and given to MultiRef's video context
     vnode = [n for n in wf.values() if n["class_type"] == "VHS_LoadVideo"]
     ctx = [n for n in wf.values() if n["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"]
@@ -97,7 +97,7 @@ try:
     call(S, P + "/branches/b1", {"upscale": {"model": "minimax_h3_latent_upscaler_3d_fp16.safetensors"}}, "PUT")
     up = dict(call(S, P)["branches"][0]["upscale"], enabled=True)
     gen({"clip": 1, "branch": "b1", "upscale_settings": up})
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     from encore.workflows import latent_frames
     check("upscale, clip 1 continuing the video: the context goes back into pass 2",
           "71" in wf and wf["70"]["inputs"]["amount"] == latent_frames(39) and wf["72"]["inputs"]["video_latent"] == ["71", 0],
@@ -132,8 +132,8 @@ try:
           frames_of(mp4) == end2 - first and abs(seconds_of_sound(mp4) - (end2 - first) / 24) < 0.1, (frames_of(mp4), seconds_of_sound(mp4), first))
 
     # 0.42: with takes, the start video and its segment are fixed (another branch is made to change them)
-    shutil.copy(fixture("v30_intro.mp4"), "/tmp/intro_b.mp4"); open("/tmp/intro_b.mp4", "ab").write(b"\0" * 64)
-    other = call(S, f"{P}/resources?kind=videos&filename=intro_b.mp4", raw=open("/tmp/intro_b.mp4", "rb").read(), method="POST")
+    shutil.copy(fixture("v30_intro.mp4"), tmp("intro_b.mp4")); open(tmp("intro_b.mp4"), "ab").write(b"\0" * 64)
+    other = call(S, f"{P}/resources?kind=videos&filename=intro_b.mp4", raw=open(tmp("intro_b.mp4"), "rb").read(), method="POST")
     out = call(S, P + "/start-video", {"file": other["path"]}, "PUT")
     check("another start video refused once there are takes", "error" in out and call(S, P)["start_video_file"] == "refs/videos/intro.mp4", out)
     plan["start_video"]["end"] = 7.0

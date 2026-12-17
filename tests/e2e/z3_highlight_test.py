@@ -5,7 +5,7 @@ The clip's fields (and H3's prompt) stay textareas; a layer behind each draws th
 the list says its clips (« 2, 5, 7–9 »), a click goes to the clip, hovering lights them in the list; the same in its
 window. The plan window of a take colours its texts too."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8280"; M = "http://127.0.0.1:8771"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out"); os.makedirs(OUT, exist_ok=True)
@@ -21,7 +21,7 @@ def call(base, path, body=None, method=None, raw=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code}
 
-root = "/tmp/h3s_z3"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z3"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8280", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z3_srv.log", "w"))
 time.sleep(1.5)

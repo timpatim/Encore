@@ -2,7 +2,7 @@
 upscale settings of a take (the branch's, changed in the folded form of the ▾ dialog), no upscale at the column level,
 version banner, no « null » written in the dialogs."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 import re
 VERSION = re.search(r'STUDIO_VERSION = "([^"]+)"', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "encore", "projects.py")).read()).group(1)
@@ -22,13 +22,13 @@ def run_mock():
     try: call(M, "/test/run", {})
     except Exception: pass
 def prompt():
-    return json.load(open("/tmp/mock_last_prompt.json"))
+    return json.load(open(tmp("mock_last_prompt.json")))
 def upscale_nodes(wf):
     """(start width, upscale model) of the workflow sent to ComfyUI, or None without upscale."""
     if not any(int(k) >= 60 for k in wf): return None
     models = [n["inputs"].get("model_name") for n in wf.values() if "model_name" in n.get("inputs", {})]
     return wf["61"]["inputs"]["width"], models[0] if models else None
-root = "/tmp/h3s_v28"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v28"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8238", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v28_srv.log", "w"))
 time.sleep(1.5)

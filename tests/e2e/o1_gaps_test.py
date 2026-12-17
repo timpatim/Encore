@@ -4,7 +4,7 @@ plan; « assembler » on a clip after a gap assembles its portion (5–6), the l
 the gap and leaves it free; folding goes on past the gap; ▶▶ fills the gap and assembles the whole twig. In a normal
 branch and in a duplicated one."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8259"; M = "http://127.0.0.1:8771"
 OK = []
@@ -37,7 +37,7 @@ def duration(rel):
                           f"{root}/projets/rue/{rel}"], capture_output=True, text=True).stdout.strip()
     return float(out or 0)
 
-root = "/tmp/h3s_o1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_o1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8259", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("o1_srv.log", "w"))
 time.sleep(1.5)

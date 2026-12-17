@@ -1,14 +1,14 @@
 import json, os, shutil, subprocess, sys, time, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, restart_mock  # noqa: E402
 S = "http://127.0.0.1:8236"; M = "http://127.0.0.1:8771"
 def call(base, path, body=None, method=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + path, data=data, method=method or ("POST" if data is not None else "GET"), headers={"Content-Type": "application/json", "X-Encore": "1"})
     with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read() or b"null")
-root = "/tmp/h3s_v23"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
-shutil.copytree("/tmp/h3s_v20/projets", root + "/projets")
+root = tmp("h3s_v23"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+shutil.copytree(tmp("h3s_v20/projets"), root + "/projets")
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True}, open(cfg, "w"))
-srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8236", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("/tmp/v23_srv.log", "w"))
+srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8236", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open(tmp("v23_srv.log"), "w"))
 time.sleep(1.5)
 try:
     call(M, "/test/foreign", {"run": True}); call(M, "/test/foreign", {})

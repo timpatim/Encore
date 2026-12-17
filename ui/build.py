@@ -19,9 +19,11 @@ from encore import theme  # noqa: E402
 # placeholder in editor_shell.html -> script (the "module.exports" line only serves the node tests)
 SCRIPTS = [
     ("/*__I18N__*/", "plan_i18n.js"), ("/*__PLAN_CORE__*/", "plan_core.js"), ("/*__DIALOG__*/", "plan_dialog.js"),
-    ("/*__PICK__*/", "plan_pick.js"), ("/*__SECTIONS__*/", "plan_sections.js"), ("/*__PLAN_UI__*/", "plan_ui.js"),
+    ("/*__PICK__*/", "plan_pick.js"), ("/*__SECTIONS__*/", "plan_sections.js"),
+    ("/*__FILMSTRIP__*/", "plan_filmstrip.js"), ("/*__PLAN_UI__*/", "plan_ui.js"),
     ("/*__TAKES_UI__*/", "plan_takes_ui.js"), ("/*__LAUNCH__*/", "plan_launch.js"), ("/*__STUDIO__*/", "plan_studio.js"),
-    ("/*__BRANCH__*/", "plan_branch.js"), ("/*__RETOUCH__*/", "plan_retouch.js"), ("/*__TRASH__*/", "plan_trash.js"),
+    ("/*__BRANCH__*/", "plan_branch.js"), ("/*__MERGE__*/", "plan_merge.js"), ("/*__RETOUCH__*/", "plan_retouch.js"),
+    ("/*__TRASH__*/", "plan_trash.js"),
 ]
 
 

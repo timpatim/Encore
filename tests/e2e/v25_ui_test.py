@@ -1,14 +1,16 @@
 """v0.25 UI: buttons of an invalidated take, ▶▶ label while generating, Encore opened from the local network."""
 import asyncio, json, subprocess, sys, time, urllib.request, os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, restart_mock, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, ENCORE)
+from encore import mobile  # noqa: E402
 from playwright.async_api import async_playwright
 OK = []
 def check(name, cond, info=""):
     OK.append(bool(cond)); print(("PASS " if cond else "FAIL ") + name, "" if cond else info)
-cfg = "/tmp/h3s_v25/config.json"
-IP = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()[0]
+cfg = tmp("h3s_v25/config.json")
+IP = (mobile.lan_addresses() or ["127.0.0.1"])[0]
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8237", "--host", "0.0.0.0", "--no-browser", "--config", cfg],
-                       cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("/tmp/v25_ui_srv.log", "w"))
+                       cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open(tmp("v25_ui_srv.log"), "w"))
 time.sleep(1.5)
 async def main():
     async with async_playwright() as p:

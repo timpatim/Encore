@@ -324,7 +324,7 @@ def execute(pid, prompt):
             outputs[combine] = {"gifs": [{"filename": os.path.basename(dst), "subfolder": os.path.dirname(prefix), "type": "output", "format": "video/h264-mp4"}]}
         HISTORY[pid] = {"status": {"status_str": "success", "completed": True, "messages": []}, "outputs": outputs}
         try:
-            with open("/tmp/mock_last_prompt.json", "w") as fh: json.dump(prompt, fh, indent=1)
+            with open(os.path.join(tempfile.gettempdir(), "mock_last_prompt.json"), "w") as fh: json.dump(prompt, fh, indent=1)
         except Exception: pass
         ws_send({"type": "execution_success", "data": {"prompt_id": pid}})
     except NodeError as e:

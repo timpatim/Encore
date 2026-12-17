@@ -3,7 +3,7 @@ over and per error (not for the generations cancelled with it), each with the st
 nothing sent when they are off; the settings on the home screen; and the branch card that stays at the top."""
 import asyncio, json, os, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen, restart_mock  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8255"; M = "http://127.0.0.1:8771"; P = "/api/projects/rue"; N = 8256
 OK = []
@@ -61,7 +61,7 @@ def wait_sent(n, timeout=10):
     end = time.time() + timeout
     while time.time() < end and len(SENT) < n: time.sleep(0.2)
 restart_mock()
-root = "/tmp/h3s_g2"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_g2"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8255", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL,
                        stderr=open(os.path.join(ENCORE, "tests", "e2e", "out", "g2_srv.log"), "w"))
@@ -144,6 +144,13 @@ try:
             check("« Send a test » from the screen", len(SENT) == 1 and "sent" in (await page.inner_text(".ntfy-state")).lower(), (SENT, await page.inner_text(".ntfy-state")))
             await page.click(".ntfy-topic + button"); await page.wait_for_timeout(200)
             check("🎲 draws a topic hard to guess", (await page.input_value(".ntfy-topic")).startswith("encore-") and await page.input_value(".ntfy-topic") != "encore-test")
+            # 0.67.4: unchecking ntfy saves immediately without clicking Save
+            await page.uncheck(".ntfy-on"); await page.wait_for_timeout(300)
+            check("unchecking ntfy persists immediately to /api/config", call(S, "/api/config").get("ntfy_enabled") is False)
+            await page.reload(); await page.wait_for_timeout(900)
+            if not await page.locator(".ntfy-box").count():
+                await page.click("text=☰ Projects"); await page.wait_for_timeout(700)
+            check("after reopening Projects screen, ntfy stays unchecked", not await page.is_checked(".ntfy-on"))
             # ---------------- the branch card stays at the top while its band is in view
             await page.evaluate("localStorage.setItem('h3studio.project','rue')"); await page.reload(); await page.wait_for_timeout(1500)
             await takes_screen(page); await page.wait_for_timeout(1500)

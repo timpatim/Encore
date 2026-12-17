@@ -2,7 +2,7 @@
 clicked, typed or changed meanwhile; seen after 0.3 s (dimmed, a spinner, the button clicked marked), « the server is
 working… N s » after 2 s; all unblocked at the answer."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8281"; M = "http://127.0.0.1:8771"
 OK = []
@@ -14,7 +14,7 @@ def call(path, body=None, method=None, raw=None):
                                  headers={"Content-Type": "application/json", "X-Encore": "1"})
     with urllib.request.urlopen(req, timeout=60) as r: return json.loads(r.read() or b"null")
 
-root = "/tmp/h3s_z4"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_z4"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8281", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("z4_srv.log", "w"))
 time.sleep(1.5)

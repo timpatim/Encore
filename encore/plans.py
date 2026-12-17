@@ -74,10 +74,7 @@ def load(path: Path):
 
 
 def save(path: Path, data):
-    file = path / FILE
-    tmp = file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, file)
+    takes.write_json_atomic(path / FILE, data, indent=1)
 
 
 def head(plan):
@@ -331,6 +328,36 @@ def timed(plan):
     return plan.get("mode") == "music_video" or isinstance(plan.get("edit_video"), dict)
 
 
+def locked_timing_clips(plan, frozen):
+    """0.69: 1-based indices of non-launched clips before frozen['clips'] whose length/link must stay fixed so
+    later launched clips keep their moment. In edit_video mode, a clip before an explicitly anchored (edit_start)
+    launched clip stays free to resize/move."""
+    if not frozen or not timed(plan):
+        return set()
+    k = int(frozen.get("clips") or 0)
+    launched = set(frozen.get("launched") or range(1, k + 1))
+    if (plan or {}).get("mode") == "music_video":
+        return {i for i in range(1, k) if i not in launched}
+    clips = (plan or {}).get("clips") or []
+    lock = set()
+    for i in range(1, min(k, len(clips))):
+        if i in launched:
+            continue
+        for j in sorted(launched):
+            if j <= i or j > len(clips):
+                continue
+            cj = clips[j - 1] or {}
+            if cj.get("edit") is False:
+                continue
+            anchored = any(isinstance((clips[m - 1] or {}).get("edit_start"), (int, float))
+                           and not isinstance((clips[m - 1] or {}).get("edit_start"), bool)
+                           for m in range(i + 1, j + 1))
+            if not anchored:
+                lock.add(i)
+                break
+    return lock
+
+
 def freeze(path: Path, branch_id, index=None, subjects=(), known=None, pending=None):
     """0.53.8: nothing to write: what a generation freezes is read from the generations themselves (frozen_of:
     the clips launched on the master line, the subjects the takes and the generations waiting used). The record
@@ -377,9 +404,11 @@ def master_frozen_problems(path: Path, branch_id, new_plan):
     if len(new_clips) < k or any(_copy(new_clips[i - 1]) != _copy(old_clips[i - 1]) for i in launched):
         problems.append(_t("plans.frozen_clips_launched", clips=", ".join(map(str, launched)) or str(k)))
     elif timed(old):
-        # 0.53.6: before the last clip launched, the free clips keep their length and their link (moments)
-        moved = [i for i in range(1, k) if i not in launched
-                 and any((new_clips[i - 1] or {}).get(f) != (old_clips[i - 1] or {}).get(f) for f in ("frames", "continue"))]
+        # 0.53.6 / 0.69: only free clips whose timing would shift a later launched clip keep their length/link
+        locked_t = locked_timing_clips(old, item)
+        moved = [i for i in sorted(locked_t)
+                 if any((new_clips[i - 1] or {}).get(f) != (old_clips[i - 1] or {}).get(f)
+                        for f in ("frames", "continue", "edit", "edit_start"))]
         if moved:
             problems.append(_t("plans.frozen_lengths", clips=", ".join(map(str, moved)), k=k))
     old_subjects, new_subjects = old.get("subjects") or {}, new_plan.get("subjects") or {}

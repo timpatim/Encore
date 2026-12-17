@@ -3,7 +3,7 @@ inside the video (when the video is chosen, when the plan is saved, in the page 
 on the shots » never cuts past its end, and a clip whose piece goes past the end is refused before ComfyUI."""
 import asyncio, json, os, shutil, subprocess, sys, time, types, urllib.request, urllib.error
 from pathlib import Path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen  # noqa: E402
 from playwright.async_api import async_playwright
 sys.path.insert(0, ENCORE); from encore import engine, previews  # noqa: E402
 from encore.projects import StudioError  # noqa: E402
@@ -20,7 +20,7 @@ def call(base, path, body=None, method=None, raw=None):
     except urllib.error.HTTPError as e:
         return {"HTTP": e.code, **json.loads(e.read() or b"{}")}
 
-SRC = "/tmp/k1_source.mp4"     # 5 s: two shots of 2.5 s
+SRC = tmp("k1_source.mp4")     # 5 s: two shots of 2.5 s
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=2.5", "-f", "lavfi", "-i",
                 "testsrc2=size=640x360:rate=24:duration=2.5", "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
                 "-c:v", "libx264", "-preset", "veryfast", SRC], check=True)
@@ -43,7 +43,7 @@ except StudioError:
     ok = False
 check("…one that ends on its last frame is not", ok)
 
-root = "/tmp/h3s_k1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_k1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8252", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("k1_srv.log", "w"))
 time.sleep(1.5)

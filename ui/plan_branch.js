@@ -160,7 +160,9 @@
         } }, _t("branch.create"));
         draw();
         const title = dup ? _t("branch.duplicate_title", { name: (branches.find((b) => b.id === source) || {}).name || "?" }) : _t("branch.new_branch");
-        const dlg = K().modal(title, h("div", {}, body, h("div", { class: "tk-inline", style: "justify-content:flex-end;margin-top:12px" }, go)));
+        const mergeBtn = dup && source && window.H3Merge
+            ? h("button", { onclick: () => { dlg.close(); window.H3Merge.open(source); } }, _t("takes.merge_branch")) : null;
+        const dlg = K().modal(title, h("div", {}, body, h("div", { class: "tk-inline", style: "justify-content:flex-end;margin-top:12px;gap:8px" }, mergeBtn, go)));
     }
 
     // ------------------------------------------------------------------ « Réglages de la branche »
@@ -193,7 +195,8 @@
             parts.push(h("h3", {}, _t("branch.video")), planSummary(id, state, why));
             parts.push(h("h3", {}, _t("branch.generation")), generationRows(id, br));
             parts.push(h("div", { class: "hint br-foot" }, _t("branch.other_values"), " ",
-                h("button", { class: "small", onclick: () => { if (dlg) dlg.close(); create({ how: "copy", source: id, duplicate: true }); } }, _t("branch.duplicate"))));
+                h("button", { class: "small", onclick: () => { if (dlg) dlg.close(); create({ how: "copy", source: id, duplicate: true }); } }, _t("branch.duplicate")), " ",
+                window.H3Merge ? h("button", { class: "small", onclick: () => { if (dlg) dlg.close(); window.H3Merge.open(id); } }, _t("takes.merge_branch")) : null));
             K().fill(body, parts);
         };
         draw();
@@ -288,6 +291,7 @@
             const locked = !!data.project_has_takes, why = _t("branch.project_frozen_why");
             const set = async (changes) => {
                 try {
+                    if (S().name) await K().flushSaves(`settings:${S().name}`);
                     const pr = await K().put(`${K().base()}/essence`, changes);
                     S().resources = pr.resources || S().resources;
                     K().applyProject(pr);

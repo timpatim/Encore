@@ -3,7 +3,7 @@ length on the timeline, the sound of each take where it shows, the original soun
 without its preview is not assembled."""
 import json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
 import numpy as np
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 sys.path.insert(0, ENCORE); from encore import plan_core  # noqa: E402
 S = "http://127.0.0.1:8250"; M = "http://127.0.0.1:8771"
 OK = []
@@ -43,13 +43,13 @@ def tone(path, at):
     spec = np.abs(np.fft.rfft(x * np.hanning(len(x))))
     return round(float(np.argmax(spec) * 48000 / len(x)) / 50) * 50
 
-SRC = "/tmp/v40_source.mp4"     # 3 shots (9 s, 12 s, 7 s) with a 300 Hz sound
+SRC = tmp("v40_source.mp4")     # 3 shots (9 s, 12 s, 7 s) with a 300 Hz sound
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=9", "-f", "lavfi", "-i",
                 "smptebars=size=640x360:rate=24:duration=12", "-f", "lavfi", "-i", "mandelbrot=size=640x360:rate=24", "-f", "lavfi", "-i",
                 "sine=frequency=300:duration=28", "-filter_complex", "[2:v]trim=duration=7,setpts=PTS-STARTPTS[m];[0:v][1:v][m]concat=n=3:v=1:a=0[v]",
                 "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-shortest", SRC], check=True)
 
-root = "/tmp/h3s_v40"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v40"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8250", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v40_srv.log", "w"))
 time.sleep(1.5)

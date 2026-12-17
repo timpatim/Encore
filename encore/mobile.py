@@ -9,6 +9,7 @@ import json
 import re
 import socket
 import threading
+import urllib.parse
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,7 +29,9 @@ STRINGS = ("title", "running", "waiting", "finished", "nothing_running", "nothin
            # 0.62.6: ⓘ Infos
            "info", "info_loading", "info_take", "info_seed", "info_size", "info_length", "info_made", "info_took", "info_prompt",
            "info_copy", "info_copied", "info_refs", "info_generation", "info_model", "info_loras", "info_steps", "info_upscale",
-           "info_vsr", "info_faces", "info_face_row", "info_no_prompt", "info_mode_free", "info_mode_music", "info_none")
+           "info_vsr", "info_faces", "info_face_row", "info_no_prompt", "info_mode_free", "info_mode_music", "info_none",
+           # 0.68: cancel a running or waiting generation from the phone
+           "cancel", "cancel_confirm", "cancel_keep", "cancel_yes", "cancel_error")
 JOB_KEYS = ("id", "project", "kind", "clip", "clips", "first", "branch_name", "branch_color", "status", "progress", "step",
             "eta", "start_in", "preview", "previewMime", "frames", "vsr", "vsr_of", "faces", "seed", "parentToken", "dispatched", "suspended",
             "comfy_ahead", "lot_label")
@@ -77,9 +80,28 @@ def queue_view(engine):
 def make_handler(studio, base):
     class Mobile(base):
         def _refused(self, method):
-            return None if method == "GET" else "method"
+            if method == "GET":
+                return None
+            if method != "POST":
+                return "method"
+            host = (self.headers.get("Host") or "").strip().lower()
+            origin = self.headers.get("Origin")
+            if origin and origin != "null" and urllib.parse.urlparse(origin).netloc.lower() != host:
+                return "origin"
+            if self.headers.get("X-Encore") != "1":
+                return "header"
+            return None
 
         def route(self, method, parts, query):
+            if method == "POST":
+                if parts == ["api", "queue", "cancel"]:
+                    body = self.json_body() or {}
+                    raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else ([body["id"]] if body.get("id") else [])
+                    ids = [str(x) for x in raw_ids if isinstance(x, str) and x]
+                    if ids:
+                        studio.engine.queue_cancel(ids)
+                    return self.send_json(queue_view(studio.engine))
+                return self.send_json({"error": _t("mobile.read_only")}, 405)
             if method != "GET":
                 return self.send_json({"error": _t("mobile.read_only")}, 405)
             if not parts or parts == ["index.html"]:
@@ -102,14 +124,7 @@ def make_handler(studio, base):
                 preview = studio.engine.preview(parts[1], parts[2])
                 if not preview:
                     return self.send_json({"error": _t("server.no_preview")}, 404)
-                data, mime = preview
-                self.send_response(200)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
-                return None
+                return self.send_bytes(preview[0], preview[1])
             if parts[:1] == ["files"] and len(parts) >= 3:
                 rel = "/".join(parts[2:])
                 if not any(r.fullmatch(rel) for r in FILES):

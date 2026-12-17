@@ -4,7 +4,7 @@ enlarges (a take of the project open: its viewer; a video: the video window). Th
 local network, read only (the page, the queue, the preview, the videos of finished generations; nothing else, no
 change), started and stopped by the setting."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8262"; M = "http://127.0.0.1:8771"; MOB = "http://127.0.0.1:8273"
 OK = []
@@ -33,7 +33,7 @@ def run():
         jobs = call(S, P + "/jobs")["jobs"]
         if jobs and all(j["status"] in ("done", "error", "cancelled") for j in jobs): break
 
-root = "/tmp/h3s_w1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_w1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en",
            "mobile_page": True, "mobile_port": 8273}, open(cfg, "w"))
@@ -184,6 +184,23 @@ try:
             await ph.tap("#vclose"); await ph.wait_for_timeout(800)
             await ph.go_back(); await ph.wait_for_timeout(800)
             check("…« Close » leaves no step behind (« back » then leaves the page)", ph.url != MOB + "/", ph.url)
+            # 0.68: cancel a waiting generation directly from the phone page (with confirmation; no X-Encore header refused)
+            st_nohdr, _ = status(MOB + "/api/queue/cancel", "POST", {"Content-Type": "application/json"})
+            check("0.68: mobile cancel without X-Encore header is refused", st_nohdr == 403, st_nohdr)
+            call(S, "/api/queue/pause", {})
+            r5 = call(S, P + "/generate", {"clip": 1, "branch": "b1", "random": True})
+            j5 = (r5.get("job") or {}).get("id") or r5.get("id") or "x"
+            await ph.goto(MOB + "/"); await ph.wait_for_timeout(2500)
+            cbtn = ph.locator(f".job[data-job='{j5}'] .cbtn")
+            check("0.68: waiting job on mobile page has a cancel button", await cbtn.count() == 1)
+            await cbtn.tap(); await ph.wait_for_timeout(300)
+            check("0.68: tapping cancel opens confirmation dialog", await ph.evaluate("document.getElementById('confirmDlg').classList.contains('on')"))
+            await ph.tap("#cyes"); await ph.wait_for_timeout(1200)
+            mq_after = call(MOB, "/api/queue")
+            check("0.68: confirmed cancel removes waiting job and marks it cancelled",
+                  not any(x["id"] == j5 for x in mq_after.get("waiting") or [])
+                  and any(x["id"] == j5 and x.get("status") == "cancelled" for x in mq_after.get("finished") or []), mq_after)
+            call(S, "/api/queue/resume", {})
             # the home screen: the setting, switched off
             await page.evaluate("H3Studio.showHome(); 0"); await page.wait_for_timeout(1500)
             url = await page.evaluate("[...document.querySelectorAll('.mobile-url')].map(a => a.textContent)")

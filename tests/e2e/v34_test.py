@@ -2,7 +2,7 @@
 a clear message when ComfyUI refuses an upload as too big (413), and a playable copy (H.264) of the videos the
 browser cannot play (here an AVI), made with its progress, used by the players, deleted with the video."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8243"; M = "http://127.0.0.1:8771"
 OK = []
@@ -20,7 +20,7 @@ def run_mock():
     try: call(M, "/test/run", {})
     except Exception: pass
 
-root = "/tmp/h3s_v34"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v34"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 def start_server(extra):
     json.dump(dict({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, **extra), open(cfg, "w"))
@@ -28,7 +28,7 @@ def start_server(extra):
                             stdout=subprocess.DEVNULL, stderr=open("v34_srv.log", "a"))
     time.sleep(1.5)
     return proc
-AVI = "/tmp/v34_clip.avi"      # 12 s in MPEG-4 part 2 in an AVI: Chrome plays neither
+AVI = tmp("v34_clip.avi")      # 12 s in MPEG-4 part 2 in an AVI: Chrome plays neither
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24:duration=12", "-f", "lavfi", "-i",
                 "sine=frequency=440:duration=12", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "pcm_s16le", AVI], check=True)
 P = "/api/projects/rue"

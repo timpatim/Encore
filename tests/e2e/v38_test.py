@@ -3,7 +3,7 @@ the Plan tab, the pictures it names added to the clips) and clips after the segm
 (segment end on the timeline, 🎞 on the edited clips, no <Video 1> after the segment, no slice of the video for
 them, the original sound kept only over the edited part)."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 sys.path.insert(0, ENCORE); from encore import plan_core  # noqa: E402
 S = "http://127.0.0.1:8247"; M = "http://127.0.0.1:8771"
@@ -44,13 +44,13 @@ def last_export(root, project):
     folder = f"{root}/projets/{project}/exports"
     return max((os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".mp4")), key=os.path.getmtime)
 
-SRC = "/tmp/v38_source.mp4"     # 3 shots (9 s, 12 s, 7 s) with a sound
+SRC = tmp("v38_source.mp4")     # 3 shots (9 s, 12 s, 7 s) with a sound
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=9", "-f", "lavfi", "-i",
                 "smptebars=size=640x360:rate=24:duration=12", "-f", "lavfi", "-i", "mandelbrot=size=640x360:rate=24", "-f", "lavfi", "-i",
                 "sine=frequency=1000:duration=28", "-filter_complex", "[2:v]trim=duration=7,setpts=PTS-STARTPTS[m];[0:v][1:v][m]concat=n=3:v=1:a=0[v]",
                 "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-shortest", SRC], check=True)
 
-root = "/tmp/h3s_v38"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v38"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8247", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v38_srv.log", "w"))
 time.sleep(1.5)

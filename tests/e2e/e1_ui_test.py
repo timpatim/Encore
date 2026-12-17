@@ -3,7 +3,7 @@
 take of a clip taken over from another branch, the « plan of the following clips » of the launch panel, the queue
 (« see the n jobs », dragging a group by its handle), the minimap from the top, the folded pane's label without blinking."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen, restart_mock, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen, restart_mock, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8250"; M = "http://127.0.0.1:8771"; P = "/api/projects/rue"
 OK = []
@@ -36,7 +36,7 @@ OS_DROP = """async ([sel, url, name, type]) => {
     for (const t of ["dragenter", "dragover", "drop"]) el.dispatchEvent(new DragEvent(t, { bubbles: true, cancelable: true, dataTransfer: dt, clientX: x, clientY: y }));
 }"""
 restart_mock()
-root = "/tmp/h3s_e1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_e1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8250", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("e1_srv.log", "w"))
 time.sleep(1.5)

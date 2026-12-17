@@ -4,7 +4,7 @@ the copies are real takes of their own (new ids, own files), a click on a copy s
 of the other branch chosen), a generation after a copied scene start does not wait for the clips left free, and the
 ⧉ badge lights the original, takes the view to it, and says when the original was deleted."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen, restart_mock  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8275"; M = "http://127.0.0.1:8771"; P = "/api/projects/rue"
 OK = []
@@ -33,7 +33,7 @@ def selection():
     return json.load(open(f"{root}/projets/rue/selection.json"))
 
 restart_mock()
-root = "/tmp/h3s_y1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_y1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 os.makedirs(os.path.join(ENCORE, "tests", "e2e", "out"), exist_ok=True)
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8275", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL,

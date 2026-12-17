@@ -2,7 +2,7 @@
 master plan frozen once the branch has takes (its clips and subjects; clips and subjects can be added), ▶▶ of a
 branch = the master line, ▶▶ of the selection, « New branch with this plan », the masters in the takes listing."""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture, restart_mock  # noqa: E402
 S = "http://127.0.0.1:8244"; M = "http://127.0.0.1:8771"
 OK = []
 
@@ -24,7 +24,7 @@ def check(label, cond, detail=""):
 
 
 restart_mock()
-root = "/tmp/h3s_d1api"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_d1api"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8244", "--no-browser", "--config", cfg], cwd=ENCORE,

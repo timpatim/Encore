@@ -3,7 +3,7 @@ proportions, « cut on the shots » (a new scene per change of shot, long shots 
 other), each clip given its slice of the video as <Video 1> with its sound (voices numbered after it), the source
 slice behind the empty take cards, and the assembly with the original sound."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen, launch_go  # noqa: E402
 from playwright.async_api import async_playwright
 sys.path.insert(0, ENCORE); from encore import plan_core  # noqa: E402
 S = "http://127.0.0.1:8246"; M = "http://127.0.0.1:8771"
@@ -45,13 +45,13 @@ def last_export(root, project):
     folder = f"{root}/projets/{project}/exports"
     return max((os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".mp4")), key=os.path.getmtime)
 
-SRC = "/tmp/v37_source.mp4"
+SRC = tmp("v37_source.mp4")
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=9", "-f", "lavfi", "-i",
                 "smptebars=size=640x360:rate=24:duration=12", "-f", "lavfi", "-i", "mandelbrot=size=640x360:rate=24", "-f", "lavfi", "-i",
                 "sine=frequency=1000:duration=28", "-filter_complex", "[2:v]trim=duration=7,setpts=PTS-STARTPTS[m];[0:v][1:v][m]concat=n=3:v=1:a=0[v]",
                 "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-shortest", SRC], check=True)
 
-root = "/tmp/h3s_v37"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_v37"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8246", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("v37_srv.log", "w"))
 time.sleep(1.5)
@@ -62,7 +62,7 @@ try:
     _plan = call(S, P)["plan"]; _plan["clips"] = _plan["clips"][:1]; call(S, P + "/plan", _plan, "PUT")   # one clip, replaced by the cut
     for f in (fixture("fillette.png"), fixture("rue.png")):
         call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
-    voice = "/tmp/v37_voice.wav"
+    voice = tmp("v37_voice.wav")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=500:duration=4", voice], check=True)
     call(S, f"{P}/resources?kind=voices&filename=voix.wav", raw=open(voice, "rb").read(), method="POST")
     res = call(S, f"{P}/resources?kind=videos&filename=source.mp4", raw=open(SRC, "rb").read(), method="POST")
@@ -146,7 +146,7 @@ try:
     br = call(S, P)["branches"][0]
     check("clip 1: its 209 frames of the video as <Video 1>, at the branch size", r2v["videos"] == [[209, br["height"], br["width"], 3]], r2v["videos"])
     check("…with the video's sound", r2v["video_audios"] == 1)
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     plan_ref = call(S, P)["plan"]["edit_video"]["ref"]
     r2v_in = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
     check("the workflow gives the slice of the video (VHS) as the reference video, with its sound",

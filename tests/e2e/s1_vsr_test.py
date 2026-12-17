@@ -3,7 +3,7 @@ video, kept in upscaled/, shown on its card; an assembled video made ×2: its ta
 then the same assembly at twice the size, listed under the original; models missing in ComfyUI said; an older video
 upscaled from its information file; the trash takes an upscaled version (alone, or with its take) and gives it back."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8264"; M = "http://127.0.0.1:8771"
 OK = []
@@ -32,7 +32,7 @@ def probe(file):
     v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
     return v.get("width"), v.get("height"), float((d.get("format") or {}).get("duration") or 0), any(s.get("codec_type") == "audio" for s in d.get("streams", []))
 
-root = "/tmp/h3s_s1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_s1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8264", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("s1_srv.log", "w"))
 time.sleep(1.5)
@@ -56,7 +56,7 @@ try:
     j = call(S, P + "/vsr", {"take": t[2], "scale": 2})
     check("upscaling take 2: a job of its own", j.get("kind") == "vsr" and j.get("vsr") == 2 and j.get("source_take") == t[2], j)
     run()
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     kinds = {n["class_type"] for n in wf.values()}
     check("…the native RelayVSR nodes, the ×2 pair, 1 step", {"RelayVSRConditioning", "VSRDecode", "KSampler", "UNETLoader"} <= kinds
           and any(n["inputs"].get("unet_name") == "relayvsr_x2_lightx2v_int8_convrot.safetensors" for n in wf.values())

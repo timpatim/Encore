@@ -2,7 +2,7 @@
 master plan's next clip, and the master line gets its empty cell. Only then: a next clip the master plan already has
 is not added again; nothing is added when the panel is closed without launching; the line's own launch is untouched."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8262"; M = "http://127.0.0.1:8771"
 OK = []
@@ -24,7 +24,7 @@ def run():
 def master():
     return call(S, P + "/plan?branch=b1&leaf=").get("plan") or {}
 
-root = "/tmp/h3s_x1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_x1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8262", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("x1_srv.log", "w"))
 time.sleep(1.5)

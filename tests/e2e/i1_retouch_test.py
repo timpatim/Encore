@@ -3,7 +3,7 @@ frame of each clip, one every N s) cut at the branch size into a folder of the p
 pictures given back, placed as anchors by their names after a summary (what is refused and why), then given to H3.
 Also the slice of a duplicated branch with another cut: each cell with its own branch's clip lengths."""
 import asyncio, glob, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error, zipfile
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, plan_screen, takes_screen  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, plan_screen, takes_screen  # noqa: E402
 from playwright.async_api import async_playwright
 from PIL import Image, ImageChops, ImageStat
 sys.path.insert(0, ENCORE); from encore import prepare, takes as takes_mod  # noqa: E402
@@ -38,12 +38,12 @@ def cut(plan, start, end, lens):
     for c in plan["clips"]: c.pop("anchors")
     return plan
 
-SRC = "/tmp/i1_source.mp4"     # 3 shots (9 s, 12 s, 7 s) of moving patterns, with a sound
+SRC = tmp("i1_source.mp4")     # 3 shots (9 s, 12 s, 7 s) of moving patterns, with a sound
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=9", "-f", "lavfi", "-i",
                 "testsrc2=size=640x360:rate=24:duration=12", "-f", "lavfi", "-i", "mandelbrot=size=640x360:rate=24", "-f", "lavfi", "-i",
                 "sine=frequency=1000:duration=28", "-filter_complex", "[2:v]trim=duration=7,setpts=PTS-STARTPTS[m];[0:v][1:v][m]concat=n=3:v=1:a=0[v]",
                 "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-shortest", SRC], check=True)
-root = "/tmp/h3s_i1"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_i1"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8249", "--no-browser", "--config", cfg], cwd=ENCORE, stdout=subprocess.DEVNULL, stderr=open("i1_srv.log", "w"))
 time.sleep(1.5)
@@ -86,7 +86,7 @@ try:
     for n in names:
         piece = prepare.video_piece(ffmpeg, __import__("pathlib").Path(PDIR), __import__("pathlib").Path(PDIR + "/refs/videos/source.mp4"), "x",
                                     want[n], 1, 1024, 576, False)
-        ref = f"/tmp/i1_ref_{n}"
+        ref = tmp(f"i1_ref_{n}")
         subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(piece), "-frames:v", "1", ref], check=True)
         a, b = Image.open(os.path.join(folder, n)).convert("RGB"), Image.open(ref).convert("RGB")
         diffs.append(round(max(ImageStat.Stat(ImageChops.difference(a, b)).mean), 1))
@@ -94,7 +94,7 @@ try:
     bad = call(S, P + "/retouch/export", {"branch": "b1", "plan": plan1, "picks": [{"clip": 2, "kind": "key", "at": 99}]})
     check("…a moment outside the clip is refused", bad.get("HTTP") == 400 or "error" in bad, bad)
     # retouched copies (inverted colours), named as Encore named them, plus files refused
-    drop = "/tmp/i1_drop"; shutil.rmtree(drop, ignore_errors=True); os.makedirs(drop)
+    drop = tmp("i1_drop"); shutil.rmtree(drop, ignore_errors=True); os.makedirs(drop)
     for src, dst in (("clip01_debut.png", "clip01_debut.png"), ("clip01_fin.png", "clip01_fin_v2.png"), ("clip02_04.625s.png", "clip02_04.625s.png"),
                      ("clip03_fin.png", "clip03_debut.png")):
         img = Image.open(os.path.join(folder, src)).convert("RGB"); ImageChops.invert(img).save(os.path.join(drop, dst))
@@ -108,10 +108,16 @@ try:
             page.on("pageerror", lambda e: errs.append(str(e)))
             await page.goto(S + "/"); await page.evaluate("localStorage.setItem('h3studio.project','rue')"); await page.reload(); await page.wait_for_timeout(1500)
             # the slices of the duplicated branch, with its own lengths (b1 open)
-            await takes_screen(page); await page.wait_for_timeout(5000)
-            thumbs = sorted(os.path.basename(f) for f in glob.glob(PDIR + "/**/thumbs/**/*.mp4", recursive=True))
+            await takes_screen(page)
+            want_thumbs = {"source.mp4_216_323.mp4", "source.mp4_323_498.mp4", "source.mp4_498_656.mp4", "source.mp4_0_209.mp4", "source.mp4_209_401.mp4"}
+            thumbs = []
+            for _ in range(40):
+                await page.wait_for_timeout(500)
+                thumbs = sorted(os.path.basename(f) for f in glob.glob(PDIR + "/**/thumbs/**/*.mp4", recursive=True))
+                if want_thumbs <= set(thumbs):
+                    break
             check("0.53: each branch's cells cut its own clips (b2: 216-323, 323-498, 498-656; 0.64: new scenes, no lead-in)",
-                  {"source.mp4_216_323.mp4", "source.mp4_323_498.mp4", "source.mp4_498_656.mp4", "source.mp4_0_209.mp4", "source.mp4_209_401.mp4"} <= set(thumbs), thumbs)
+                  want_thumbs <= set(thumbs), thumbs)
             # the window, from the common instruction entry
             await plan_screen(page)
             await page.locator(".clipitem.instr").click(); await page.wait_for_timeout(500)
@@ -131,7 +137,7 @@ try:
             await dlg.locator(".rt-go").click()
             await page.wait_for_selector(".rt-modal .rt-folder", timeout=30000)
             path = await dlg.locator(".rt-folder").inner_text()
-            check("cut: the folder shown, a zip to download", path.startswith(PDIR + "/retouche/") and len(os.listdir(path)) == 9
+            check("cut: the folder shown, a zip to download", path.startswith(os.path.normpath(os.path.join(PDIR, "retouche")) + os.sep) and len(os.listdir(path)) == 9
                   and await dlg.locator("a.rt-zip").count() == 1, path)
             # the retouched pictures back
             async with page.expect_file_chooser() as fc:

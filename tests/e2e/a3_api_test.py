@@ -2,7 +2,7 @@
 clips before it); a branch is deleted without the takes another branch takes over; everything goes to the trash,
 from which it is restored or erased."""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, fixture, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, fixture, restart_mock  # noqa: E402
 S = "http://127.0.0.1:8246"; M = "http://127.0.0.1:8771"
 
 
@@ -22,7 +22,7 @@ def check(label, cond, detail=""):
 
 
 restart_mock()
-root = "/tmp/h3s_a3api"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_a3api"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"
 json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "fr"}, open(cfg, "w"))
 srv = subprocess.Popen([sys.executable, "-m", "encore", "--port", "8246", "--no-browser", "--config", cfg], cwd=ENCORE,
@@ -136,7 +136,7 @@ try:
     check("project settings saved", out.get("settings", {}).get("unet_name") == "autre_modele_h3.safetensors"
           and pr["unet_name"] == "autre_modele_h3.safetensors" and pr["steps"] == 6, out.get("error"))
     call(S, P + "/generate", {"clip": 2, "after": t1, "branch": "b1"}); run()
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     check("…and sent to ComfyUI with the next generation",
           any(n.get("class_type") == "UNETLoader" and n["inputs"].get("unet_name") == "autre_modele_h3.safetensors" for n in wf.values()))
     print("ERRORS:", [j.get("error") for j in call(S, P + "/jobs")["jobs"] if j.get("error")])

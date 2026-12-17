@@ -7,7 +7,7 @@ import asyncio, json, os, shutil, subprocess, sys, time, urllib.error, urllib.re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "e2e"))
-from common import ENCORE, CHROME, restart_mock  # noqa: E402
+from common import ENCORE, CHROME, restart_mock, stop_mock  # noqa: E402
 from playwright.async_api import async_playwright  # noqa: E402
 
 DOCS = os.path.join(ENCORE, "docs", "screenshots")
@@ -150,7 +150,7 @@ def main():
     finally:
         call(S, "/api/queue/resume", {})
         if SRV: SRV.terminate()
-        subprocess.run(["pkill", "-f", "mock_studio.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stop_mock()
     print("screenshots in", DOCS)
 
 

@@ -6,7 +6,7 @@ the take. The pack or the detector missing: said. The assembly and the ×2 start
 before goes to the trash; the trash takes and gives back a refined version; a duplicated branch copies it. The page: ☺ on
 a card, the window (click on the picture, a numbered dot, a strength, « Refine »), the badge, before / after."""
 import asyncio, json, os, shutil, subprocess, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import ENCORE, CHROME, fixture, takes_screen, restart_mock  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from common import tmp, ENCORE, CHROME, fixture, takes_screen, restart_mock  # noqa: E402
 from playwright.async_api import async_playwright
 S = "http://127.0.0.1:8276"; M = "http://127.0.0.1:8771"; P = "/api/projects/rue"
 OK = []
@@ -49,7 +49,7 @@ def sound_sha(file):
                           capture_output=True, text=True).stdout.strip()
 
 restart_mock()
-root = "/tmp/h3s_y2"; shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
+root = tmp("h3s_y2"); shutil.rmtree(root, ignore_errors=True); os.makedirs(root)
 cfg = root + "/config.json"; json.dump({"projects_root": root + "/projets", "comfy_url": M, "configured": True, "setup_done": True, "language": "en",
                                         "mobile_page": True, "mobile_port": 8278}, open(cfg, "w"))
 MOB = "http://127.0.0.1:8278"
@@ -94,7 +94,7 @@ try:
     rw = 960            # the size of the take's record (the mock's video is smaller): the clicks are scaled to the video
     sx = lambda x: int(round(x * w0 / rw))  # noqa: E731
     cap = call(M, "/test/cap", {}).get("faces_run") or {}
-    wf = json.load(open("/tmp/mock_last_prompt.json"))
+    wf = json.load(open(tmp("mock_last_prompt.json")))
     kinds = {n["class_type"] for n in wf.values()}
     p1 = (cap.get("passes") or [{}])[0]
     check("…the pass: from the click (closest_to_xy, X, Y, frame), a 512 canvas, followed by its own face (no reference image)",
