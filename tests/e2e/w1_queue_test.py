@@ -167,6 +167,8 @@ try:
             await ph.tap(".job video.media"); await ph.wait_for_timeout(1500)
             on = await ph.evaluate("document.getElementById('viewer').classList.contains('on') && !!document.querySelector('#vstage video')")
             check("…a tap plays it full screen", on)
+            no_curtain = await ph.evaluate("getComputedStyle(document.getElementById('vcurtain')).display === 'none'")
+            check("0.70: non-edited clip hides Curtain button on mobile", no_curtain)
             await ph.go_back(); await ph.wait_for_timeout(800)
             st_back = await ph.evaluate("[document.getElementById('viewer').classList.contains('on'), location.port, document.querySelectorAll('.job').length]")
             check("…the phone's « back » closes it, back to the list (not the page before)", st_back[0] is False and st_back[1] == "8273" and st_back[2] > 0, st_back)
@@ -201,6 +203,61 @@ try:
                   not any(x["id"] == j5 for x in mq_after.get("waiting") or [])
                   and any(x["id"] == j5 and x.get("status") == "cancelled" for x in mq_after.get("finished") or []), mq_after)
             call(S, "/api/queue/resume", {})
+            # 0.70: Curtain before/after viewer on the phone for edited videos (only edited clips, aligned on multi-interval edit_start)
+            src_vid = os.path.join(root, "edit_src.mp4")
+            subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x2244aa:s=320x180:r=24:d=12",
+                            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "12",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src_vid],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            call(S, "/api/projects", {"name": "edmob", "mode": "free"})
+            EP = "/api/projects/edmob"
+            call(S, f"{EP}/resources?kind=videos&filename=source.mp4", raw=open(src_vid, "rb").read(), method="POST")
+            call(S, EP + "/branches/b1", {"width": 320, "height": 192}, "PUT")
+            eplan = call(S, EP)["plan"]
+            eplan["files"]["source"] = {"kind": "video"}
+            eplan["edit_video"] = {"ref": "source", "start": 0.0, "end": 12.0}
+            eplan["clips"] = [{
+                "name": "ed_clip_1", "frames": 124, "continue": False, "edit_start": 4.0,
+                "description": "[Shot 1] Everything the edit does not change stays as in <Video 1>.",
+                "dialogue": [], "refs": ["source"], "subject_settings": {},
+            }]
+            call(S, EP + "/plan", eplan, "PUT")
+            call(S, EP + "/start-video", {"file": "refs/videos/source.mp4"}, "PUT")
+            re1 = call(S, EP + "/generate", {"clip": 1, "branch": "b1", "line": True, "random": True})
+            for _ in range(80):
+                time.sleep(0.5); call(M, "/test/run", {})
+                ejobs = call(S, EP + "/jobs")["jobs"]
+                if ejobs and all(j["status"] in ("done", "error", "cancelled") for j in ejobs): break
+            time.sleep(1.0)
+            mq_ed = call(MOB, "/api/queue")
+            ed_fin = next((x for x in mq_ed.get("finished") or [] if x.get("project") == "edmob" and x.get("status") == "done"), None)
+            check("0.70: finished edited clip advertises can_compare=True on mobile queue", bool(ed_fin and ed_fin.get("can_compare")), ed_fin)
+            check("0.70: non-edited clip /api/compare returns 404", status(MOB + "/api/compare/" + c1.get("id", "x"))[0] == 404)
+            await ph.goto(MOB + "/"); await ph.wait_for_timeout(2000)
+            await ph.locator(f".job[data-job='{ed_fin['id']}'] video.media").tap()
+            await ph.wait_for_timeout(1000)
+            curt_vis = await ph.locator("#vcurtain").is_visible()
+            check("0.70: edited clip viewer on phone shows Curtain button", curt_vis)
+            await ph.tap("#vcurtain")
+            await ph.wait_for_selector(".cmp-orig[data-state='ready']", timeout=15000)
+            orig_src = await ph.evaluate("document.querySelector('.cmp-orig')?.getAttribute('src') || ''")
+            bar_vis = await ph.locator(".cmp-bar").is_visible()
+            ctrl_vis = await ph.locator(".cmp-ctrl").is_visible()
+            # Drag curtain bar to ~25%
+            st_box = await ph.locator(".cmp-stage").bounding_box()
+            bar_box = await ph.locator(".cmp-bar").bounding_box()
+            await ph.mouse.move(bar_box["x"] + bar_box["width"] / 2, bar_box["y"] + bar_box["height"] / 2)
+            await ph.mouse.down()
+            await ph.mouse.move(st_box["x"] + st_box["width"] * 0.25, bar_box["y"] + bar_box["height"] / 2, steps=6)
+            await ph.mouse.up()
+            split_val = await ph.evaluate("getComputedStyle(document.querySelector('.cmp-stage')).getPropertyValue('--split').trim()")
+            check("0.70: mobile Curtain loads exact source slice (frame 96->220), shows bar+controls, and drags to ~25%",
+                  "_96_220_" in orig_src and bar_vis and ctrl_vis and split_val.endswith("%") and abs(float(split_val[:-1]) - 25) < 4,
+                  (orig_src, bar_vis, ctrl_vis, split_val))
+            await ph.tap("#vcurtain"); await ph.wait_for_timeout(200)
+            check("0.70: tapping Curtain again exits Curtain mode cleanly",
+                  not await ph.evaluate("document.getElementById('viewer').classList.contains('curtain')"))
+            await ph.tap("#vclose"); await ph.wait_for_timeout(400)
             # the home screen: the setting, switched off
             await page.evaluate("H3Studio.showHome(); 0"); await page.wait_for_timeout(1500)
             url = await page.evaluate("[...document.querySelectorAll('.mobile-url')].map(a => a.textContent)")

@@ -56,6 +56,7 @@ def object_info():
         "BasicScheduler": {"model": ["MODEL"], "scheduler": combo(["simple", "karras"]), "steps": ["INT", {}], "denoise": ["FLOAT", {}]},
         "LoadAudio": {"audio": combo(["song.wav"])},
         "LoadImage": {"image": combo(["fillette.png", "rue.png"])},
+        "LoadLatent": {"latent": combo([])},
         "ModelPreviewOverrideKJ": {"model": ["MODEL"], "max_resolution": ["INT", {"default": 1024, "min": 0, "max": 8192}], "jpeg_quality": ["INT", {"min": 30, "max": 100}],
             "suppress_default_preview": ["BOOLEAN", {}], "preview_frames": ["INT", {"default": 1, "min": 1, "max": 1024}], "preview_fps": ["INT", {"min": 1, "max": 60}],
             "tiny_vae": ["COMBO", {"options": ["none", "taeh3.safetensors"]}]},
@@ -82,6 +83,11 @@ def object_info():
     info["H3FaceTrackCrop"] = {"input": {"required": {"images": ["IMAGE"], "detector": combo([d for d in ["face_yolov8m.pt"] if d not in HIDDEN] or ["none"])},
                                          "optional": {"identity_reference": ["IMAGE"]}}}
     info["H3FaceStitch"] = {"input": {"required": {}}}
+    # 0.71: ComfyUI-H3-FaceRefine-Plus (Stitch Plus, Flow Lock, Tone Match) + VHS FFmpeg loader
+    info["H3FaceStitchPlus"] = {"input": {"required": {}}}
+    info["H3FaceFlowLock"] = {"input": {"required": {}}}
+    info["H3FaceToneMatch"] = {"input": {"required": {}}}
+    info["VHS_LoadVideoFFmpeg"] = {"input": {"required": {}}}
     info.setdefault("EmptyImage", {"input": {"required": {}}})
     info["H3V2VGranularFractionalDenoise"] = {"input": {"required": {}}}
     for k in list(info):
@@ -188,6 +194,7 @@ def n_load_latent(i):
     with open(path, "rb") as f:   # 0.56: the shapes of the latent loaded (Geiru drop: a take's latent cut back)
         size = struct.unpack("<Q", f.read(8))[0]; head = json.loads(f.read(size))
     CAP["loaded"] = {k: head[k]["shape"] for k in ("video", "audio") if k in head}
+    CAP.setdefault("loaded_files", []).append(os.path.relpath(path, outp).replace("\\", "/"))
     return [{"loaded": True, "file": os.path.relpath(path, outp)}]
 def n_sampler(i):
     lat = i["latent_image"]
@@ -201,8 +208,21 @@ def n_save_latent(i):
 def n_decode(i):
     return [{"frames": (i["samples"] or {}).get("frames", 0) if isinstance(i["samples"], dict) else 0}]
 # 0.58: the silent end buffer (free mode): the silence encoded in place of the target's sound, the mask on the sound
+def n_load_comfy_latent(i):
+    path = _input_file("LoadLatent", i["latent"])
+    if not path.endswith(".latent"):
+        raise NodeError("LoadLatent", f"expected .latent file: {i['latent']}")
+    with open(path, "rb") as f:
+        size = struct.unpack("<Q", f.read(8))[0]; head = json.loads(f.read(size))
+    if "latent_tensor" not in head or "latent_format_version_0" not in head:
+        raise NodeError("LoadLatent", f"invalid ComfyUI .latent header in {i['latent']}")
+    CAP.setdefault("loaded_comfy_latents", []).append({"file": i["latent"], "shape": head["latent_tensor"]["shape"]})
+    return [{"comfy_latent": True, "file": i["latent"], "shape": head["latent_tensor"]["shape"]}]
 def n_separate(i):
-    lat = i["av_latent"]; return [lat, {"audio_of": lat}]
+    lat = i["av_latent"]
+    if isinstance(lat, dict) and lat.get("loaded"):
+        raise NodeError("LTXVSeparateAVLatent", "'list' object has no attribute 'unbind'")
+    return [lat, {"audio_of": lat}]
 def n_concat(i):
     v = i["video_latent"]; a = i["audio_latent"]
     return [dict(v, audio=a) if isinstance(v, dict) else v]
@@ -235,6 +255,18 @@ def n_face_stitch(i):
                                                if isinstance(i["base_images"], dict) else False})
     base = i["base_images"] if isinstance(i["base_images"], dict) else {}
     return [dict(base, **{"pass": base.get("pass", 0) + 1})]
+def n_face_stitch_plus(i):
+    CAP.setdefault("faces_stitch_plus", []).append({"tone_mode": i.get("tone_mode"), "mask_dilation": i.get("mask_dilation"),
+                                                    "on_black": (i["base_images"] or {}).get("color") == 0
+                                                    if isinstance(i["base_images"], dict) else False})
+    base = i["base_images"] if isinstance(i["base_images"], dict) else {}
+    return [dict(base, **{"pass": base.get("pass", 0) + 1}), "ok"]
+def n_face_flowlock(i):
+    CAP.setdefault("faces_flowlock", []).append({"sigma_frac": i.get("sigma_frac"), "threshold": i.get("threshold")})
+    return [i["refined_images"], "ok"]
+def n_face_tonematch(i):
+    CAP.setdefault("faces_tonematch", []).append({"lip_fix": i.get("lip_fix"), "face_detector": i.get("face_detector")})
+    return [i["processed_images"], "ok"]
 def n_v2v(i):
     CAP.setdefault("faces_v2v", []).append({"mode": i["mode"], "has_mask": i.get("source_mask") is not None,
                                             "audio_strength": i["audio_strength"], "global_strength": i["global_strength"],
@@ -245,12 +277,14 @@ def n_empty_image(i):
     return [{"shape": [0, int(i["height"]), int(i["width"]), 3], "color": i["color"]}]
 def n_scale_by(i):
     return [i["image"]]
-NODES = {"ImageScaleBy": n_scale_by, "H3FaceTrackCrop": n_face_track, "H3FaceStitch": n_face_stitch, "H3V2VGranularFractionalDenoise": n_v2v, "EmptyImage": n_empty_image,
+NODES = {"ImageScaleBy": n_scale_by, "H3FaceTrackCrop": n_face_track, "H3FaceStitch": n_face_stitch,
+         "H3FaceStitchPlus": n_face_stitch_plus, "H3FaceFlowLock": n_face_flowlock, "H3FaceToneMatch": n_face_tonematch,
+         "VHS_LoadVideoFFmpeg": n_load_video, "H3V2VGranularFractionalDenoise": n_v2v, "EmptyImage": n_empty_image,
          "LoadImage": n_load_image, "LoadAudio": n_load_audio, "VHS_LoadVideo": n_load_video, "MiniMaxH3ReferenceToVideo": n_r2v,
          "LTXVSeparateAVLatent": n_separate, "LTXVConcatAVLatent": n_concat, "VAEEncodeAudio": n_encode_audio,
          "ImageToMask": n_image_to_mask, "MiniMaxH3SetAVNoiseMask": n_set_mask,
          "MiniMaxH3GeneratedAVMaskedContext": n_free_ctx, "MiniMaxH3ExistingVideoMaskedContext": n_video_ctx,
-         "MiniMaxH3SongMaskedAVContext": n_song_ctx, "MiniMaxH3MotionContextLoadLatent": n_load_latent,
+         "MiniMaxH3SongMaskedAVContext": n_song_ctx, "MiniMaxH3MotionContextLoadLatent": n_load_latent, "LoadLatent": n_load_comfy_latent,
          "SamplerCustomAdvanced": n_sampler, "MiniMaxH3MotionContextSaveLatent": n_save_latent, "VAEDecode": n_decode}
 
 
@@ -262,10 +296,15 @@ def clip_of(pid):
         return 1
 def execute(pid, prompt):
     nodes = prompt
-    CAP.pop("loaded", None); CAP.pop("silent_tail", None); CAP.pop("end_lock", None); CAP.pop("lock_masks", None)
+    CAP.pop("loaded", None); CAP.pop("loaded_files", None); CAP.pop("loaded_comfy_latents", None); CAP.pop("silent_tail", None); CAP.pop("end_lock", None); CAP.pop("lock_masks", None)
     try:
         done = run_graph(nodes)
         CAP["clip_info"] = {"r2v": CAP.get("r2v"), "ctx": CAP.get("ctx"), "song_ctx": CAP.get("song_ctx"), "loaded": CAP.get("loaded"),
+                            "loaded_files": CAP.get("loaded_files") or [],
+                            "loaded_comfy_latents": CAP.get("loaded_comfy_latents") or [],
+                            "samplers": sorted(k for k, n in nodes.items() if n["class_type"] == "SamplerCustomAdvanced"),
+                            "upscalers": [n["class_type"] for n in nodes.values() if "Upscaler" in n["class_type"] or "LatentUpscaleWithModel" in n["class_type"]],
+                            "manual_sigmas": [n["inputs"].get("sigmas") for n in nodes.values() if n["class_type"] == "ManualSigmas"],
                             "silent_tail": CAP.get("silent_tail"), "end_lock": CAP.get("end_lock"), "lock_masks": CAP.get("lock_masks")}
         combine = next((k for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"), None)
         outputs = {}
@@ -284,6 +323,8 @@ def execute(pid, prompt):
             CAP["faces_run"] = {"video": src, "kind": CAP["faces_runs"][-1], "passes": CAP.pop("faces_passes", []), "v2v": CAP.pop("faces_v2v", []),
                                 "strength_videos": [l["video"] for l in loads[1:]], "strength_caps": [l.get("frame_load_cap") for l in loads[1:]],
                                 "empty": CAP.pop("empty_images", []), "stitch": CAP.pop("faces_stitch", []),
+                                "stitch_plus": CAP.pop("faces_stitch_plus", []), "flowlock": CAP.pop("faces_flowlock", []),
+                                "tonematch": CAP.pop("faces_tonematch", []),
                                 "r2v": CAP.get("r2v"), "save": {k: n["inputs"]["filename_prefix"] for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"},
                                 "audio_out": {k: "audio" in n["inputs"] for k, n in nodes.items() if n["class_type"] == "VHS_VideoCombine"}}
             for k, n in nodes.items():

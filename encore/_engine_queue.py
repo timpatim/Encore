@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import traceback
@@ -16,6 +17,7 @@ STEP_KEYS = {
     "20": "engine.preparing",
     "19": "engine.preparing",
     "25": "engine.generating",
+    "75": "engine.generating",
     "26": "engine.saving",
     "27": "engine.decoding",
     "28": "engine.preview",
@@ -298,7 +300,7 @@ class _QueueMixin:
                 out["file"] = f"takes/clip_{int(job['clip']):03d}/{out['take']}.mp4"
                 out["record"] = {
                     "id": out["take"], "clip": int(job["clip"]), "frames": job.get("frames"), "seed": job.get("seed"),
-                    "studio": {k: st.get(k) for k in ("context", "tail", "portion", "branch", "raw_start") if st.get(k) is not None},
+                    "studio": {k: st.get(k) for k in ("context", "tail", "portion", "branch", "raw_start", "edit_slice") if st.get(k) is not None},
                 }
             elif job["kind"] == "assemble" and job.get("export"):
                 out["file"] = f"exports/{job['export']}.mp4"
@@ -422,12 +424,15 @@ class _QueueMixin:
         jobs.sort(key=lambda j: j["created"])
         return {"jobs": jobs, "socket": bool(self.socket and self.socket.connected), "paused": self.paused}
 
-    # ------------------------------------------------------------------ time estimates
+    # ------------------------------------------------------------------ time estimates (0.74.1: MP, sampler & steps aware)
     # Durations of past generations, per unit of work (pixels x frames), kept next to config.json:
     #   prep  seconds before sampling starts (models, encoding)      - not scaled
-    #   step  seconds per sampling step and per unit
+    #   step  seconds per sampling step and per unit                 - context-matched by sampler, attention & MP
     #   post  seconds after sampling (decoding, preview, copy) per unit
-    #   unit  seconds per unit for an assembly
+    #   unit  seconds per unit for an assembly / 2-pass upscale / VSR / faces
+    CLIP_TIMINGS_MAX = 120
+    OTHER_TIMINGS_MAX = 60
+
     def _timings_path(self):
         return Path(self.studio.config_path).resolve().parent / "timings.json"
 
@@ -439,26 +444,67 @@ class _QueueMixin:
                 self._timings_cache = {"clip": [], "assemble": []}
         return self._timings_cache
 
+    @staticmethod
+    def _job_context(job):
+        """(mp, sampler, attention, steps, is_du) extracted from a clip job (works with legacy jobs too)."""
+        st = job.get("studio") or {}
+        models = st.get("models") or {}
+        mp = job.get("mp")
+        if mp is None and st.get("width") and st.get("height"):
+            mp = round(int(st["width"]) * int(st["height"]) / (1024 * 1024), 4)
+        sampler = str(job.get("sampler") or models.get("sampler_name") or "")
+        attention = str(job.get("attention") if job.get("attention") is not None else (models.get("attention") or ""))
+        steps = int(job.get("steps") or models.get("steps") or 0)
+        is_du = bool(job.get("draft_upscale") or st.get("draft_upscale"))
+        return mp, sampler, attention, steps, is_du
+
     def _record_timing(self, job):
         units, end = job.get("units"), job.get("ended") or time.time()
         if not units or not job.get("t_start"):
             return
         data = self._timings()
         if job.get("kind") in ("assemble", "vsr", "faces"):
-            data.setdefault(job["kind"], []).append({"unit": (end - job["t_start"]) / units})
+            data.setdefault(job["kind"], []).append({"unit": max(0.0, (end - job["t_start"]) / units)})
         elif job.get("upscale"):
-            data.setdefault("clip_upscale", []).append({"unit": (end - job["t_start"]) / units})
+            mp, sampler, attention, steps, _is_du = self._job_context(job)
+            entry = {"unit": max(0.0, (end - job["t_start"]) / units)}
+            if mp:
+                entry["mp"] = mp
+            if steps > 0:
+                entry["steps"] = steps
+            if sampler:
+                entry["sampler"] = sampler
+            if attention:
+                entry["attention"] = attention
+            data.setdefault("clip_upscale", []).append(entry)
         else:
             if not (job.get("t_sample") and job.get("t_sample_end") and job.get("steps")):
                 return
+            mp, sampler, attention, steps, is_du = self._job_context(job)
+            if steps <= 0:
+                return
             entry = {
-                "prep": job["t_sample"] - job["t_start"],
-                "step": (job["t_sample_end"] - job["t_sample"]) / job["steps"] / units,
-                "post": (end - job["t_sample_end"]) / units,
+                "prep": max(0.0, job["t_sample"] - job["t_start"]),
+                "step": max(0.0, (job["t_sample_end"] - job["t_sample"]) / steps / units),
+                "post": max(0.0, (end - job["t_sample_end"]) / units),
+                "units": round(float(units), 3),
+                "steps": steps,
             }
+            if mp:
+                entry["mp"] = mp
+            frames = job.get("total_frames") or job.get("frames")
+            if frames:
+                entry["frames"] = int(frames)
+            if sampler:
+                entry["sampler"] = sampler
+            if attention:
+                entry["attention"] = attention
+            if is_du:
+                entry["draft_upscale"] = True
             data.setdefault("clip", []).append(entry)
-        for key in ("clip", "assemble", "clip_upscale", "vsr", "faces"):
-            data[key] = data.get(key, [])[-30:]
+        data["clip"] = data.get("clip", [])[-self.CLIP_TIMINGS_MAX:]
+        for key in ("assemble", "clip_upscale", "vsr", "faces"):
+            data[key] = data.get(key, [])[-self.OTHER_TIMINGS_MAX:]
         try:
             takes.write_json_atomic(self._timings_path(), data, indent=0, ensure_ascii=True)
         except OSError as exc:
@@ -469,18 +515,104 @@ class _QueueMixin:
         values = sorted(v for v in values if v is not None and v >= 0)
         return values[len(values) // 2] if values else None
 
+    @classmethod
+    def _estimate_step_rate(cls, entries, mp, sampler, attention):
+        """Median seconds/step/unit for comparable sampler + attention + MP; extrapolates super-linearly across
+        distinct MP buckets when predicting an unseen resolution (clamped exponent [0, 1.2])."""
+        valid = [e for e in entries if e.get("step") is not None and e["step"] >= 0]
+        if not valid:
+            return None
+        pool = valid
+        if sampler:
+            same_s = [e for e in pool if e.get("sampler") == sampler]
+            if len(same_s) >= 2 or (len(same_s) == 1 and mp and same_s[0].get("mp") and abs(same_s[0]["mp"] - mp) / mp <= 0.15):
+                pool = same_s
+        if attention:
+            same_a = [e for e in pool if e.get("attention") == attention]
+            if len(same_a) >= 2:
+                pool = same_a
+        if mp and mp > 0:
+            near = [e for e in pool if e.get("mp") and abs(float(e["mp"]) - mp) / mp <= 0.15]
+            if near:
+                return cls._median([e["step"] for e in near])
+            # Unseen resolution: fit a bounded power law on distinct MP buckets (DiT attention scales > linearly with MP)
+            by_bucket = {}
+            for e in pool:
+                emp = e.get("mp")
+                if emp and emp > 0 and e["step"] > 0:
+                    bkey = round(float(emp) * 20) / 20.0   # 0.05 MP buckets
+                    by_bucket.setdefault(bkey, []).append((float(emp), float(e["step"])))
+            pts = []
+            for rows in by_bucket.values():
+                med_mp = cls._median([r[0] for r in rows])
+                med_st = cls._median([r[1] for r in rows])
+                if med_mp and med_st and med_st > 0:
+                    pts.append((med_mp, med_st))
+            if len(pts) >= 2:
+                pts.sort(key=lambda x: x[0])
+                if pts[-1][0] / pts[0][0] >= 1.15:
+                    xs = [math.log(p[0]) for p in pts]
+                    ys = [math.log(p[1]) for p in pts]
+                    mx = sum(xs) / len(xs)
+                    my = sum(ys) / len(ys)
+                    den = sum((x - mx) ** 2 for x in xs)
+                    if den > 1e-9:
+                        alpha = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+                        alpha = max(0.0, min(1.2, alpha))
+                        nearest_mp, nearest_st = min(pts, key=lambda p: abs(math.log(p[0] / mp)))
+                        return nearest_st * ((mp / nearest_mp) ** alpha)
+        return cls._median([e["step"] for e in pool])
+
+    def _clip_metrics(self, job):
+        """(prep, step, post) matched to this job's MP, sampler, attention and draft-upscale mode."""
+        entries = self._timings().get("clip", [])
+        if not entries:
+            return None, None, None
+        mp, sampler, attention, _steps, is_du = self._job_context(job)
+        step = self._estimate_step_rate(entries, mp, sampler, attention)
+        # Prep: prefer same draft_upscale mode when >= 2 samples exist
+        same_mode = [e for e in entries if bool(e.get("draft_upscale")) == is_du and e.get("prep") is not None]
+        prep = self._median([e["prep"] for e in (same_mode if len(same_mode) >= 2 else entries)])
+        # Post (VAE decode + MP4 encode): prefer comparable MP (+/-20%)
+        near_post = [e for e in entries if mp and e.get("mp") and abs(float(e["mp"]) - mp) / mp <= 0.20 and e.get("post") is not None]
+        post = self._median([e["post"] for e in (near_post if near_post else entries)])
+        return prep, step, post
+
+    def _estimate_upscale_unit(self, entries, job):
+        """Seconds per unit for 2-pass upscale, matching sampler/MP and scaling linearly with total steps when known."""
+        valid = [e for e in entries if e.get("unit") is not None and e["unit"] >= 0]
+        if not valid:
+            return None
+        mp, sampler, _attention, steps, _is_du = self._job_context(job)
+        pool = valid
+        if sampler:
+            same_s = [e for e in pool if e.get("sampler") == sampler]
+            if same_s:
+                pool = same_s
+        if mp and mp > 0:
+            near = [e for e in pool if e.get("mp") and abs(float(e["mp"]) - mp) / mp <= 0.15]
+            if near:
+                pool = near
+        if steps > 0:
+            scaled = [
+                float(e["unit"]) * (steps / int(e["steps"])) if e.get("steps") and int(e["steps"]) > 0 else float(e["unit"])
+                for e in pool
+            ]
+            return self._median(scaled)
+        return self._median([e["unit"] for e in pool])
+
     def _total_estimate(self, job):
         """Expected duration of a whole job, from past ones (None if unknown)."""
         data, units = self._timings(), job.get("units")
         if not units:
             return None
-        if job.get("kind") in ("assemble", "vsr", "faces") or job.get("upscale"):
-            key = job["kind"] if job.get("kind") in ("assemble", "vsr", "faces") else "clip_upscale"
-            unit = self._median([e.get("unit") for e in data.get(key, [])])
+        if job.get("kind") in ("assemble", "vsr", "faces"):
+            unit = self._median([e.get("unit") for e in data.get(job["kind"], [])])
             return unit * units if unit is not None else None
-        prep = self._median([e.get("prep") for e in data.get("clip", [])])
-        step = self._median([e.get("step") for e in data.get("clip", [])])
-        post = self._median([e.get("post") for e in data.get("clip", [])])
+        if job.get("upscale"):
+            unit = self._estimate_upscale_unit(data.get("clip_upscale", []), job)
+            return unit * units if unit is not None else None
+        prep, step, post = self._clip_metrics(job)
         if None in (prep, step, post):
             return None
         return prep + step * units * int(job.get("steps") or 0) + post * units
@@ -500,11 +632,11 @@ class _QueueMixin:
 
     def _remaining(self, job, now):
         """Seconds left for a running job (None if unknown)."""
-        data, units = self._timings(), job.get("units") or 0
-        post = self._median([e.get("post") for e in data.get("clip", [])])
+        units = job.get("units") or 0
         if job.get("kind") in ("assemble", "vsr", "faces") or job.get("upscale"):
             total = self._total_estimate(job)
             return max(0.0, total - (now - job.get("t_start", now))) if total is not None else None
+        _prep, _step, post = self._clip_metrics(job)
         if job.get("t_sample_end"):
             return max(0.0, post * units - (now - job["t_sample_end"])) if post is not None else None
         t_step = job.get("t_step")
@@ -579,7 +711,7 @@ class _QueueMixin:
                 "pending": True,
                 "studio": {
                     k: st.get(k)
-                    for k in ("branch", "portion", "predecessor", "extra_loras", "upscale", "line", "retake_of")
+                    for k in ("branch", "portion", "predecessor", "loras", "extra_loras", "models", "upscale", "draft_upscale", "line", "retake_of")
                     if st.get(k) is not None
                 },
             }

@@ -96,7 +96,7 @@ def build_infos(project_dir: Path, job, report=""):
                      "missing": not record},
             "generation": {"width": record.get("width"), "height": record.get("height"),
                            "ref_image_size": studio.get("ref_image_size"), "models": studio.get("models"),
-                           "upscale": studio.get("upscale"), "song": studio.get("song_file"),
+                           "upscale": studio.get("upscale"), "draft_upscale": studio.get("draft_upscale"), "song": studio.get("song_file"),
                            "tail_frames": int(studio.get("tail") or 0),
                            "extra_loras": studio.get("extra_loras") or [],
                            "references": {n: {"image": f.get("image"), "voice": f.get("voice"),
@@ -143,7 +143,7 @@ def build_infos(project_dir: Path, job, report=""):
     for c in out_clips:
         g, m = c["generation"], (c["generation"].get("models") or {})
         loras = ", ".join(f"{l.get('name')} ({l.get('strength')})" for l in (m.get("loras") or [])) or _t("engine.no_lora")
-        up = g.get("upscale")
+        up = g.get("upscale") or g.get("draft_upscale")
         md.append("| " + " | ".join(_md(v) for v in [
             c["index"], c["name"], _fmt_len(c["frames"]), _fmt_time(c["video"]["start_s"]), _fmt_time(c["video"]["end_s"]),
             (_t("engine.take_not_found") if c["take"]["missing"] else "") + str(c["take"]["id"]), c["take"]["seed"],
@@ -169,6 +169,8 @@ def build_infos(project_dir: Path, job, report=""):
                       + ", ".join(f"{l.get('name')} ({l.get('strength')})" for l in c["generation"]["extra_loras"]))
         if c["generation"].get("upscale"):
             md.append(_t("engine.latent_upscale_line", summary=c['generation']['upscale'].get('summary')))
+        elif c["generation"].get("draft_upscale"):
+            md.append(_t("engine.latent_upscale_line", summary=c['generation']['draft_upscale'].get('summary')))
         if c.get("lyrics"):
             md.append(_t("engine.lyrics", v0=c['lyrics']))
         md += ["", "```text", str(c.get("prompt") or "").strip(), "```", ""]

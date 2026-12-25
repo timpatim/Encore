@@ -176,6 +176,24 @@ def silent_tail(ffmpeg, project: Path, frames: int, context: int, tail: int, fea
     return silence, mask
 
 
+def locked_audio_mask(ffmpeg, project: Path, total_frames: int) -> Path:
+    """0.73: all-black mask video (value 0 = keep the draft's audio untouched during pass-2 refinement)."""
+    total = max(1, int(total_frames))
+    mask = _cache(project, ("locked_audio_mask", total), ".mp4")
+    if not mask.is_file():
+        need_ffmpeg(ffmpeg, _t("prepare.what_mask"))
+        side = 16
+        pictures = bytes(total * side * side * 3)
+        tmp = mask.with_suffix(".part.mp4")
+        proc = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{side}x{side}", "-r", "24",
+                               "-i", "-", "-c:v", "libx264rgb", "-crf", "0", "-pix_fmt", "rgb24", str(tmp)],
+                              input=pictures, capture_output=True)
+        if proc.returncode != 0 or not tmp.is_file():
+            raise StudioError(_t("prepare.ffmpeg_failed", what=_t("prepare.what_mask"), error=proc.stderr.decode("utf-8", "replace")[-400:]))
+        tmp.replace(mask)
+    return mask
+
+
 def lock_values(total, context, insert, free, feather=8):
     """0.63 (« refaire en gardant la suite »): the denoise masks of a take kept at both ends (0 = keep, 1 = generate):
     (video: one value per latent step, audio: one value per audio step). total: frames of the take (tail included),

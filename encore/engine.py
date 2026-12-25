@@ -32,7 +32,7 @@ from .diagnostic import Diagnostic
 from .exports import export_name
 from .i18n import t as _t
 from .projects import StudioError
-from .workflows import clip_needs, kj_frames_value, latent_frames, missing_nodes, upscale_plan
+from .workflows import clip_needs, draft_upscale_plan, kj_frames_value, latent_frames, missing_nodes, parse_sigmas, upscale_plan
 
 
 class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
@@ -303,24 +303,57 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
                 raise StudioError(_t("engine.the_plan_has_error_s", v0=len(errors), v1=errors[0]))
             plan = plan_core.normalize(json.loads(json.dumps(plan_raw)))
             settings = projects.read_project(self.studio.root, name)["settings"]
-            steps = int(settings.get("steps") or 8)
-            w, h = branch.get("width") or 960, branch.get("height") or 544
+            steps = int(branch.get("steps") or settings.get("steps") or 8)
+            w, h = int(branch.get("width") or 960), int(branch.get("height") or 544)
+            mp = round(w * h / (1024 * 1024), 4)
+            br_sampler = str(branch.get("sampler_name") or "")
+            br_attention = str(branch.get("attention") or "")
             items, total, known = [], 0.0, True
             skip = set(line) if on_line else set()        # the line's takes after clips left free (a duplicated branch)
             gaps = set(twig.get("gaps") or []) if not on_line else set()     # 0.53.9: clips without a take before a new scene
+            du_cfg = branch.get("draft_upscale") if isinstance(branch.get("draft_upscale"), dict) else None
+            du_takes = (du_cfg.get("takes") or {}) if (on_line and du_cfg) else {}
+            du_steps = None
+            if du_cfg:
+                try:
+                    du_steps = len(parse_sigmas(du_cfg.get("pass2_sigmas"), "pass 2")) - 1
+                except StudioError:
+                    du_steps = 4
+            du_sampler = str((du_cfg or {}).get("pass2_sampler") or br_sampler)
+            br_up = projects.upscale_of(branch)
+            up_enabled = bool(br_up.get("enabled"))
+            up_steps = None
+            if up_enabled:
+                try:
+                    up_steps = sum(upscale_plan(br_up, w, h, steps)["steps"])
+                except StudioError:
+                    up_steps = steps
             for clip in plan["clips"]:
                 if on_line and (clip["index"] <= end or clip["index"] in skip):
                     continue
                 if not on_line and clip["index"] <= twig["locked"] and clip["index"] not in gaps:
                     continue
-                estimate = self._total_estimate({"units": int(w) * int(h) * int(clip["frames"]) / 1e6, "steps": steps,
-                                                 "upscale": bool(projects.upscale_of(branch).get("enabled"))})
+                is_du = str(clip["index"]) in du_takes
+                is_up = up_enabled and not is_du
+                du_tail = int((du_takes.get(str(clip["index"])) or {}).get("tail") or 0) if is_du else 0
+                c_frames = int(clip["frames"]) + du_tail
+                estimate = self._total_estimate({
+                    "units": w * h * c_frames / 1e6,
+                    "mp": mp,
+                    "frames": c_frames,
+                    "steps": du_steps if is_du else (up_steps if is_up else steps),
+                    "sampler": du_sampler if is_du else br_sampler,
+                    "attention": br_attention,
+                    "upscale": is_up,
+                    "draft_upscale": is_du,
+                })
                 if estimate is None:
                     known = False
                 else:
                     total += estimate
                 items.append({"clip": clip["index"], "name": clip.get("name") or "", "frames": clip["frames"],
-                              "new_scene": not (clip["continue"] and clip["index"] > 1)})
+                              "new_scene": not (clip["continue"] and clip["index"] > 1),
+                              **({"draft_upscale": True} if is_du else {})})
             todo = {"branch": branch_id, "branch_name": branch["name"], "leaf": leaf, "items": items, "line": on_line,
                     "eta": round(total) if items and known else None}
             if dry_run or not items:
@@ -633,6 +666,8 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
             "available": available, "takes": faces.listing(path), "running": running,
             "strength": faces.DEFAULT_STRENGTH, "min": faces.MIN_STRENGTH, "max": faces.MAX_STRENGTH, "max_faces": faces.MAX_FACES,
             "near": faces.LOW_STRENGTH, "near_min": faces.MIN_NEAR, "near_max": faces.MAX_NEAR,
+            "plus_enabled": faces.plus_of(self.studio.config),
+            "tonematch_enabled": faces.tonematch_of(self.studio.config),
         }
 
     def faces_take(self, name, take_id, wanted):
@@ -721,8 +756,11 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
         return after, after_job, branch_id
 
     def _compose_launch_plan(self, path, name, index, after, plan_from, entry, branch_id, edit_instruction, line, known, pending):
-        source = plans.plan_of(path, branch_id, None if line else (plan_from or after), known, pending, project_name=name)
-        if plan_from and index > 1 and (len(source["chain"]) < index - 1 or source["chain"][index - 2] != after):
+        prefer = plans.selection_prefer(path, branch_id)
+        if after and index > 1:
+            prefer = {**prefer, index - 1: after}
+        source = plans.plan_of(path, branch_id, None if line else (plan_from or after), known, pending, project_name=name, prefer=prefer)
+        if plan_from and after and index > 1 and (len(source["chain"]) < index - 1 or source["chain"][index - 2] != after):
             raise StudioError(_t("engine.plan_from_not_through", v0=index - 1))
         src = source["plan"]
         if entry is None:
@@ -750,30 +788,36 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
 
     @staticmethod
     def _build_launch_settings(settings, branch, take_loras, upscale_settings):
-        settings = dict(settings, width=int(branch.get("width") or 960), height=int(branch.get("height") or 544))
+        branch_gen = {k: branch[k] for k in projects.BRANCH_GEN_KEYS if k != "loras" and k in branch}
+        settings = dict(settings, **branch_gen, width=int(branch.get("width") or 960), height=int(branch.get("height") or 544))
         problem = plan_core.check_size(settings["width"], settings["height"])
         if problem:
             raise StudioError(_t("engine.branch", v0=branch["name"], problem=problem))
-        extra_loras = projects.merge_loras(projects.clean_loras(take_loras)) if take_loras is not None else projects.default_extra_loras(branch)
-        if extra_loras:
-            base = [{"name": l["name"], "strength": float(l["strength"])} for l in projects.active_loras(settings)]
-            settings = dict(settings, loras=[dict(l, enabled=True) for l in projects.merge_loras(base, extra_loras)])
+        # 0.74: unified full LoRA stack (per-take override replaces the branch stack)
+        raw_loras = (
+            projects.clean_branch_loras(take_loras, keep_empty=True)
+            if take_loras is not None
+            else projects.clean_branch_loras(branch.get("loras"), keep_empty=True)
+        )
+        if any(l.get("enabled") and not l.get("name") for l in raw_loras):
+            raise StudioError(_t("engine.an_active_lora_has_no_file"))
+        active = [{"name": l["name"], "strength": float(l["strength"]), "enabled": True} for l in raw_loras if l.get("enabled") and l.get("name")]
+        settings = dict(settings, loras=active)
         up_settings, up_source = projects.upscale_of(branch), "branch"
         if upscale_settings is not None:
             up_settings, up_source = projects.clean_upscale(upscale_settings), "take"
         upscale = upscale_plan(up_settings, settings["width"], settings["height"], settings["steps"]) if up_settings["enabled"] else None
-        if upscale and extra_loras and upscale.get("pass2_loras") is not None:
-            base2 = [{"name": l["name"], "strength": float(l["strength"])} for l in projects.active_loras({"loras": upscale["pass2_loras"]})]
-            upscale["pass2_loras"] = [dict(l, enabled=True) for l in projects.merge_loras(base2, extra_loras)]
         tail_setting = projects.sigma_tail_of(branch)
         tail_off = sigmas.why_off(tail_setting, settings, upscale)
         manual_sigmas = sigmas.schedule(tail_setting, settings) if tail_off is None else None
-        return settings, extra_loras, up_settings, up_source, upscale, tail_setting, manual_sigmas
+        return settings, raw_loras, up_settings, up_source, upscale, tail_setting, manual_sigmas
 
     @staticmethod
-    def _compute_tail(plan, branch, index, clip, free, upscale, retake):
+    def _compute_tail(plan, branch, index, clip, free, upscale, retake, draft_upscale=None):
         if retake:
             return int(retake["tail"]), None
+        if draft_upscale:
+            return int(draft_upscale.get("tail") or 0), None
         if not projects.geiru_of(branch):
             return 0, None
         if plan_core.edit_slice(plan, index):
@@ -803,7 +847,7 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
             song_sha = takes.file_sha(song_file)
         return files, song_sha
 
-    def _check_comfy_requirements(self, path, index, after, known, clip, free, settings, upscale, refs, tail, retake, extra_loras):
+    def _check_comfy_requirements(self, path, index, after, known, clip, free, settings, upscale, refs, tail, retake, check_loras, draft_upscale=None):
         try:
             info = self._object_info()
         except comfy.ComfyError as exc:
@@ -811,8 +855,8 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
         missing = missing_nodes(
             info, settings, music=not free, upscale=upscale,
             video=any(r.get("video") for r in refs), voices=free and any(r.get("voice") for r in refs),
-            continues=bool(clip["continue"] and index > 1), silent_tail=bool(free and tail and not retake),
-            end_lock=bool(retake),
+            continues=bool(clip["continue"] and index > 1), silent_tail=bool(free and tail and not retake and not draft_upscale),
+            end_lock=bool(retake), draft_upscale=draft_upscale,
         )
         if missing:
             raise StudioError(
@@ -823,9 +867,9 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
             )
         if clip["continue"] and index > 1 and after in known and not takes.latent_ok(path, index - 1, after):
             raise StudioError(_t("engine.take_cannot_be_continued", take=after))
-        if extra_loras:
+        if check_loras:
             known_loras = set(((((info.get("LoraLoaderModelOnly") or {}).get("input") or {}).get("required") or {}).get("lora_name") or [[]])[0] or [])
-            unknown = [l["name"] for l in extra_loras if known_loras and l["name"] not in known_loras]
+            unknown = [l["name"] for l in check_loras if known_loras and l.get("name") and l["name"] not in known_loras]
             if unknown:
                 raise StudioError(_t("engine.lora_not_found_in_comfyui") + ", ".join(unknown))
         return info
@@ -835,8 +879,6 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
         path = self._project(name)
         project = projects.read_project(self.studio.root, name)
         settings, branches = project["settings"], project["branches"]
-        if any(l.get("enabled") and not l.get("name") for l in settings.get("loras") or []):
-            raise StudioError(_t("engine.an_active_lora_has_no_file"))
         known = plans.records_by_id(path)
         pending = self._pending_takes(name)
         after, after_job, branch_id = self._resolve_previous_take(path, name, index, after, branch_id, line, known, pending)
@@ -848,12 +890,35 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
         )
         clip = plan["clips"][index - 1]
         free = plan["mode"] == "free"
-        settings, extra_loras, up_settings, up_source, upscale, tail_setting, manual_sigmas = self._build_launch_settings(
+        settings, raw_loras, up_settings, up_source, upscale, tail_setting, manual_sigmas = self._build_launch_settings(
             settings, branch, take_loras, upscale_settings
         )
-        tail, tail_note = self._compute_tail(plan, branch, index, clip, free, upscale, retake)
+        active_loras_list = [{"name": l["name"], "strength": l["strength"]} for l in projects.active_loras(settings)]
+        # 0.73: locked draft-upscale pass-2 (pending master-line draft clip, or fork of a draft-upscaled take)
+        draft_upscale = None
+        du_branch = branch.get("draft_upscale") if isinstance(branch.get("draft_upscale"), dict) else None
+        du_entry = (du_branch.get("takes") or {}).get(str(index)) if du_branch else None
+        from_draft_fork = (
+            not line and plan_from and plan_from in known
+            and bool((known[plan_from][1].get("studio") or {}).get("draft_upscale"))
+        )
+        if du_entry and not retake and (line or from_draft_fork):
+            upscale = None
+            manual_sigmas = None
+            draft_upscale = draft_upscale_plan(
+                du_branch, du_entry.get("width") or (du_branch.get("source_size") or [0, 0])[0],
+                du_entry.get("height") or (du_branch.get("source_size") or [0, 0])[1],
+                settings["width"], settings["height"],
+            )
+            if take_loras is not None and draft_upscale.get("pass2_loras") is not None:
+                draft_upscale["pass2_loras"] = [dict(l, enabled=True) for l in active_loras_list]
+            dst_lat, _ = projects.draft_upscale_files(path, branch_id, index)
+            if not dst_lat.is_file() and not takes.latent_ok(path, index, du_entry["take"]):
+                raise StudioError(_t("projects.draft_upscale_no_latent", index=index, take=du_entry["take"]))
+            draft_upscale.update(draft_take=du_entry["take"], branch=branch_id, clip_index=index, tail=int(du_entry.get("tail") or 0))
+        tail, tail_note = self._compute_tail(plan, branch, index, clip, free, upscale, retake, draft_upscale=draft_upscale)
         context_latent = 0
-        if upscale and clip["continue"]:     # clip 1 too when it continues the start video
+        if (upscale or draft_upscale) and clip["continue"]:     # clip 1 too when it continues the start video
             context = int(plan_core.timeline(plan)[index - 1]["context"])
             context_latent = latent_frames(context) if context else 0
         refs, problems = clip_needs(plan, index, {"video": projects.video_file(path, plan), "song": branch.get("song") or ""})
@@ -867,7 +932,7 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
             seed = random.getrandbits(48)
         token = uuid.uuid4().hex[:8]
         take_id = f"s{seed}_{token}"
-        info = self._check_comfy_requirements(path, index, after, known, clip, free, settings, upscale, refs, tail, retake, extra_loras)
+        info = self._check_comfy_requirements(path, index, after, known, clip, free, settings, upscale, refs, tail, retake, active_loras_list, draft_upscale=draft_upscale)
         settings = dict(settings, _kj_frames_value=kj_frames_value(info, settings))
         files, song_sha = self._collect_clip_files(path, branch, refs, free)
         cont = clip["continue"] and index > 1
@@ -875,7 +940,7 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
             "raw": raw, "mode": plan["mode"], "refs": [r["name"] for r in refs], "files": files,
             "song": None if free else branch["song"], "song_sha": song_sha,
             "parent_take": after if cont and after in known else None,
-            "settings": settings, "upscale": upscale, "context_latent": context_latent, "sigmas": manual_sigmas,
+            "settings": settings, "upscale": upscale, "draft_upscale": draft_upscale, "context_latent": context_latent, "sigmas": manual_sigmas,
             "tail": tail, "tail_note": tail_note,
             **({"end_lock": {k: retake[k] for k in ("take", "context", "tail", "frames")}, "copy": retake["copy"]} if retake else {}),
         }
@@ -891,11 +956,12 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
             "models": dict(
                 {k: settings.get(k) for k in ("unet_name", "weight_dtype", "clip_name", "video_vae", "audio_vae",
                                               "sampler_name", "scheduler", "steps", "shift_video", "shift_audio", "attention")},
-                loras=[{"name": l["name"], "strength": l["strength"]} for l in projects.active_loras(settings)],
+                loras=active_loras_list,
                 **({"sigma_tail": {"steps": tail_setting["steps"], "strength": tail_setting["strength"],
                                    "sigmas": [round(v, 6) for v in manual_sigmas]}} if manual_sigmas else {}),
             ),
-            "extra_loras": extra_loras,
+            "loras": raw_loras,
+            "extra_loras": [],
             "portion": {"clip": dict(entry, defs=plan_core.snapshot_defs(raw, plan, index))},
             "predecessor": after,
             "raw_start": plan_core.timeline(plan)[index - 1]["raw_start"],
@@ -911,14 +977,26 @@ class Engine(_QueueMixin, _DispatchMixin, _HarvestMixin):
                 for k in ("summary", "upscaler", "model", "w0", "h0", "start_mp", "steps", "pass1", "pass2", "pass2_loras", "pass2_sampler")
             }
             studio_info["upscale"].update(settings={k: v for k, v in up_settings.items() if k != "enabled"}, source=up_source)
+        if draft_upscale:
+            studio_info["draft_upscale"] = {
+                k: draft_upscale[k]
+                for k in ("summary", "upscaler", "model", "w0", "h0", "factor", "steps", "pass2", "pass2_loras", "pass2_sampler", "lock_audio")
+            }
+            studio_info["draft_upscale"].update(source_take=draft_upscale["draft_take"], source_branch=du_branch.get("source_branch"))
+        total_frames = int(clip["frames"]) + tail
+        job_steps = int(draft_upscale["steps"]) if draft_upscale else (sum(upscale["steps"]) if upscale else int(settings["steps"]))
+        job_sampler = str((draft_upscale.get("pass2_sampler") or settings.get("sampler_name") or "") if draft_upscale else (settings.get("sampler_name") or ""))
         job = {
-            "units": int(settings["width"]) * int(settings["height"]) * (int(clip["frames"]) + tail) / 1e6,
-            "steps": sum(upscale["steps"]) if upscale else int(settings["steps"]), "upscale": bool(upscale),
+            "units": int(settings["width"]) * int(settings["height"]) * total_frames / 1e6,
+            "mp": round(int(settings["width"]) * int(settings["height"]) / (1024 * 1024), 4),
+            "total_frames": total_frames,
+            "steps": job_steps, "upscale": bool(upscale), "draft_upscale": bool(draft_upscale),
+            "sampler": job_sampler, "attention": str(settings.get("attention") or ""),
             "id": "j" + uuid.uuid4().hex[:15], "prompt_id": None, "dispatched": False, "spec": spec,
             "project": name, "branch": branch_id, "kind": "clip", "clip": index, "token": token, "take_id": take_id,
             "frames": int(clip["frames"]),
             "parentToken": after.split("_")[-1] if cont and after else None,
-            "parentJob": after_job if cont else None, "seed": seed, "status": "queued", "loras": extra_loras,
+            "parentJob": after_job if cont else None, "seed": seed, "status": "queued", "loras": active_loras_list,
             "progress": None, "step": None, "error": None, "take": None, "created": time.time(), "studio": studio_info,
             "lot": lot, "lot_label": lot_label,
         }

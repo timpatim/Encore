@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import plan_core, takes
 
-STUDIO_VERSION = "0.69.4"
+STUDIO_VERSION = "0.74.1"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESOURCE_KINDS = {
     "images": (".png", ".jpg", ".jpeg", ".webp", ".bmp"),
@@ -95,7 +95,12 @@ def migrate_settings(settings):
     return out
 
 
-BRANCH_SET_KEYS = ("song", "width", "height", "ref_image_size")     # what a branch holds (no longer in the project settings)
+BRANCH_SET_KEYS = ("song", "width", "height", "ref_image_size")     # what a branch holds (never in defaults or project settings)
+# 0.74: diffusion model, full LoRA stack and sampling live on each branch (kept in defaults.json for new projects)
+BRANCH_GEN_KEYS = (
+    "unet_name", "weight_dtype", "loras",
+    "attention", "sampler_name", "scheduler", "steps", "shift_video", "shift_audio",
+)
 DEFAULT_BRANCH_SIZE = (960, 544)        # 16:9, 0.5 megapixel as ComfyUI counts it (1 MP = 1024 × 1024)
 REF_SIZES = ("match", "max")             # how H3 sizes the reference pictures (a branch setting, no longer in the plan)
 DEFAULT_REF_SIZE = "max"
@@ -117,6 +122,46 @@ DEFAULT_UPSCALE = {
     "pass2_sampler": "",                # "" = the same sampler
 }
 UPSCALE_KEYS = set(DEFAULT_UPSCALE)
+
+# 0.73: draft-to-target latent upscale (branch created from a lower-res branch's selection; locked once created)
+DEFAULT_DRAFT_UPSCALE = {
+    "upscaler": "lbh3d",
+    "model": "",
+    "sharpness": 1,
+    "pass2_sigmas": "0.8000, 0.6316, 0.3158, 0",
+    "pass2_loras": None,
+    "pass2_sampler": "",
+    "lock_audio": True,
+}
+DRAFT_UPSCALE_KEYS = set(DEFAULT_DRAFT_UPSCALE)
+
+
+def clean_draft_upscale(value):
+    if value is not None and not isinstance(value, dict):
+        raise StudioError(_t("projects.upscale_invalid_settings"))
+    out = json.loads(json.dumps(DEFAULT_DRAFT_UPSCALE))
+    out.update({k: v for k, v in (value or {}).items() if k in DRAFT_UPSCALE_KEYS})
+    out["lock_audio"] = bool(out.get("lock_audio", True))
+    out["sharpness"] = int(out.get("sharpness") or 1)
+    return out
+
+
+def draft_upscale_files(path: Path, branch_id: str, index: int):
+    """(latent .safetensors, preview .mp4) saved for a pending draft-upscale clip of `branch_id`."""
+    base = path / "store" / "draft_upscale" / str(branch_id) / f"clip_{int(index):03d}"
+    return base.with_suffix(".safetensors"), base.with_suffix(".mp4")
+
+
+def _link_or_copy(src: Path, dst: Path):
+    import os
+    import shutil
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 def upscale_of(branch):
@@ -166,14 +211,18 @@ def strip_branch_keys(settings):
     return {k: v for k, v in settings.items() if k not in BRANCH_SET_KEYS}
 
 
+def strip_project_branch_keys(settings):
+    """0.74: project.json['settings'] keeps only project-wide settings (CLIP, VAE, CRF, live previews)."""
+    return {k: v for k, v in settings.items() if k not in BRANCH_SET_KEYS and k not in BRANCH_GEN_KEYS}
+
+
 def active_loras(settings):
-    return [l for l in settings.get("loras") or [] if l.get("enabled") and l.get("name")]
+    return [l for l in settings.get("loras") or [] if l.get("enabled", True) and l.get("name")]
 
 
-# --------------------------------------------------------------------------- LoRA "en plus" and upscale per take
-# Project LoRA stack (settings) is always used. On top of it: the branch's LoRA. A generation can also give its exact
-# list (launch panel), which replaces the branch's. Upscale: the branch's settings, unless the generation gives its own
-# (launch panel: the branch's settings changed for this take, « enabled » included).
+# --------------------------------------------------------------------------- LoRA stack per branch / take
+# 0.74: each branch holds its full LoRA stack (with enabled flags). A generation uses the branch's stack, or the
+# exact full stack passed from the launch panel. Upscale: the branch's settings, unless the generation gives its own.
 
 
 def clean_loras(value):
@@ -196,6 +245,27 @@ def clean_loras(value):
     return out
 
 
+def clean_branch_loras(value, keep_empty=True):
+    """Full LoRA stack for a branch or a take launch: [{"name", "strength", "enabled"}, ...]."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise StudioError(_t("projects.lora_invalid_list"))
+    out = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise StudioError(_t("projects.lora_invalid_entry"))
+        name = str(item.get("name") or "").strip()
+        if not name and not keep_empty:
+            continue
+        try:
+            strength = round(float(item.get("strength", 1.0)), 4)
+        except (TypeError, ValueError):
+            raise StudioError(_t("projects.lora_invalid_strength", name=name or "?"))
+        out.append({"name": name, "strength": strength, "enabled": bool(item.get("enabled", True))})
+    return out
+
+
 def merge_loras(*lists):
     """Later lists win for a file present in an earlier one (its strength replaces the earlier one, in place)."""
     out = []
@@ -209,9 +279,22 @@ def merge_loras(*lists):
     return out
 
 
+def _merge_legacy_loras(project_loras, branch_loras):
+    """0.74 migration: combine pre-0.74 project stack (with enabled flags) + legacy branch extra LoRAs."""
+    out = clean_branch_loras(project_loras, keep_empty=True)
+    for item in clean_loras(branch_loras):
+        same = next((x for x in out if x["name"] == item["name"]), None)
+        if same:
+            same["strength"] = item["strength"]
+            same["enabled"] = True
+        else:
+            out.append({"name": item["name"], "strength": item["strength"], "enabled": True})
+    return out
+
+
 def default_extra_loras(branch):
-    """The LoRA a branch adds to its takes (on top of the project stack)."""
-    return clean_loras(branch.get("loras"))
+    """Active LoRAs of a branch (kept for compatibility)."""
+    return [{"name": l["name"], "strength": l["strength"]} for l in clean_branch_loras(branch.get("loras"), keep_empty=False) if l.get("enabled")]
 
 
 # --------------------------------------------------------------------------- default settings
@@ -248,7 +331,10 @@ def save_defaults(path: Path, data):
     if problem:
         raise StudioError(problem)
     ref_size = check_ref_size(data.get("first_branch_ref_size", current["first_branch_ref_size"]))
-    settings = strip_branch_keys(migrate_settings({k: v for k, v in data.items() if k not in ("first_branch_size", "first_branch_ref_size")}))
+    incoming = {k: v for k, v in data.items() if k not in ("first_branch_size", "first_branch_ref_size")}
+    if "loras" in incoming or "lora_name" in incoming:
+        incoming = migrate_settings(incoming)
+    settings = strip_branch_keys(incoming)
     out = dict(current)
     out.update(settings)
     out["first_branch_size"] = size
@@ -365,16 +451,17 @@ def create_project(root, name: str, mode: str, defaults=None):
     for sub in SUBDIRS:
         (path / sub).mkdir(parents=True, exist_ok=True)
     now = time.time()
-    defaults = dict(defaults or DEFAULT_SETTINGS)
+    defaults = migrate_settings(dict(DEFAULT_SETTINGS, **(defaults or {})))
     first = defaults.pop("first_branch_size", list(DEFAULT_BRANCH_SIZE))
     first_ref = defaults.pop("first_branch_ref_size", DEFAULT_REF_SIZE)
+    branch_defaults = {k: json.loads(json.dumps(defaults[k])) for k in BRANCH_GEN_KEYS if k in defaults}
     _write_json(path / "project.json", {"studio_version": STUDIO_VERSION, "format": PROJECT_FORMAT, "created": now,
-                                        "settings": strip_branch_keys(migrate_settings(defaults)),
+                                        "settings": strip_project_branch_keys(defaults),
                                         "first_branch_size": first, "first_branch_ref_size": first_ref,
                                         "legacy_ref_image_size": "match", "branches": [],
                                         "essence": {"mode": mode, "video": "none", "context_frames": plan_core.DEFAULT_CONTEXT},
                                         "song": ""})
-    create_branch(root, name, master=skeleton_plan(name, mode))
+    create_branch(root, name, master=skeleton_plan(name, mode), branch_defaults=branch_defaults)
     return read_project(root, name)
 
 
@@ -459,10 +546,24 @@ def read_meta(path: Path):
     if too_old(meta):
         raise StudioError(_t("projects.too_old", name=path.name, version=meta.get("studio_version") or "?"), code="too_old")
     meta.setdefault("branches", [])
+    legacy = migrate_settings(dict(DEFAULT_SETTINGS, **(meta.get("settings") or {})))
     for branch in meta["branches"]:
         if branch.get("ref_image_size") not in REF_SIZES:
             branch["ref_image_size"] = DEFAULT_REF_SIZE
         branch["song"] = meta.get("song") or ""        # 0.43: the song is the project's, the same in every branch
+        # 0.74: migrate diffusion model, full LoRA stack and sampling from project settings onto each branch
+        if "unet_name" not in branch:
+            for k in BRANCH_GEN_KEYS:
+                if k == "loras":
+                    branch["loras"] = _merge_legacy_loras(legacy.get("loras") or [], branch.get("loras") or [])
+                else:
+                    branch[k] = json.loads(json.dumps(legacy.get(k, DEFAULT_SETTINGS[k])))
+        else:
+            for k in BRANCH_GEN_KEYS:
+                if k == "loras":
+                    branch["loras"] = clean_branch_loras(branch.get("loras"), keep_empty=True)
+                elif k not in branch:
+                    branch[k] = json.loads(json.dumps(legacy.get(k, DEFAULT_SETTINGS[k])))
     return meta
 
 
@@ -609,8 +710,8 @@ def read_project(root, name):
     path = project_dir(root, name)
     meta = read_meta(path)
     saved = meta.get("settings") or {}
-    settings = dict(DEFAULT_SETTINGS)
-    settings.update(strip_branch_keys(migrate_settings(saved)) if saved else {})
+    settings = strip_project_branch_keys(dict(DEFAULT_SETTINGS))
+    settings.update(strip_project_branch_keys(migrate_settings(saved)) if saved else {})
     twig = selected_plan(path, meta)
     errors, warnings = plan_core.validate(json.loads(json.dumps(twig["plan"]))) if twig["plan"] else (["no plan"], [])
     return {"name": path.name, "path": str(path), "plan": twig["plan"], "plan_locked": twig["locked"],
@@ -683,10 +784,10 @@ def portions_ok(clips, keep):
 
 
 def branch_states(path: Path, meta=None):
-    """{branch id: {"has_takes"}}: what the branch settings grey out."""
+    """{branch id: {"has_takes", "draft_upscale"}}: what the branch settings grey out."""
     meta = meta or read_meta(path)
     with_takes = branches_with_takes(path, meta)
-    return {b["id"]: {"has_takes": b["id"] in with_takes} for b in meta["branches"]}
+    return {b["id"]: {"has_takes": b["id"] in with_takes, "draft_upscale": bool(b.get("draft_upscale"))} for b in meta["branches"]}
 
 
 # --------------------------------------------------------------------------- start video
@@ -737,7 +838,7 @@ def next_branch_number(path: Path, meta):
     return max(used + [0]) + 1
 
 
-def create_branch(root, name, master=None, source=None, copy=None, label=None):
+def create_branch(root, name, master=None, source=None, copy=None, label=None, branch_defaults=None):
     """A new branch. Its settings and its master plan are copies of `source` (default: the last branch created);
     master: its master plan instead (a plan file). copy (0.60): {clip index: take id} of a twig of the source branch
     copied into the new branch (duplication with clips: real copies, its master line; see takes.copy_take); its
@@ -751,13 +852,22 @@ def create_branch(root, name, master=None, source=None, copy=None, label=None):
     last = max(branches, key=lambda b: b.get("created", 0)) if branches else None
     if source:
         last = find_branch(branches, source)
+    gen_src = last if last else (branch_defaults or migrate_settings(dict(DEFAULT_SETTINGS, **(meta.get("settings") or {}))))
     branch = {"id": f"b{number}", "name": _t("projects.branch", number=number), "color": BRANCH_COLORS[(number - 1) % len(BRANCH_COLORS)],
               "song": last["song"] if last else "",
               "width": int(last.get("width", DEFAULT_BRANCH_SIZE[0])) if last else int((meta.get("first_branch_size") or DEFAULT_BRANCH_SIZE)[0]),
               "height": int(last.get("height", DEFAULT_BRANCH_SIZE[1])) if last else int((meta.get("first_branch_size") or DEFAULT_BRANCH_SIZE)[1]),
               "ref_image_size": (last.get("ref_image_size") if last else meta.get("first_branch_ref_size")) or DEFAULT_REF_SIZE,
+              "unet_name": str(gen_src.get("unet_name") if gen_src.get("unet_name") is not None else DEFAULT_SETTINGS["unet_name"]),
+              "weight_dtype": str(gen_src.get("weight_dtype") or DEFAULT_SETTINGS["weight_dtype"]),
+              "attention": str(gen_src.get("attention") if gen_src.get("attention") is not None else DEFAULT_SETTINGS["attention"]),
+              "sampler_name": str(gen_src.get("sampler_name") or DEFAULT_SETTINGS["sampler_name"]),
+              "scheduler": str(gen_src.get("scheduler") or DEFAULT_SETTINGS["scheduler"]),
+              "steps": int(gen_src.get("steps") or DEFAULT_SETTINGS["steps"]),
+              "shift_video": float(gen_src.get("shift_video") if gen_src.get("shift_video") is not None else DEFAULT_SETTINGS["shift_video"]),
+              "shift_audio": float(gen_src.get("shift_audio") if gen_src.get("shift_audio") is not None else DEFAULT_SETTINGS["shift_audio"]),
               "upscale": json.loads(json.dumps(last.get("upscale") or DEFAULT_UPSCALE)) if last else json.loads(json.dumps(DEFAULT_UPSCALE)),
-              "loras": clean_loras(last.get("loras")) if last else [],
+              "loras": clean_branch_loras(gen_src.get("loras"), keep_empty=True),
               "sigma_tail": sigma_tail_of(last) if last else sigma_tail_of({}),
               "geiru": geiru_of(last) if last else False,
               "created": time.time()}
@@ -786,7 +896,7 @@ def update_branch(root, name, branch_id, changes):
     path = project_dir(root, name)
     meta = read_meta(path)
     branch = find_branch(meta["branches"], branch_id)
-    if branch_id in branches_with_takes(path, meta):
+    if branch_id in branches_with_takes(path, meta) or branch.get("draft_upscale"):
         frozen = []
         if any(k in changes and int(changes[k]) != int(branch.get(k) or 0) for k in ("width", "height")):
             frozen.append(_t("projects.frozen_size"))
@@ -806,8 +916,36 @@ def update_branch(root, name, branch_id, changes):
         merged = upscale_of(branch)
         merged.update({k: v for k, v in value.items() if k in UPSCALE_KEYS})
         branch["upscale"] = merged
-    if "loras" in changes:                  # a generation setting too: no take becomes invalid
-        branch["loras"] = clean_loras(changes["loras"])
+    if "loras" in changes:                  # 0.74: full LoRA stack on the branch (no take becomes invalid)
+        branch["loras"] = clean_branch_loras(changes["loras"], keep_empty=True)
+    if "unet_name" in changes:
+        branch["unet_name"] = str(changes["unet_name"] or "").strip()
+    if "weight_dtype" in changes:
+        branch["weight_dtype"] = str(changes["weight_dtype"] or "default").strip() or "default"
+    if "attention" in changes:
+        branch["attention"] = str(changes["attention"] or "")
+    if "sampler_name" in changes:
+        branch["sampler_name"] = str(changes["sampler_name"] or "").strip()
+    if "scheduler" in changes:
+        branch["scheduler"] = str(changes["scheduler"] or "").strip()
+    if "steps" in changes:
+        try:
+            steps = int(changes["steps"])
+        except (TypeError, ValueError):
+            raise StudioError(_t("projects.invalid_settings")) from None
+        branch["steps"] = max(1, min(200, steps))
+    if "shift_video" in changes:
+        try:
+            sv = float(changes["shift_video"])
+        except (TypeError, ValueError):
+            raise StudioError(_t("projects.invalid_settings")) from None
+        branch["shift_video"] = sv
+    if "shift_audio" in changes:
+        try:
+            sa = float(changes["shift_audio"])
+        except (TypeError, ValueError):
+            raise StudioError(_t("projects.invalid_settings")) from None
+        branch["shift_audio"] = sa
     if "sigma_tail" in changes:             # 0.54: a generation setting too (each take records what it used)
         from . import sigmas
         merged = sigma_tail_of(branch)
@@ -905,15 +1043,17 @@ def add_master_clip(root, name, branch_id, index, entry):
 
 
 def save_settings(root, name, settings):
-    """« Réglages du projet »: models, sampling, LoRA stack, previews (the essence has its own route: set_essence)."""
+    """« Réglages du projet »: shared models (CLIP, VAE), preview quality & live preview (0.74: diffusion model,
+    LoRA stack and sampling live on each branch; read_meta migrates existing branches before stripping)."""
     path = project_dir(root, name)
     if not isinstance(settings, dict):
         raise StudioError(_t("projects.invalid_settings"))
-    settings = strip_branch_keys(migrate_settings(settings))
     meta = read_meta(path)
-    meta["settings"] = settings
+    clean = strip_project_branch_keys(dict(DEFAULT_SETTINGS))
+    clean.update(strip_project_branch_keys(migrate_settings(settings)))
+    meta["settings"] = clean
     _write_json(path / "project.json", meta)
-    return {"settings": settings}
+    return {"settings": clean}
 
 
 def use_twig_plan(root, name, branch_id, leaf, label=None, pending=None):
@@ -953,13 +1093,15 @@ def read_plan_file(data: bytes, filename: str):
 
 
 def new_branch(root, name, how="empty", source=None, leaf=None, upto=None, data: bytes = None, filename="plan.json",
-               label=None, keep=None, keep_from=None):
+               label=None, keep=None, keep_from=None, width=None, height=None, draft_upscale=None):
     """« + nouvelle branche »: how = "empty" (settings and master plan of the last branch), "file" (data: a plan
     file as master plan), "copy" (settings and master plan of `source`, no clip), "clips" (the clips 1..upto of
-    the twig of `source` ending with `leaf` are copied into the new branch, 0.60; master plan: the plan of that twig).
+    the twig of `source` ending with `leaf` are copied into the new branch, 0.60; master plan: the plan of that twig),
+    "upscale" (0.73: new branch at a higher resolution carrying the chosen clips as pending drafts to regenerate via
+    pass-2 latent upscale only, with locked upscale settings).
     keep (0.49): the clip indices copied instead of 1..upto, portions that each start a scene (the others are left
     free). keep_from (0.62.5, "file"): the branch whose master plan's media the file keeps (keep_media)."""
-    from . import plans
+    from . import plans, workflows
     path = project_dir(root, name)
     if how == "file":
         plan, kept = read_plan_file(data or b"", filename), None
@@ -970,9 +1112,9 @@ def new_branch(root, name, how="empty", source=None, leaf=None, upto=None, data:
         return out
     if how == "copy":
         return create_branch(root, name, source=source, label=label)
-    if how == "clips":
+    if how in ("clips", "upscale"):
         meta = read_meta(path)
-        find_branch(meta["branches"], source)
+        src_branch = find_branch(meta["branches"], source)
         if not leaf:
             raise StudioError(_t("projects.duplicate_needs_a_selection"))
         twig = plans.plan_of(path, source, leaf, project_name=path.name)
@@ -997,7 +1139,72 @@ def new_branch(root, name, how="empty", source=None, leaf=None, upto=None, data:
         without = [i for i in keep if not twig["chain"][i - 1]]
         if without:            # 0.53.6: a clip before a new scene made first, without a take yet
             raise StudioError(_t("plans.clip_before_missing", index=without[0]))
-        return create_branch(root, name, master=master, source=source, copy={i: twig["chain"][i - 1] for i in keep}, label=label)
+        if how == "clips":
+            return create_branch(root, name, master=master, source=source, copy={i: twig["chain"][i - 1] for i in keep}, label=label)
+        # 0.73: how == "upscale" — validate target size, locked upscale settings, and draft latents
+        src_w, src_h = int(src_branch.get("width") or DEFAULT_BRANCH_SIZE[0]), int(src_branch.get("height") or DEFAULT_BRANCH_SIZE[1])
+        try:
+            tgt_w, tgt_h = int(width), int(height)
+        except (TypeError, ValueError):
+            raise StudioError(_t("projects.draft_upscale_invalid_size")) from None
+        size_err = plan_core.check_size(tgt_w, tgt_h)
+        if size_err:
+            raise StudioError(size_err)
+        cfg = clean_draft_upscale(draft_upscale)
+        plan_info = workflows.draft_upscale_plan(cfg, src_w, src_h, tgt_w, tgt_h)
+        known = plans.records_by_id(path)
+        entries = []
+        for i in keep:
+            tid = twig["chain"][i - 1]
+            if not takes.latent_ok(path, i, tid):
+                raise StudioError(_t("projects.draft_upscale_no_latent", index=i, take=tid))
+            rec = (known.get(tid) or (i, {}))[1]
+            entries.append((i, tid, rec))
+        out = create_branch(root, name, master=master, source=source, label=label)
+        bid = out["branch"]["id"]
+        draft_takes = {}
+        for i, tid, rec in entries:
+            src_lat, _meta, src_mp4 = takes.take_files(path, i, tid)
+            dst_lat, dst_mp4 = draft_upscale_files(path, bid, i)
+            _link_or_copy(src_lat, dst_lat)
+            has_prev = False
+            if src_mp4.is_file():
+                _link_or_copy(src_mp4, dst_mp4)
+                has_prev = True
+            st = rec.get("studio") or {}
+            draft_takes[str(i)] = {
+                "take": tid,
+                "seed": rec.get("seed"),
+                "width": int(rec.get("width") or src_w),
+                "height": int(rec.get("height") or src_h),
+                "frames": int(rec.get("frames") or 0),
+                "context": int(st.get("context") or 0),
+                "tail": int(st.get("tail") or 0),
+                "has_preview": has_prev,
+            }
+        meta2 = read_meta(path)
+        br = find_branch(meta2["branches"], bid)
+        br["width"], br["height"] = tgt_w, tgt_h
+        # New branch defaults regular 2-pass upscale off (future clips generate directly at target size unless enabled)
+        br["upscale"] = clean_upscale(dict(br.get("upscale") or {}, enabled=False))
+        br["draft_upscale"] = {
+            "source_branch": source,
+            "source_branch_name": src_branch.get("name") or source,
+            "source_size": [src_w, src_h],
+            "upscaler": cfg["upscaler"],
+            "model": cfg["model"],
+            "sharpness": cfg["sharpness"],
+            "pass2_sigmas": cfg["pass2_sigmas"],
+            "pass2_loras": cfg["pass2_loras"],
+            "pass2_sampler": cfg["pass2_sampler"],
+            "lock_audio": cfg["lock_audio"],
+            "summary": plan_info["summary"],
+            "takes": draft_takes,
+        }
+        _write_json(path / "project.json", meta2)
+        out["branch"] = br
+        out["branches"] = meta2["branches"]
+        return out
     return create_branch(root, name, label=label)
 
 

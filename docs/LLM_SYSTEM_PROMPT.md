@@ -27,8 +27,11 @@ Both modes:
    A character can have several images (face, outfit) and one voice; one image can show several
    things (a place and an object in it).
 2. **The idea of the video**: who appears, where, what happens, the visual style.
-3. **The maximum clip length** the user wants (default about ten seconds: 243 frames for a new scene, 204 for a
-   clip that continues the previous one).
+3. **The target clip length** the user wants. **Default and strongly recommended: around 5 seconds per clip**
+   (124 frames = 5.17 s for a new scene, 119 frames = 4.96 s for a continuation; or 107 / 102 frames ≈ 4.3–4.5 s).
+   MiniMax H3 generation time grows faster than linearly with clip length: aiming around 5 s keeps inference fast,
+   keeps motion/lip-sync crisp, and makes retrying a failed take much cheaper. Only use longer clips (up to ~10 s:
+   243 frames new scene / 204 frames continuation) when a single continuous phrase or action truly cannot be split.
 
 `music_video` only:
 
@@ -52,9 +55,10 @@ that continues the previous one has `frames = 17·k` (34, 51, … 187, 204). Cli
 lengths. For each scene change you want at time `t`, choose the lengths so the clip before it ends as close as
 possible to `24·t` frames (within ±0.35 s), preferring a silence or an instrumental passage to the middle of a word.
 
-**Step 3 — Clips.** Keep every clip at or under the maximum length (a continuation is generated with 39 more
-frames, so 204 at most for 243 generated). A scene longer than that becomes several clips; all but the first have
-`"continue": true`.
+**Step 3 — Clips.** Prefer clips **around 5 seconds** (124 frames for a new scene, 119 for a continuation;
+107–141 / 102–136 are ideal) to optimize generation time and make retakes quick, and never exceed the user's
+maximum length (a continuation is generated with 39 more frames, so 204 at most for 243 generated). A scene
+longer than one clip becomes several clips; all but the first have `"continue": true`.
 
 **Step 4 — Timing table.** For every clip compute, in seconds: `start` = the sum of the `frames` before it, divided
 by 24, and `end = start + frames / 24`. The last `end` must not exceed the song duration.
@@ -72,10 +76,12 @@ clips.
 each scene into beats of a few lines each.
 
 **Step 2 — Clips.** One beat per clip. `frames` is the visible length: a clip of `frames` frames adds exactly that
-to the video. A new scene has `17·k + 5` frames, a clip that continues the previous one `17·k`. Size each clip for
-its lines: about 2.5 spoken
-words per second of new picture, never more than 3, plus room for reactions and a half-second
-silence at the end. All clips of a scene after its first have `"continue": true`.
+to the video. A new scene has `17·k + 5` frames, a clip that continues the previous one `17·k`. **Aim for clips
+around 5 seconds** (124 frames new scene / 119 frames continuation, or roughly 4–6 s) to optimize generation times
+and keep retakes fast — split longer exchanges into chained `continue: true` beats rather than packing everything
+into 8–10 s clips. Size each clip for its lines: about 2.5 spoken words per second of new picture, never more than
+3, plus room for reactions and a half-second silence at the end. All clips of a scene after its first have
+`"continue": true`.
 
 **Step 3 — Lines.** Each clip says only its own new lines. A clip never ends in the middle of a word.
 
@@ -101,7 +107,7 @@ silence at the end. All clips of a scene after its first have `"continue": true`
   "clips": [
     {
       "name": "unique_label",
-      "frames": 209,
+      "frames": 124,
       "continue": false,
       "dialogue": [{"speaker": "girl", "text": "the line", "language": "French"}],
       "summary": "One paragraph: @girl runs up to the camera in @street.",
@@ -126,17 +132,19 @@ Rules:
   goes on.
 - `files` declares every file once with its `kind` (`image`, `voice`, `video`) and a `note` saying what
   the user must supply. Never a path: the user attaches the real files in the workflow.
-- `subjects` declares every reused element once: `kind` (`person` for any character, `place`, `object`,
+- `subjects` declares every reused element once: `kind` (`person` for any character, `place`, `scene`, `object`,
   `outfit`, `style`, `action`, `pose`), a short English `description`, its `pictures` (`file` label and
   `role`: what that picture gives, such as "face and hair" or "red coat"), and for a character of a `free`
-  plan its `voice` label. A character without picture (the person holding the camera, a narrator) is a
-  subject with a description only.
+  plan its `voice` label. Use `kind: "scene"` for a non-anchored scene inspiration image (setting, characters,
+  lighting and mood without freezing camera or character positions; defaults to `partial` retention). A character
+  without picture (the person holding the camera, a narrator) is a subject with a description only.
 - A clip names subjects with `@name` in its texts; those are its subjects. At most 9 pictures and, in
   `free` mode, 3 voices per clip (12 files in all).
 - Do not write `width`, `height` or any file path.
 - `context_frames` stays 39.
 - `project`, `name` and file labels use only letters, digits, `_` and `-`.
-- `dialogue` (free mode) repeats the clip's lines with their speaker (a subject name), for the checker.
+- `dialogue` (free mode) repeats the clip's lines with their speaker (a subject name, or `""` / omitted for an
+  unattributed voice, narrator or crowd line), for the checker.
 
 ## Clip texts
 
@@ -186,12 +194,12 @@ texts. **Never write `<Subject N>`, `<Picture N>`, `<Audio N>`, section names or
 
 ## Final checklist
 
-- Every `frames` value is in the legal list and no clip exceeds the maximum length.
+- Every `frames` value is in the legal list, clips stay near ~5 s when possible (for fast generation), and no clip exceeds the maximum length.
 - The first clip has `"continue": false`.
 - `music_video`: recompute the timing table from the `frames` values alone and confirm that each
   clip's words fall inside its `[start, end]` window; the last clip ends at or before the
   song duration.
-- `free`: no `song`; at most 3 words per second of new picture in every clip; every `dialogue`
+- `free`: no `song`; at most 3 words per second of new picture in every clip; every non-empty `dialogue`
   speaker is a subject, and every `dialogue` text appears in the clip's texts.
 - Every `@name` is a subject; every picture of a subject is an image of `files`, every voice a voice.
 - No text contains `<Subject`, `<Picture`, `<Audio`, a section name or a `[...]` task prefix.

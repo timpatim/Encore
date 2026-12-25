@@ -137,5 +137,14 @@ try:
 except latents.LatentError:
     check("a latent shorter than the frames asked is refused", True)
 
+# 0.73.2: split_to_comfy_latents produces stock ComfyUI .latent files with latent_tensor + latent_format_version_0
+v_out, a_out = tmp / "split_v.latent", tmp / "split_a.latent"
+latents.split_to_comfy_latents(tmp / "cut_F32.safetensors", v_out, a_out)
+vh, ah = latents.read_header(v_out), latents.read_header(a_out)
+check("split_to_comfy_latents writes latent_tensor + latent_format_version_0",
+      "latent_tensor" in vh and "latent_format_version_0" in vh and vh["latent_tensor"]["shape"] == [1, 3, 62, 2, 4]
+      and "latent_tensor" in ah and "latent_format_version_0" in ah and ah["latent_tensor"]["shape"] == [1, 2, 2, 348],
+      (vh, ah))
+
 print("FAILED" if FAILS else "ALL OK")
 sys.exit(1 if FAILS else 0)

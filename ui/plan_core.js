@@ -23,7 +23,8 @@ const H3 = (() => {
     const CLIP_KEYS = new Set(["name", "frames", "continue", "anchors", "subjects", "summary", "description", "soundscape", "music",
         "prompt_override", "defs", "seed", "lyrics", "dialogue", "notes", "edit", "edit_start"]);
     const FILE_KINDS = ["image", "voice", "video"];
-    const SUBJECT_KINDS = ["person", "place", "object", "outfit", "style", "action", "pose"];
+    const SUBJECT_KINDS = ["person", "place", "scene", "object", "outfit", "style", "action", "pose"];
+    const defaultKeepFor = (kind) => (kind === "scene" ? "partial" : "identical");
     const KEEPS = ["identical", "partial", "attribute", "loose"], VOICE_KEEPS = ["exact", "partial", "timbre", "loose"];
     const VOICE_USES = ["auto", "always", "never"];       // 0.62.4 (core.VOICE_USES)
     const TEXT_KEYS = ["summary", "description", "soundscape", "music"];
@@ -83,15 +84,20 @@ const H3 = (() => {
                 const found = [...text.slice(cut, m.index).matchAll(speakerRe())].filter((x) => number.has(x[1]));
                 const explicit = found.filter((x) => x[2]);
                 let speaker = explicit.length ? explicit[explicit.length - 1][1] : null;
+                let dlgMatched = false;
                 if (speaker === null) {
                     const said = squash(m[1]);
                     for (const line of dialogue) {
                         const who = (line || {}).speaker, words = squash(String((line || {}).text || ""));
-                        if (number.has(who) && words && said.includes(words)) { speaker = who; break; }
+                        if (words && said.includes(words)) {
+                            dlgMatched = true;
+                            if (number.has(who)) speaker = who;
+                            break;
+                        }
                     }
                 }
-                if (speaker === null && found.length) speaker = found[0][1];
-                if (speaker === null && cut === lastEnd) speaker = lastSpeaker;
+                if (speaker === null && !dlgMatched && found.length) speaker = found[0][1];
+                if (speaker === null && !dlgMatched && cut === lastEnd) speaker = lastSpeaker;
                 if (speaker) out.add(speaker);
                 lastSpeaker = speaker; lastEnd = m.index + m[0].length;
             }
@@ -573,7 +579,7 @@ const H3 = (() => {
                 const where = _t("check.line", { v0: k + 1 });
                 if (!line || typeof line !== "object") { err(_t("check.must_be_an_object_with_speaker", { where }), n); return; }
                 for (const key of Object.keys(line)) if (!DIALOGUE_KEYS.has(key) && !key.startsWith("_")) warn(_t("check.unknown_key_ignored_2", { where, key }), n);
-                if (typeof line.speaker !== "string" || !(line.speaker in definitions(plan, clip).subjects)) err(_t("check.the_speaker_must_be_a_subject", { where, v1: JSON.stringify(line.speaker) }), n);
+                if (line.speaker !== undefined && line.speaker !== null && line.speaker !== "" && (typeof line.speaker !== "string" || !(line.speaker in definitions(plan, clip).subjects))) err(_t("check.the_speaker_must_be_a_subject", { where, v1: JSON.stringify(line.speaker) }), n);
                 if (typeof line.text !== "string" || !line.text.trim()) { err(_t("check.empty_text", { where }), n); return; }
                 words += line.text.trim().split(/\s+/).length;
                 const said = [...TEXT_KEYS.map((k) => clip[k] || ""), clip.prompt_override || ""].join(" ");
@@ -649,7 +655,7 @@ const H3 = (() => {
         isRun, largestRun, isVisible, nearestVisible, snapVisible, snapContext, isAvBoundary, avContextValues, mode, timeline, framesLegal, validate,
         PLAN_VERSION, startVideo, startRow, fitSegment, finalStart, songOffset, pyRound, editVideo, editSlices, editSlice, editIntervals, editCuts, EDIT_MIN_FRAMES, EDIT_MAX_FRAMES, editClipCount,
         contextOf, squash, mentions, mentionRe, definitions, clipSubjects, clipFiles, speakersOf, instructionOf,
-        FILE_KINDS, SUBJECT_KINDS, KEEPS, VOICE_KEEPS, VOICE_USES, TEXT_KEYS, SUBJECT_NAME_RE, MAX_REFS, MAX_VOICES, MAX_REF_FILES,
+        FILE_KINDS, SUBJECT_KINDS, defaultKeepFor, KEEPS, VOICE_KEEPS, VOICE_USES, TEXT_KEYS, SUBJECT_NAME_RE, MAX_REFS, MAX_VOICES, MAX_REF_FILES,
         takeBranch, usablePrefix,
     };
 })();

@@ -3,6 +3,113 @@
 Versions of Encore (called H3 Studio up to 0.16). Each version is delivered as `Encore_vX.Y.zip`.
 Since 0.50, Encore no longer needs the ComfyUI plugin ComfyUI-H3-ClipPlan (up to 0.49: 4.0 or newer).
 
+## 0.74.1
+
+- **Context-aware ETA estimation (resolution in MP, sampler, steps, and `draft_upscale` tracking).**
+  - `timings.json` now records `mp`, `steps`, `sampler`, `attention`, and `draft_upscale` per generation (keeping up to 120 clip entries and 60 for other job types; fully backward-compatible with existing `timings.json` files).
+  - Estimation filters comparable runs (same sampler/attention and MP within ±15%) so switching from e.g. `0.6 MP` to `0.98 MP` or changing sampler immediately uses accurate timings instead of mixing unrelated runs; unseen resolutions extrapolate super-linearly across known MP buckets (clamped exponent `[0, 1.2]`).
+  - Fixed `draft_upscale` ETA tracking: jobs record actual pass-2 step count and sampler, and websocket progress tracks ComfyUI node `75` alongside node `25` so live speed recalculation works from step 1 and shares per-step timings with normal clips at the same resolution.
+
+## 0.74.0
+
+- **Diffusion model, full LoRA stack, and sampling settings moved to each branch.**
+  - Each branch now owns its own `unet_name`, `weight_dtype`, full `loras` stack (with per-LoRA enabled checkboxes), and sampling settings (`attention`, `sampler_name`, `scheduler`, `steps`, `shift_video`, `shift_audio`) — making each branch an independent test bench for comparing models, LoRAs, and samplers side by side.
+  - Project Settings keeps project-wide essence (mode, video, song, context), previews (`crf`, live preview), and shared models (`clip_name`, `clip_type`, `video_vae`, `audio_vae`); Default Settings still stores all fields to initialize the first branch of new projects.
+  - The Launch Panel (`New take` / `Next clip`) now displays the full LoRA stack (pre-filled from the branch or forked take) so any LoRA can be toggled, adjusted, or replaced for a single take.
+  - Transparent migration on existing projects: pre-0.74 branches automatically inherit the project's diffusion model, sampling, and merged `project + branch` LoRAs without invalidating any existing take.
+
+## 0.73.3
+
+- **Takes graph: adjacent alternative takes stay on the same row.**
+  - Omitted the full-column dashed `+ clip following` slot box on non-master-line takes between existing clips of the
+    plan (kept on the master line and after the last clip of the plan; each take's hover `+ next clip` button remains
+    available). Adjacent forks (e.g. clips 17 and 18) no longer push each other down onto separate rows.
+
+## 0.73.2
+
+- **Fixed draft-upscale ComfyUI crash (`'list' object has no attribute 'unbind'`).**
+  - `MiniMaxH3MotionContextLoadLatent` intentionally returns a plain `[video, audio]` list rather than a `NestedTensor`,
+    which `LTXVSeparateAVLatent` cannot unbind.
+  - Encore now splits the saved draft `.safetensors` into stock ComfyUI `.latent` files (`latent_tensor` +
+    `latent_format_version_0`) via `latents.split_to_comfy_latents` and loads them with ComfyUI's built-in `LoadLatent`
+    node directly into the upscaler and `LTXVConcatAVLatent`.
+
+## 0.73.1
+
+- **Fixed « New take » error `the plan chosen does not go through this take of clip N`.**
+  - `_compose_launch_plan` in `encore/engine.py` now passes the explicit `after` take for `index - 1` into
+    `plans.plan_of(..., prefer=...)` (and skips the mismatch check when `after` is omitted for a standalone new scene),
+    preventing false rejections when forking a new-scene clip (`✂`) whose predecessor differs from the currently saved
+    `selection.json` (or lives on another branch).
+  - `plans.predecessor_of` now also falls back to `record.parent` (matching `takes.predecessor`), and pending queue
+    records expose `draft_upscale` metadata.
+
+## 0.73.0
+
+- **Draft-to-target resolution branch upscale (latent upscale + pass 2 only).**
+  - In **Duplicate branch**, added **"upscale to a new resolution"** (`how="upscale"`): creates a new branch at a higher
+    resolution (e.g. `0.6 MP → 0.9 MP`), carrying over the selected clips as pending drafts backed by their existing
+    `.safetensors` latents (hardlinked/copied under `store/draft_upscale/<branch>/`).
+  - Pending draft clips appear on the new branch's master line with their lower-res preview video, an amber dashed border,
+    a `⇧ to regenerate` badge, and a `source → target` resolution pill (plus a pending count pill in the branch header).
+  - Regenerating a pending clip (individually or sequentially via `▶▶`) skips pass 1 completely, upscales the saved draft
+    latent with the locked upscaler (`LBH 3D` / `LBH 2D` / `ComfyUI`), splices the already-refined high-res context frames
+    when continuing the previous clip, locks the draft's audio by default in free mode (optional), and runs only the pass-2
+    diffusion steps (`ManualSigmas`).
+  - Upscale parameters and target resolution are locked for the branch; once regenerated, each high-res take replaces its
+    pending draft cell in place while retaining its link to the draft latent so **New take** can retry pass 2 with another
+    seed. Any new clips added afterwards generate normally at the new branch's resolution.
+
+## 0.72.1
+
+- **Takes graph: compact per-column contour layout (fixes staircase vertical offset).**
+  - Replaced the global subtree bounding-box height calculation (`sizeOf`/`place`) in `ui/plan_takes_ui.js` with a
+    per-column contour layout (`layoutForest`). Disjoint alternative takes along the master line now share the same row
+    right below the master plan instead of cascading downward in a staircase from right to left, while preserving a
+    straight master line, zero card overlaps, and zero edge crossings.
+
+## 0.72.0
+
+- **New subject kind `scene` (scene inspiration reference, non-anchored).**
+  - Added `scene` to `SUBJECT_KINDS` (`🎬 scene (inspiration)`), described to H3 as *"a scene reference (setting,
+    characters, lighting and atmosphere)"* with default retention **`partially_preserved`** (preserving the room,
+    characters' appearance, lighting and atmosphere while letting camera angle, framing, positions and motion move
+    freely instead of freezing the frame like an anchor). Mentioned via `@name` like any other subject.
+- **Dialogue lines without an attached subject.**
+  - Dialogue lines in free mode can now select **"— No subject"** (empty `speaker`, e.g. for voice-over, narrator,
+    off-screen or background characters without a subject definition), with optional delivery/tone prefix. Validation,
+    H3 speaker numbering (`mark_speakers` / `speakersOf`), and structured shot round-trip parsing preserve unattached
+    lines without wrongly binding them to a nearby `@subject`.
+
+## 0.71.0
+
+- **ComfyUI-H3-FaceRefine-Plus integration (anti-wobble Flow Lock, Stitch Plus & Tone Match).**
+  - Added `ComfyUI-H3-FaceRefine-Plus` (`AnniCodex/ComfyUI-H3-FaceRefine-Plus`) as an optional 1-click installable pack
+    in the Installation screen (`node_packs.json`).
+  - When installed and enabled (on by default), face refinement (`faces.py`) automatically upgrades each pass from
+    stock `H3FaceStitch` to **`H3FaceStitchPlus`** (`tone_mode="freq_sep"`, antialiased sub-pixel placement) followed by
+    **`H3FaceFlowLock`** (frame-by-frame optical flow pinning to kill face wobble), and finishes with
+    **`H3FaceToneMatch`** (`lip_fix=True`, using `VHS_LoadVideoFFmpeg` when available for accurate BT.709 reference
+    colours). Falls back cleanly to stock `H3FaceStitch` when not installed or disabled.
+  - Added **FaceRefine Plus** and **Tone Match** toggles under Home → *Faces refined*, plus a live status indicator in
+    the *Refine the faces* dialog.
+
+## 0.70.0
+
+- **Curtain before/after viewer on the mobile page (for edited clips).**
+  - Added `GET /api/compare/<job_id>` on the mobile server (`mobile.py`) and whitelisted `previews/compare/*.mp4`
+    so edited clip takes expose `can_compare: true` and reuse the cached source passage aligned to the take's exact
+    multi-interval slice (`edit_slice` / `edit_start` / `edit_video`).
+  - In `mobile.html`, opening a finished edited clip shows a **Curtain** toggle button (hidden on non-edited takes,
+    assemblies, VSR and face refinements) with touch-friendly handle/swipe dragging, synchronized original/edited
+    playback (original muted), and mobile play/pause + range scrubbing controls.
+
+## 0.69.5
+
+- **Fix inactive mode rows staying visible in the Auto scenes modal.** `.tk-inline { display: flex; }` was overriding the
+  HTML `hidden` attribute; added `.tk-inline[hidden] { display: none; }` so only the controls matching the selected
+  radio mode are shown in sections 1 and 2 of **✨ Auto…**.
+
 ## 0.69.4
 
 - **Auto scene intervals: target final duration mode & ~5 s default clip length.**

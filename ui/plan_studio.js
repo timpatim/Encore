@@ -825,19 +825,36 @@
             h("div", { class: "hint" }, _t("mobile.hint")));
     }
 
-    // ------------------------------------------------------------------ 0.62.1: faces refined, blended at the cuts
+    // ------------------------------------------------------------------ 0.62.1 / 0.71: faces refined, blended at the cuts & FaceRefine Plus
     function facesSection() {
         const c = P.config;
         const count = h("input", { class: "faces-blend", type: "number", min: 0, max: 24, step: 1, value: c.faces_blend ?? 8, style: "width:70px" });
         const margin = h("input", { class: "faces-margin", type: "number", min: 0, max: 256, step: 8, value: c.faces_margin ?? 80, style: "width:70px" });
+        const plusOn = h("input", { class: "faces-plus", type: "checkbox", checked: (c.faces_plus !== false) || null });
+        const tmOn = h("input", { class: "faces-tonematch", type: "checkbox", checked: (c.faces_tonematch !== false) || null, disabled: !plusOn.checked || null });
         const save = async () => {
             try {
-                P.config = await post("/api/config", { faces_blend: Number(count.value), faces_margin: Number(margin.value) });
-                count.value = P.config.faces_blend; margin.value = P.config.faces_margin; toast(_t("faces.blend_saved"));
+                P.config = await post("/api/config", {
+                    faces_blend: Number(count.value),
+                    faces_margin: Number(margin.value),
+                    faces_plus: plusOn.checked,
+                    faces_tonematch: tmOn.checked,
+                });
+                count.value = P.config.faces_blend; margin.value = P.config.faces_margin;
+                plusOn.checked = P.config.faces_plus !== false;
+                tmOn.checked = P.config.faces_tonematch !== false;
+                tmOn.disabled = !plusOn.checked;
+                toast(_t("faces.blend_saved"));
             } catch (e) { alert(e.message); }
         };
+        plusOn.onchange = () => { tmOn.disabled = !plusOn.checked; save(); };
+        tmOn.onchange = save;
         return h("section", { class: "faces-box" }, h("h3", {}, _t("faces.section")),
-            h("div", { class: "tk-inline" }, h("span", { class: "hint" }, _t("faces.margin_label")), margin),
+            h("label", { class: "tk-check" }, plusOn, _t("faces.plus_label")),
+            h("div", { class: "hint" }, _t("faces.plus_hint")),
+            h("label", { class: "tk-check", style: "margin-top:4px" }, tmOn, _t("faces.tonematch_label")),
+            h("div", { class: "hint" }, _t("faces.tonematch_hint")),
+            h("div", { class: "tk-inline", style: "margin-top:6px" }, h("span", { class: "hint" }, _t("faces.margin_label")), margin),
             h("div", { class: "hint" }, _t("faces.margin_hint")),
             h("div", { class: "tk-inline" }, h("span", { class: "hint" }, _t("faces.blend_label")), count,
                 h("button", { class: "small faces-save", onclick: save }, _t("studio.save"))),
@@ -1169,11 +1186,11 @@
         if (window.H3Takes) window.H3Takes.recompute();
         return res.branch;
     }
-    // a branch's upscale or LoRA, a moment after the last change (one queue per branch and field)
-    function saveBranchLater(id, field, value, failed) {
+    // a branch's setting, a moment after the last change (one queue per branch and field; delay=0 for immediate)
+    function saveBranchLater(id, field, value, failed, delay = 250) {
         const name = P.name;
         delayedSave(`branch:${name}:${id}:${field}`, () => (P.name === name ? putBranch(id, { [field]: value() }, { inOrder: true })
-            : putInOrder(`/api/projects/${encodeURIComponent(name)}/branches/${encodeURIComponent(id)}`, { [field]: value() })), 250,
+            : putInOrder(`/api/projects/${encodeURIComponent(name)}/branches/${encodeURIComponent(id)}`, { [field]: value() })), delay,
             { onError: (e) => toast(failed(e)) });
     }
     // remove a whole branch with its takes and its assembled videos (after confirmation)
@@ -1655,8 +1672,12 @@
     // the form of the upscale settings (branch, clip or take): edits up in place, calls save after each change.
     // size: the end size the summary is computed for; enabled: show the « enabled » row; take: the form of the ▾
     // dialog (settings for one take: no branch hints).
-    function upscaleEditor(up, size, save, { enabled = false, take = false } = {}) {
-        const steps = Number(P.settings.steps) || 8;
+    function upscaleEditor(up, size, save, { enabled = false, take = false, branch = null } = {}) {
+        const b = branch || {};
+        const steps = Number(b.steps ?? P.settings.steps) || 8;
+        const brScheduler = b.scheduler || P.settings.scheduler || "simple";
+        const brSampler = b.sampler_name || P.settings.sampler_name || "res_multistep";
+        const brLoras = Array.isArray(b.loras) ? b.loras : (P.settings.loras || []);
         const body = h("div", { class: "studio-upscale" });
         const set = (k, v, redraw = true) => { up[k] = v; save(); if (redraw) draw(); };
         const row = (label, input, hint) => h("div", { class: "tk-row" }, h("label", {}, label), input, hint ? h("span", { class: "hint" }, hint) : h("span"));
@@ -1706,7 +1727,7 @@
                     _t("studio.1_most_faithful_6_sharpest")) : null,
                 h("h3", {}, _t("studio.pass_1_start_size")),
                 row(_t("studio.steps"), select(up.pass1_mode, [["split", _t("studio.start_of_the_normal_schedule")], ["manual", _t("studio.manual_list")]], (v) => set("pass1_mode", v)),
-                    up.pass1_mode === "split" ? _t("studio.settings_schedule_steps_with_the_sigmashift", { scheduler: P.settings.scheduler, steps }) : _t("studio.decreasing_noise_levels_without_the_sigmashift")),
+                    up.pass1_mode === "split" ? _t("studio.settings_schedule_steps_with_the_sigmashift", { scheduler: brScheduler, steps }) : _t("studio.decreasing_noise_levels_without_the_sigmashift")),
                 up.pass1_mode === "split"
                     ? row(_t("studio.count"), h("input", { type: "number", min: 1, max: steps - 1, value: up.pass1_steps, style: "width:70px", onchange: (e) => set("pass1_steps", Math.trunc(Number(e.target.value)) || 1) }), _t("studio.first_steps_out_of", { steps }))
                     : row(_t("studio.levels"), h("input", { value: up.pass1_sigmas, style: "width:100%", onchange: (e) => set("pass1_sigmas", e.target.value) }), _t("studio.for_example_0_9231_0_8780")),
@@ -1715,12 +1736,87 @@
                     up.pass2_mode === "manual" ? _t("studio.re_noises_at_the_first_level") : _t("studio.the_steps_left_after_pass_1")),
                 up.pass2_mode === "manual" ? row(_t("studio.levels"), h("input", { value: up.pass2_sigmas, style: "width:100%", onchange: (e) => set("pass2_sigmas", e.target.value) }),
                     _t("studio.4_steps_0_9035_0_8000")) : null,
-                row(_t("studio.sampler"), select(up.pass2_sampler, [["", _t("studio.like_pass_1", { sampler_name: P.settings.sampler_name })], ...samplers.map((v) => [v, v])], (v) => set("pass2_sampler", v))),
+                row(_t("studio.sampler"), select(up.pass2_sampler, [["", _t("studio.like_pass_1", { sampler_name: brSampler })], ...samplers.map((v) => [v, v])], (v) => set("pass2_sampler", v))),
                 row(_t("studio.lora"), h("label", { class: "tk-check" }, h("input", { type: "checkbox", checked: Array.isArray(up.pass2_loras) || null,
-                    onchange: (e) => set("pass2_loras", e.target.checked ? JSON.parse(JSON.stringify(P.settings.loras || [])) : null) }), _t("studio.different_lora_in_pass_2")),
-                    Array.isArray(up.pass2_loras) ? _t("studio.replace_those_of_the_settings_for") : _t("studio.like_pass_1_project_settings")),
+                    onchange: (e) => set("pass2_loras", e.target.checked ? JSON.parse(JSON.stringify(brLoras)) : null) }), _t("studio.different_lora_in_pass_2")),
+                    Array.isArray(up.pass2_loras) ? _t("studio.replace_those_of_the_settings_for") : _t("studio.like_pass_1_branch_settings")),
                 loraBox,
                 h("p", { class: "hint" }, _t("studio.the_seam_with_the_previous_clip")),
+            ].filter(Boolean));
+        };
+        draw();
+        return body;
+    }
+
+    // 0.73: client-side validation + summary for draft-to-target latent upscale (mirrors workflows.draft_upscale_plan)
+    function draftUpscaleSummary(du, srcSize, tgtSize) {
+        if (!du || !du.model) return { error: _t("studio.choose_the_upscale_model_file") };
+        const [w0, h0] = srcSize || [0, 0], [w, hh] = tgtSize || [0, 0];
+        if (!w0 || !h0 || !w || !hh || w < w0 || hh < h0 || (w === w0 && hh === h0)) {
+            return { error: _t("engine.draft_upscale_size_must_grow", { w0, h0, width: w, height: hh }) };
+        }
+        const factor = (w / w0 + hh / h0) / 2;
+        if (du.upscaler !== "builtin" && factor > 4) return { error: _t("studio.factor_too_large_4_at_most", { v0: factor.toFixed(2) }) };
+        const v = parseSigmas(du.pass2_sigmas);
+        if (!v) return { error: _t("studio.pass_2_invalid_list_of_noise") };
+        const label = { lbh3d: "LBH 3D", lbh2d: "LBH 2D", builtin: "ComfyUI" }[du.upscaler] || du.upscaler;
+        return {
+            text: _t("engine.draft_upscale_summary", {
+                w0, h0, width: w, height: hh,
+                factor: factor.toFixed(2).replace(/0+$/, "").replace(/\.$/, "").replace(".", H3I18n.decimal()),
+                upscaler: label, steps: v.length - 1,
+            }),
+        };
+    }
+    function draftUpscaleEditor(du, srcSize, tgtSize, onChange, { free = true, branch = null } = {}) {
+        const b = branch || {};
+        const brSampler = b.sampler_name || P.settings.sampler_name || "res_multistep";
+        const brLoras = Array.isArray(b.loras) ? b.loras : (P.settings.loras || []);
+        const body = h("div", { class: "studio-upscale br-du-box" });
+        const set = (k, v, redraw = true) => { du[k] = v; if (onChange) onChange(); if (redraw) draw(); };
+        const row = (label, input, hint) => h("div", { class: "tk-row" }, h("label", {}, label), input, hint ? h("span", { class: "hint" }, hint) : h("span"));
+        const select = (value, options, onchange) => h("select", { onchange: (e) => onchange(e.target.value) },
+            options.map(([v, l, dis]) => h("option", { value: v, selected: String(v) === String(value) || null, disabled: dis || null }, l)));
+        const draw = () => {
+            const installed = (cls) => !P.info || !!P.info[cls];
+            const node = UPSCALERS.find((u) => u[0] === du.upscaler) || UPSCALERS[0];
+            const modelNode = du.upscaler === "builtin" ? ["LatentUpscaleModelLoader", "model_name"] : [node[2], "model_name"];
+            const models = P.info ? (comboValues(P.info, ...modelNode) || []) : [];
+            if (!du.model && models.length) { du.model = models[0]; if (onChange) onChange(); }
+            const modelInput = models.length
+                ? select(du.model, [["", _t("studio.choose_a_file")], ...[...new Set([...(du.model ? [du.model] : []), ...models])].map((m) => [m, m])], (v) => set("model", v))
+                : h("input", { value: du.model || "", placeholder: _t("studio.file_name"), oninput: (e) => set("model", e.target.value.trim(), false), onchange: (e) => set("model", e.target.value.trim()) });
+            const samplers = P.info ? (comboValues(P.info, "KSamplerSelect", "sampler_name") || []) : [];
+            const sum = draftUpscaleSummary(du, srcSize, tgtSize);
+            const loraBox = h("div", {});
+            if (Array.isArray(du.pass2_loras)) {
+                const values = P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [];
+                loraBox.append(...du.pass2_loras.map((l, i) => {
+                    const list = [...new Set([...(l.name ? [l.name] : []), ...values])];
+                    return h("div", { class: `studio-lora${l.enabled ? "" : " off"}` },
+                        h("input", { type: "checkbox", title: _t("studio.active"), checked: l.enabled || null, onchange: (e) => { l.enabled = e.target.checked; if (onChange) onChange(); draw(); } }),
+                        list.length ? select(l.name, [["", _t("studio.choose_a_file")], ...list.map((v) => [v, v])], (v) => { l.name = v; if (onChange) onChange(); })
+                            : h("input", { value: l.name, placeholder: _t("studio.file_name"), onchange: (e) => { l.name = e.target.value.trim(); if (onChange) onChange(); } }),
+                        h("label", { class: "hint" }, _t("studio.strength")),
+                        h("input", { type: "number", step: 0.05, value: l.strength, style: "width:70px", onchange: (e) => { l.strength = Number(e.target.value); if (onChange) onChange(); } }),
+                        h("button", { class: "small danger", onclick: () => { du.pass2_loras.splice(i, 1); if (onChange) onChange(); draw(); } }, "✕"));
+                }), h("button", { class: "small", onclick: () => { du.pass2_loras.push({ name: "", strength: 1.0, enabled: true }); if (onChange) onChange(); draw(); } }, _t("studio.add_a_lora")));
+            }
+            fill(body, ...[
+                h("div", { class: `studio-up-sum ${sum.error ? "err" : ""}` }, sum.error ? `⚠ ${sum.error}` : sum.text),
+                row(_t("studio.node"), select(du.upscaler, UPSCALERS.map(([v, l, cls]) => [v, l + (installed(cls) ? "" : _t("studio.not_installed")), !installed(cls) && v !== du.upscaler]), (v) => { du.model = ""; set("upscaler", v); })),
+                row(_t("studio.model"), modelInput, du.upscaler === "lbh3d" ? downloadHint("upscale_model", models) : null),
+                du.upscaler === "lbh2d" ? row(_t("studio.sharpness"), h("input", { type: "number", min: 1, max: 6, value: du.sharpness || 1, style: "width:70px", onchange: (e) => set("sharpness", Math.max(1, Math.min(6, Math.trunc(Number(e.target.value)) || 1))) }),
+                    _t("studio.1_most_faithful_6_sharpest")) : null,
+                row(_t("studio.levels"), h("input", { class: "br-du-sigmas", value: du.pass2_sigmas || "", style: "width:100%", oninput: (e) => set("pass2_sigmas", e.target.value, false), onchange: (e) => set("pass2_sigmas", e.target.value) }),
+                    _t("studio.draft_upscale_sigmas_hint")),
+                row(_t("studio.sampler"), select(du.pass2_sampler || "", [["", _t("studio.like_pass_1", { sampler_name: brSampler })], ...samplers.map((v) => [v, v])], (v) => set("pass2_sampler", v))),
+                free ? row(_t("studio.audio") || "Audio", h("label", { class: "tk-check" },
+                    h("input", { type: "checkbox", class: "br-du-lock-audio", checked: du.lock_audio !== false || null, onchange: (e) => set("lock_audio", e.target.checked) }),
+                    _t("studio.draft_upscale_lock_audio")), _t("studio.draft_upscale_lock_audio_hint")) : null,
+                row(_t("studio.lora"), h("label", { class: "tk-check" }, h("input", { type: "checkbox", checked: Array.isArray(du.pass2_loras) || null,
+                    onchange: (e) => set("pass2_loras", e.target.checked ? JSON.parse(JSON.stringify(brLoras)) : null) }), _t("studio.different_lora_in_pass_2"))),
+                loraBox,
             ].filter(Boolean));
         };
         draw();
@@ -1734,7 +1830,7 @@
         const up = Object.assign({}, UP_DEFAULT, JSON.parse(JSON.stringify(br.upscale || {})));
         const name = P.name;
         const save = () => saveBranchLater(id, "upscale", () => up, (e) => _t("studio.upscale_not_saved", { message: e.message }));
-        const body = upscaleEditor(up, [Number(br.width), Number(br.height)], save, { enabled: true });
+        const body = upscaleEditor(up, [Number(br.width), Number(br.height)], save, { enabled: true, branch: br });
         modal(_t("studio.latent_upscale_of", { name: br.name }), body, { wide: true, onClose: () => {
             save();
             flushSaves(`branch:${name}:${id}:upscale`).finally(() => { if (window.H3Takes && P.name === name) window.H3Takes.render(); });
@@ -1897,8 +1993,8 @@
                         if (!await H3Dialog.confirm(_t("studio.replace_this_project_s_settings_with"))) return;
                         try {
                             const d = await api("/api/defaults");
-                            delete d.first_branch_size;
-                            delete d.first_branch_ref_size;
+                            for (const k of ["first_branch_size", "first_branch_ref_size", "unet_name", "weight_dtype", "loras",
+                                "attention", "sampler_name", "scheduler", "steps", "shift_video", "shift_audio"]) delete d[k];
                             for (const k of Object.keys(s)) delete s[k];
                             Object.assign(s, d);
                             save(true);
@@ -1916,21 +2012,22 @@
                 row(_t("studio.preview_quality_crf"), num("crf", { min: 0, max: 51 }), _t("studio.lower_better_quality_bigger_files")),
                 livePreview(),
                 h("h3", {}, _t("studio.models")),
-                row(_t("studio.diffusion_model"), choice("unet_name"), dl("unet_name")),
-                row(_t("studio.precision"), choice("weight_dtype")),
+                defaults ? row(_t("studio.diffusion_model"), choice("unet_name"), dl("unet_name")) : null,
+                defaults ? row(_t("studio.precision"), choice("weight_dtype")) : null,
                 row(_t("studio.text_encoder"), choice("clip_name"), dl("clip_name")),
                 row(_t("studio.encoder_type"), choice("clip_type")),
                 row(_t("studio.video_vae"), choice("video_vae"), dl("video_vae")),
                 row(_t("studio.audio_vae"), choice("audio_vae"), dl("audio_vae")),
-                loraStack(),
-                h("div", {}, downloadHint("lora", P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [])),
-                h("details", {}, h("summary", {}, _t("studio.sampling_advanced")),
+                !defaults ? h("p", { class: "hint" }, _t("studio.branch_models_hint")) : null,
+                defaults ? loraStack() : null,
+                defaults ? h("div", {}, downloadHint("lora", P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [])) : null,
+                defaults ? h("details", {}, h("summary", {}, _t("studio.sampling_advanced")),
                     row(_t("studio.attention"), choice("attention", { none: _t("studio.node_not_used") })),
                     row(_t("studio.sampler_2"), choice("sampler_name")),
                     row(_t("studio.scheduler"), choice("scheduler")),
                     row(_t("studio.steps"), num("steps", { min: 1, max: 200 })),
                     row(_t("studio.video_sigma_shift"), num("shift_video", { step: 0.1 })),
-                    row(_t("studio.audio_sigma_shift"), num("shift_audio", { step: 0.1 }))),
+                    row(_t("studio.audio_sigma_shift"), num("shift_audio", { step: 0.1 }))) : null,
                 h("p", { class: "hint" }, _t("studio.lists_read_from_comfyui", { v0: defaults ? _t("studio.saved_in_defaults_json") : _t("studio.saved_in_the_project_project_json"), v1: P.config?.comfy_url || "" })));
             // « Saved ✓ » after each save of this window; a failure stays shown
             const status = h("div", { class: "hint settings-saved" });
@@ -2148,29 +2245,25 @@
         return box;
     }
 
-    // ------------------------------------------------------------------ LoRA "en plus" and upscale, per branch / clip / take
-    // Project stack always. Branch + clip add up (same file: the clip's strength wins) unless the clip says "sans les LoRA de
-    // branche". A take launched with ▾ uses exactly the list of its dialog. Upscale: take > clip > branch.
-    const fmtLoras = (list) => list.map((l) => `${l.name.replace(/\.safetensors$/i, "")} ${String(l.strength).replace(".", H3I18n.decimal())}`).join(" + ");
-    function mergeLoras(...lists) {
-        const out = [];
-        for (const list of lists) for (const l of list || []) {
-            if (!l || !l.name) continue;
-            const same = out.find((x) => x.name === l.name);
-            if (same) same.strength = Number(l.strength); else out.push({ name: l.name, strength: Number(l.strength) });
-        }
-        return out;
-    }
+    // 0.74: full LoRA stack per branch / take (with enabled checkboxes)
+    const fmtLoras = (list) => (list || []).filter((l) => l && l.name && l.enabled !== false)
+        .map((l) => `${l.name.replace(/\.safetensors$/i, "")} ${String(l.strength).replace(".", H3I18n.decimal())}`).join(" + ");
+    const normStack = (list) => (Array.isArray(list) ? list : []).map((l) => ({
+        name: String((l && l.name) || "").trim(),
+        strength: Number.isFinite(Number(l && l.strength)) ? Number(l.strength) : 1.0,
+        enabled: l ? l.enabled !== false : true,
+    }));
     // (the settings of a clip for every branch are gone since 0.42: a take is set in the launch panel)
     function clipDefault(_index) { return { loras: [], no_branch_loras: false }; }
     // what a plain click (no dialog) will use for this clip in this branch
-    function effectiveTake(branchId, index) {
-        const br = branchById(branchId) || {}, cd = clipDefault(index);
-        const loras = mergeLoras(cd.no_branch_loras ? [] : br.loras || [], cd.loras);
+    function effectiveTake(branchId, _index) {
+        const br = branchById(branchId) || {};
+        const loras = normStack(br.loras);
+        const active = loras.filter((l) => l.enabled && l.name);
         const upSettings = branchUpscale(br);
         const upscale = !!upSettings.enabled;
         return { loras, upscale, upSettings,
-            text: _t("studio.extra_lora_upscale", { v0: loras.length ? fmtLoras(loras) : _t("studio.none"), v1: upscale ? _t("studio.yes") : _t("studio.no"), upFrom: _t("studio.branch") }) };
+            text: _t("studio.extra_lora_upscale", { v0: active.length ? fmtLoras(active) : _t("studio.none"), v1: upscale ? _t("studio.yes") : _t("studio.no"), upFrom: _t("studio.branch") }) };
     }
     const branchUpscale = (br) => Object.assign({}, UP_DEFAULT, JSON.parse(JSON.stringify((br && br.upscale) || {})));
     // what a generation of this clip in this branch would use if launched now with a plain click (the « Generation »
@@ -2180,12 +2273,16 @@
         const eff = effectiveTake(branchId, index);
         const st = P.settings || {};
         const w = Number(br.width), hh = Number(br.height);
-        const sum = eff.upscale ? upscaleSummary(eff.upSettings, w, hh, Number(st.steps) || 8) : null;
+        const steps = Number(br.steps ?? st.steps) || 8;
+        const sum = eff.upscale ? upscaleSummary(eff.upSettings, w, hh, steps) : null;
         return {
-            models: { unet_name: st.unet_name, weight_dtype: st.weight_dtype, clip_name: st.clip_name, video_vae: st.video_vae, audio_vae: st.audio_vae,
-                sampler_name: st.sampler_name, scheduler: st.scheduler, steps: st.steps, shift_video: st.shift_video, shift_audio: st.shift_audio,
-                attention: st.attention, loras: (st.loras || []).filter((l) => l.enabled && l.name).map((l) => ({ name: l.name, strength: l.strength })) },
-            extra_loras: eff.loras, size: [w, hh], ref_image_size: br.ref_image_size, song: br.song || null,
+            models: { unet_name: br.unet_name ?? st.unet_name, weight_dtype: br.weight_dtype ?? st.weight_dtype,
+                clip_name: st.clip_name, video_vae: st.video_vae, audio_vae: st.audio_vae,
+                sampler_name: br.sampler_name ?? st.sampler_name, scheduler: br.scheduler ?? st.scheduler, steps,
+                shift_video: br.shift_video ?? st.shift_video, shift_audio: br.shift_audio ?? st.shift_audio,
+                attention: br.attention ?? st.attention,
+                loras: eff.loras.filter((l) => l.enabled && l.name).map((l) => ({ name: l.name, strength: l.strength })) },
+            extra_loras: [], size: [w, hh], ref_image_size: br.ref_image_size, song: br.song || null,
             upscale: sum ? { summary: sum.error ? "⚠ " + sum.error : sum.text, source: "branch" } : null, branch: br.name,
         };
     }
@@ -2193,60 +2290,74 @@
         if (!P.info) { try { P.info = await api("/api/comfy/object_info"); } catch (e) { /* lists unknown: free text */ } }
         return P.info ? (comboValues(P.info, ...COMBOS.lora_name) || []) : [];
     }
-    // an editable list of {name, strength}; onchange(list) after each change
+    // 0.74: editable full LoRA stack [{name, strength, enabled}]; onchange(list, immediate) after each change
     function loraEditor(list, values, onchange) {
         const box = h("div", { class: "studio-loras" });
         const draw = () => {
             fill(box, ...list.map((l, i) => {
+                if (l.enabled === undefined) l.enabled = true;
                 const names = [...new Set([...(l.name ? [l.name] : []), ...values])];
-                return h("div", { class: "studio-lora" },
-                    names.length ? h("select", { onchange: (e) => { l.name = e.target.value; onchange(list); } },
-                        [h("option", { value: "" }, _t("studio.choose_a_file")), ...names.map((v) => h("option", { value: v, selected: v === l.name || null }, v))])
+                const rowItem = () => list[i];
+                return h("div", { class: `studio-lora${l.enabled ? "" : " off"}` },
+                    h("input", { type: "checkbox", title: _t("studio.active"), checked: l.enabled || null,
+                        onchange: (e) => { const it = rowItem(); if (!it) return; it.enabled = e.target.checked; onchange(list, true); draw(); } }),
+                    names.length ? h("select", { onchange: (e) => { const it = rowItem(); if (!it) return; it.name = e.target.value; onchange(list, true); } },
+                        [h("option", { value: "", selected: !l.name || null }, _t("studio.choose_a_file")), ...names.map((v) => h("option", { value: v, selected: v === l.name || null }, v))])
                         : h("input", {
                             value: l.name, placeholder: _t("studio.file_name"),
-                            oninput: (e) => { l.name = e.target.value.trim(); onchange(list); },
-                            onchange: (e) => { l.name = e.target.value.trim(); onchange(list); },
+                            oninput: (e) => { const it = rowItem(); if (!it) return; it.name = e.target.value.trim(); onchange(list, false); },
+                            onchange: (e) => { const it = rowItem(); if (!it) return; it.name = e.target.value.trim(); onchange(list, true); },
                         }),
                     h("label", { class: "hint" }, _t("studio.strength")),
                     h("input", {
                         type: "number", step: 0.05, value: l.strength, style: "width:70px",
-                        oninput: (e) => { if (e.target.value !== "" && Number.isFinite(Number(e.target.value))) { l.strength = Number(e.target.value); onchange(list); } },
-                        onchange: (e) => { l.strength = Number(e.target.value); onchange(list); },
+                        oninput: (e) => { const it = rowItem(); if (it && e.target.value !== "" && Number.isFinite(Number(e.target.value))) { it.strength = Number(e.target.value); onchange(list, false); } },
+                        onchange: (e) => { const it = rowItem(); if (!it) return; it.strength = Number(e.target.value); onchange(list, true); },
                     }),
-                    h("button", { class: "small danger", title: _t("studio.remove"), onclick: () => { list.splice(i, 1); onchange(list); draw(); } }, "✕"));
-            }), h("button", { class: "small", onclick: () => { list.push({ name: "", strength: 1.0 }); onchange(list); draw(); } }, _t("studio.add_a_lora")));
+                    h("button", { class: "small danger", title: _t("studio.remove"), onclick: () => { list.splice(i, 1); onchange(list, true); draw(); } }, "✕"));
+            }), h("button", { class: "small", onclick: () => { list.push({ name: "", strength: 1.0, enabled: true }); onchange(list, true); draw(); } }, _t("studio.add_a_lora")),
+                h("div", { class: "hint" }, _t("studio.applied_one_after_the_other_uncheck")));
         };
         draw();
         return box;
     }
-    const cleanList = (list) => mergeLoras(list.filter((l) => l.name).map((l) => ({ name: l.name, strength: Number(l.strength) || 0 })));
-    function projectStackHint() {
-        const stack = (P.settings.loras || []).filter((l) => l.enabled && l.name);
-        return _t("studio.always_applied_first_project_settings", { v0: stack.length ? fmtLoras(stack) : _t("studio.none") });
-    }
+    const cleanList = (list) => normStack(list).filter((l) => l.name || l.enabled);
+    function comboList(key) { return P.info && COMBOS[key] ? (comboValues(P.info, ...COMBOS[key]) || []) : []; }
+    function projectStackHint() { return ""; }
     async function openBranchLoras(id) {
         const br = branchById(id);
         if (!br) return;
         const values = await loraValues();
-        const list = JSON.parse(JSON.stringify(br.loras || []));
+        const list = normStack(br.loras);
         const name = P.name;
-        const save = () => saveBranchLater(id, "loras", () => cleanList(list), (e) => _t("studio.lora_not_saved", { message: e.message }));
+        const save = (_l, imm = false) => saveBranchLater(id, "loras", () => normStack(list), (e) => _t("studio.lora_not_saved", { message: e.message }), imm ? 0 : 250);
         modal(_t("studio.lora_of_branch", { name: br.name }), h("div", { class: "studio-upscale" },
-            h("p", { class: "hint" }, _t("studio.added_to_each_take_of_this")
-                + _t("studio.they_add_up_with_the_clip")),
-            h("p", { class: "hint" }, projectStackHint()),
             loraEditor(list, values, save)), { onClose: () => flushSaves(`branch:${name}:${id}:loras`) });
     }
-    // "prise réglée": the dialog of the ▾ buttons. Resolves {loras, upscale, seed} or null.
-    // preset: {loras, upscale: "on"|"off"} of the take the ▾ belongs to; without it, the branch + clip settings
-    // the LoRA and latent upscale of one take: the branch's, or those of a take (preset: {loras, upscale_settings,
+    // the LoRA stack and latent upscale of one take: the branch's, or those of a take (preset: {loras, upscale_settings,
     // upscale}). Used by the launch panel and the « prise réglée » window. value(): {loras, upscale_settings} (explicit)
-    async function generationBox(branchId, preset) {
+    async function generationBox(branchId, preset, opts = {}) {
         const values = await loraValues();
         if (!P.info) { try { P.info = await api("/api/comfy/object_info"); } catch (e) { /* lists unknown: free text */ } }
         const eff = effectiveTake(branchId, 0);
         const br = branchById(branchId) || {};
-        const list = JSON.parse(JSON.stringify(preset ? preset.loras || [] : eff.loras));
+        const list = normStack(preset ? preset.loras || [] : eff.loras);
+        const du = opts && opts.draftUpscale ? opts.draftUpscale.branch : null;
+        if (du) {
+            const start = JSON.stringify(cleanList(list));
+            const audioTxt = H3.mode(plan()) === "free"
+                ? ` · ${du.lock_audio !== false ? _t("studio.draft_upscale_audio_locked") : _t("studio.draft_upscale_audio_redenoised")}`
+                : "";
+            const node = h("div", { class: "studio-upscale" },
+                h("h3", {}, _t("studio.lora")),
+                loraEditor(list, values, () => {}),
+                h("div", { class: "studio-du-locked" },
+                    h("b", {}, _t("studio.draft_upscale_locked_title")),
+                    h("div", {}, du.summary || ""),
+                    h("div", { class: "hint" }, `${du.model || "—"} · sigmas : ${du.pass2_sigmas || ""}${audioTxt}`)));
+            return { node, value: () => ({ loras: cleanList(list), upscale_settings: null }),
+                changed: () => JSON.stringify(cleanList(list)) !== start };
+        }
         const base = branchUpscale(br);
         const key = (u) => JSON.stringify(Object.keys(UP_DEFAULT).sort().map((k) => [k, u[k] ?? null]));
         let up = branchUpscale(br);
@@ -2255,9 +2366,10 @@
         const start = key(up) + JSON.stringify(cleanList(list));
         let open = false;
         const line = h("div", {}), form = h("div", {});
+        const brSteps = Number(br.steps ?? P.settings.steps) || 8;
         const drawLine = () => {
             const changed = key(up) !== key(base);
-            const sum = up.enabled ? upscaleSummary(up, Number(br.width), Number(br.height), Number(P.settings.steps) || 8) : null;
+            const sum = up.enabled ? upscaleSummary(up, Number(br.width), Number(br.height), brSteps) : null;
             const text = !up.enabled ? _t("studio.upscale_off") : sum.error ? "⚠ " + sum.error : sum.text;
             line.className = `studio-up-line${changed ? " changed" : ""}`;
             fill(line, ...[
@@ -2266,11 +2378,11 @@
                 changed ? h("button", { class: "small", onclick: () => { up = branchUpscale(br); drawForm(); drawLine(); } }, _t("studio.reset_to_branch_settings")) : null,
             ].filter(Boolean));
         };
-        const drawForm = () => fill(form, ...(open ? [upscaleEditor(up, [Number(br.width), Number(br.height)], drawLine, { enabled: true, take: true })] : []));
+        const drawForm = () => fill(form, ...(open ? [upscaleEditor(up, [Number(br.width), Number(br.height)], drawLine, { enabled: true, take: true, branch: br })] : []));
         drawLine();
         const node = h("div", { class: "studio-upscale" },
-            h("h3", {}, _t("studio.extra_lora")),
-            h("p", { class: "hint" }, projectStackHint() + (preset ? _t("studio.list_pre_filled_with_those_of") : _t("studio.list_pre_filled_with_those_of_2"))),
+            h("h3", {}, _t("studio.lora")),
+            h("p", { class: "hint" }, preset ? _t("studio.lora_prefilled_take") : _t("studio.lora_prefilled_branch")),
             loraEditor(list, values, () => {}),
             h("h3", {}, _t("studio.latent_upscale")),
             h("div", {}, line, form));
@@ -2383,6 +2495,7 @@
             },
             objectInfo: async () => (P.info = P.info || await api("/api/comfy/object_info")),
             viewUrl: (path) => `${fileUrl(path)}?t=1`,
+            draftPreviewUrl: (branchId, index) => `${base()}/branches/${encodeURIComponent(branchId)}/draft-preview/${index}`,
             infosUrl: (path) => `${base()}/infos?file=${encodeURIComponent(path)}`,
             openSettings,
             async savePlan() {
@@ -2402,7 +2515,10 @@
     window.H3Studio = { state: P, presets, openProject, showHome, openPlanScreen, closePlanScreen,
         // what plan_branch.js (new branch, branch settings) works with
         kit: { api, post, put, saveBranchLater, flushSaves, modal, pickFiles, importFiles, fileUrl, fill, toast, sizePicker, refSizePicker, putBranch, branchById,
-            loraValues, loraEditor, cleanList, projectStackHint, upscaleSummary: (up, br) => upscaleSummary(up, Number(br.width), Number(br.height), Number(P.settings.steps) || 8),
+            loraValues, loraEditor, cleanList, normStack, comboList, downloadHint, projectStackHint,
+            upscaleSummary: (up, br) => upscaleSummary(up, Number(br.width), Number(br.height), Number(br.steps ?? P.settings.steps) || 8),
+            draftUpscaleSummary, draftUpscaleEditor, fmtMp, MPX, presets,
+            objectInfo: async () => (P.info = P.info || await api("/api/comfy/object_info")),
             branchUpscale, openUpscale, applyProject, zoom, refreshResources, saveIfDirty, openPlanScreen, ACCEPT,
             plan: () => plan(), base: () => `/api/projects/${encodeURIComponent(P.name)}` } };
     start();

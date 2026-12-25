@@ -189,7 +189,9 @@ def clip_workflow(job):
         "images": ["27", 0], "audio": sound, "frame_rate": 24, "loop_count": 0,
         "filename_prefix": job["preview_prefix"], "format": "video/h264-mp4", "pix_fmt": "yuv420p", "crf": int(s["crf"]),
         "save_metadata": False, "trim_to_audio": False, "pingpong": False, "save_output": True}}
-    if job.get("upscale"):
+    if job.get("draft_upscale"):
+        add_draft_upscale(p, job, model)
+    elif job.get("upscale"):
         add_upscale(p, job, model)
     return p
 
@@ -411,8 +413,100 @@ def add_upscale(p, job, model):
     return p
 
 
+def draft_upscale_plan(du, src_w, src_h, width, height):
+    """0.73: validates locked pass-2 upscale settings for a draft-upscaled branch."""
+    if du.get("upscaler") not in UPSCALER_NODES:
+        raise StudioError(_t("engine.upscale_unknown_upscaler"))
+    if not str(du.get("model") or "").strip():
+        raise StudioError(_t("engine.upscale_choose_the_upscale_model_file"))
+    w0, h0 = int(src_w or 0), int(src_h or 0)
+    width, height = int(width or 0), int(height or 0)
+    if w0 <= 0 or h0 <= 0 or width < w0 or height < h0 or (width == w0 and height == h0):
+        raise StudioError(_t("engine.draft_upscale_size_must_grow", w0=w0, h0=h0, width=width, height=height))
+    factor = ((width / w0) + (height / h0)) / 2
+    if du["upscaler"] != "builtin" and factor > 4:
+        raise StudioError(_t("engine.upscale_factor_too_large_4_at", v0=f"{factor:.2f}"))
+    sigmas = parse_sigmas(du.get("pass2_sigmas"), _t("engine.upscale_pass", n=2))
+    steps = len(sigmas) - 1
+    lock_audio = bool(du.get("lock_audio", True))
+    summary = _t(
+        "engine.draft_upscale_summary",
+        w0=w0, h0=h0, width=width, height=height,
+        factor=f"{round(factor, 2):g}", upscaler=UPSCALER_LABEL[du["upscaler"]], steps=steps,
+    )
+    return {
+        "upscaler": du["upscaler"], "model": du["model"], "sharpness": int(du.get("sharpness") or 1),
+        "w0": w0, "h0": h0, "factor": round(factor, 2),
+        "pass2": {"sigmas": sigmas},
+        "pass2_loras": du.get("pass2_loras"),
+        "pass2_sampler": du.get("pass2_sampler") or "",
+        "lock_audio": lock_audio,
+        "steps": steps,
+        "summary": summary,
+    }
+
+
+def add_draft_upscale(p, job, model):
+    """0.73: skip pass 1 completely; load the saved lower-res draft AV latent, latent-upscale its video to the new
+    branch size, splice high-res continuation context frames when continuing, optionally lock the draft's clean audio
+    in free mode, and run only the pass-2 diffusion steps."""
+    s, du = job["settings"], job["draft_upscale"]
+    width, height = int(s["width"]), int(s["height"])
+    music = job["mode"] != "free"
+    p.pop("24", None)
+    p.pop("25", None)
+    p["60"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": job.get("latent_link") or ["20", 1]}}
+    # 0.73.2: load draft video (and audio in free mode) via stock ComfyUI LoadLatent (real 5D/4D tensors)
+    p["110"] = {"class_type": "LoadLatent", "inputs": {"latent": du["video_latent"]}}
+    if not music:
+        p["114"] = {"class_type": "LoadLatent", "inputs": {"latent": du["audio_latent"]}}
+    if du["upscaler"] == "builtin":
+        p["67"] = {"class_type": "LatentUpscaleModelLoader", "inputs": {"model_name": du["model"]}}
+        p["68"] = {"class_type": "MiniMaxH3LatentUpscaleWithModel", "inputs": {"model": ["67", 0], "samples": ["110", 0],
+                                                                               "width": width, "height": height}}
+    elif du["upscaler"] == "lbh3d":
+        p["68"] = {"class_type": "MinimaxH3LatentUpscaler3D", "inputs": {
+            "latent": ["110", 0], "model_name": du["model"], "mode": "target dimensions", "mode.width": width, "mode.height": height,
+            "align": 32, "enable_temporal_chunking": True, "force_unload": True, "device": "cuda", "precision": "fp16"}}
+    else:
+        p["68"] = {"class_type": "MinimaxH3LatentUpscalerNode2D", "inputs": {
+            "latent": ["110", 0], "model_name": du["model"], "mode": "target dimensions", "mode.width": width, "mode.height": height,
+            "sharpness": du["sharpness"], "align": 32, "temporal_chunking": "chunked", "temporal_chunking.chunk_frames": 32,
+            "force_unload": True, "device": "cuda", "precision": "fp16"}}
+    p["69"] = {"class_type": "LatentUpscale", "inputs": {"samples": ["68", 0], "upscale_method": "bilinear",
+                                                         "width": width // 2, "height": height // 2, "crop": "disabled"}}
+    video = ["69", 0]
+    if job.get("context_latent"):
+        p["70"] = {"class_type": "LatentCut", "inputs": {"samples": ["60", 0], "dim": "t", "index": 0,
+                                                         "amount": int(job["context_latent"])}}
+        p["71"] = {"class_type": "ReplaceVideoLatentFrames", "inputs": {"destination": ["69", 0], "source": ["70", 0], "index": 0}}
+        video = ["71", 0]
+    p["72"] = {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": video, "audio_latent": ["60", 1] if music else ["114", 0]}}
+    second = ["72", 0]
+    if not music and du.get("audio_mask"):
+        p["111"] = _load_video(du["audio_mask"])
+        p["112"] = {"class_type": "ImageToMask", "inputs": {"image": ["111", 0], "channel": "red"}}
+        p["113"] = {"class_type": SET_AV_MASK, "inputs": {"latent": ["72", 0], "audio_mask": ["112", 0]}}
+        second = ["113", 0]
+    model2, guider2, sampler2 = model, ["22", 0], ["23", 0]
+    if du.get("pass2_loras") is not None:
+        model2 = _pass2_model(p, s, du["pass2_loras"])
+        p["73"] = {"class_type": "BasicGuider", "inputs": {"model": model2, "conditioning": ["20", 0]}}
+        guider2 = ["73", 0]
+    if du.get("pass2_sampler"):
+        p["74"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": du["pass2_sampler"]}}
+        sampler2 = ["74", 0]
+    p["65"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": ", ".join(f"{v:g}" for v in du["pass2"]["sigmas"])}}
+    p["75"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["21", 0], "guider": guider2, "sampler": sampler2,
+                                                                 "sigmas": ["65", 0], "latent_image": second}}
+    for node in ("26", "27", "29"):
+        if node in p:
+            p[node]["inputs"]["latent" if node == "26" else "samples"] = ["75", 0]
+    return p
+
+
 def missing_nodes(info, settings, music=False, upscale=None, video=False, voices=False, continues=False, silent_tail=False,
-                  end_lock=False):
+                  end_lock=False, draft_upscale=None):
     """The nodes a generation needs that ComfyUI does not have (0.50: native, MultiRef and VHS nodes)."""
     need = list(NEEDED_NODES)
     if video:
@@ -431,6 +525,14 @@ def missing_nodes(info, settings, music=False, upscale=None, video=False, voices
         need += ["VHS_LoadVideo", VIDEO_CONTEXT, "ImageToMask", SET_AV_MASK]
         if upscale:
             need += ["LatentCut", "ReplaceVideoLatentFrames"]
+    if draft_upscale:
+        need += ["LoadLatent", "LTXVSeparateAVLatent", "LTXVConcatAVLatent", "LatentUpscale", "ManualSigmas"] + UPSCALER_NODES[draft_upscale["upscaler"]]
+        if continues:
+            need += ["LatentCut", "ReplaceVideoLatentFrames"]
+        if not music and draft_upscale.get("lock_audio"):
+            need += ["VHS_LoadVideo", "ImageToMask", SET_AV_MASK]
+        if draft_upscale.get("pass2_loras"):
+            need.append("LoraLoaderModelOnly")
     if upscale:
         need += UPSCALE_NODES + UPSCALER_NODES[upscale["upscaler"]]
         if upscale.get("pass2_loras"):

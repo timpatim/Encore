@@ -237,8 +237,12 @@ async def run():
             # 0.69.4: Default mode is "total" (target final duration) with ~5.2s (124f) default clip length
             default_mode = await page.evaluate("document.querySelector('input[name=\"fs_size\"]:checked')?.value")
             default_clip_len = await page.locator('.fs-auto-modal select[data-fs-total-len="1"]').input_value()
-            check("0.69.4: Auto modal defaults to target final duration mode with ~5.2s (124f) clips",
-                  default_mode == "total" and default_clip_len == "124", (default_mode, default_clip_len))
+            vis_sub_sec2 = await page.evaluate("""() => {
+                const sec2 = document.querySelectorAll('.fs-auto-modal .fs-auto-sec')[1];
+                return [...sec2.querySelectorAll('.fs-auto-sub')].filter(el => getComputedStyle(el).display !== 'none').length;
+            }""")
+            check("0.69.4/0.69.5: Auto modal defaults to target final duration mode with ~5.2s (124f) clips and hides inactive mode rows",
+                  default_mode == "total" and default_clip_len == "124" and vis_sub_sec2 == 2, (default_mode, default_clip_len, vis_sub_sec2))
             # Setting target final duration to 10s on 3 scenes picks 2 evenly spaced scenes (~2 clips of ~5.2s = ~10.3s)
             total_in = page.locator('.fs-auto-modal input[data-fs-total-sec="1"]')
             await total_in.fill("10")

@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------------------------
 const H3Sections = (() => {
     const _t = typeof H3I18n !== "undefined" ? H3I18n.t : (id) => id;
-    const KIND_ICON = { person: "👤", place: "🏞", object: "📦", outfit: "👗", style: "🎨", action: "🏃", pose: "🧍" };
+    const KIND_ICON = { person: "👤", place: "🏞", scene: "🎬", object: "📦", outfit: "👗", style: "🎨", action: "🏃", pose: "🧍" };
     const view = { tab: "fields", files: "images", anchorsOpen: false, musicOpen: false };       // the tab of the prompt card, the tab of the library's files
 
     // ------------------------------------------------------------------ pure helpers (tested in node)
@@ -108,16 +108,16 @@ const H3Sections = (() => {
             let before = body.slice(cursor, m.index);
             const lang = (m[1] || defaultLang || "French").trim();
             const lineText = m[2].trim();
-            let dlgSpeaker = "";
+            let dlgFound = false, dlgSpeaker = "";
             if (dialogue && dialogue.length) {
                 const sq = H3.squash(lineText);
-                const hit = dialogue.find((d) => d && d.speaker && H3.squash(d.text || "") && sq.includes(H3.squash(d.text || "")));
-                if (hit) dlgSpeaker = hit.speaker;
+                const hit = dialogue.find((d) => d && H3.squash(d.text || "") && sq.includes(H3.squash(d.text || "")));
+                if (hit) { dlgFound = true; dlgSpeaker = String(hit.speaker || ""); }
             }
             let speaker = "", tone = "";
             const intro = LINE_INTRO_RE.exec(before);
             let useIntro = false;
-            if (intro) {
+            if (intro && !(dlgFound && !dlgSpeaker)) {
                 const cand = intro[1];
                 const prefix = before.slice(0, intro.index);
                 const hasExplicitS = /\(S\d*\)/.test(intro[0]);
@@ -138,6 +138,14 @@ const H3Sections = (() => {
                 else if (commaTone) tone = commaTone;
                 else if (verb && !isBareSays) tone = verb;
                 before = before.slice(0, intro.index);
+            } else if ((dlgFound && !dlgSpeaker) || (!dlgFound && !lineText)) {
+                // Explicitly subjectless dialogue line (or brand-new empty subjectless line): keep speaker empty
+                speaker = "";
+                const anonIntro = /(?:^|(?<=[.!?\n]\s*))([^@.<>\n!?]{1,100}?)\s*:\s*$/.exec(before);
+                if (anonIntro && anonIntro[1].trim()) {
+                    tone = anonIntro[1].trim();
+                    before = before.slice(0, anonIntro.index);
+                }
             } else {
                 // Inline prose introduction: keep the action text intact and resolve speaker cleanly
                 speaker = dlgSpeaker;
@@ -149,7 +157,7 @@ const H3Sections = (() => {
                     else {
                         const mentions = H3.mentions(sent);
                         const person = subMap ? mentions.find((n) => !subMap[n] || (subMap[n].kind || "person") === "person") : mentions[0];
-                        speaker = person || mentions[0] || "";
+                        speaker = person || "";
                     }
                 }
             }
@@ -196,8 +204,7 @@ const H3Sections = (() => {
         const tag = lang ? `[${lang}] ` : "";
         const sp = b.speaker ? `@${b.speaker} (S)` : "";
         const tn = String(b.tone || "").trim();
-        if (!txt && !sp) return "";
-        if (!sp) return `<d>${tag}${txt}</d>`;
+        if (!sp) return tn ? `${tn}: <d>${tag}${txt}</d>` : `<d>${tag}${txt}</d>`;
         if (!tn && prevText && /:\s*$/.test(prevText)) {
             const spRe = new RegExp(`(?<![\\p{L}\\p{N}_@])@${escapeRe(b.speaker)}(?![\\p{L}\\p{N}_-])`, "u");
             if (spRe.test(prevText)) return `<d>${tag}${txt}</d>`;
@@ -1183,7 +1190,7 @@ const H3Sections = (() => {
                 if (blk.type === "line" && ctx.free) {
                     const spList = [...new Set([...subjectNames, blk.speaker].filter(Boolean))];
                     const spSel = h("select", { class: "sx-line-speaker", title: _t("sx.line_speaker_title"), onchange: (e) => { blk.speaker = e.target.value; commit(true); } },
-                        spList.length ? null : h("option", { value: "" }, _t("plan.no_ref")),
+                        h("option", { value: "", selected: !blk.speaker || null }, _t("sx.line_no_speaker")),
                         spList.map((s) => h("option", { value: s, selected: s === blk.speaker || null }, `${KIND_ICON[(subjects[s] || {}).kind || "person"] || ""} @${s}`)));
                     const toneIn = h("input", {
                         class: "sx-line-tone", list: "sxTonePresets", value: blk.tone || "",
@@ -1242,8 +1249,9 @@ const H3Sections = (() => {
                 ctx.free && !ctx.locked ? h("button", { type: "button", class: "small sx-add-line", onclick: () => {
                     const clipSubs = H3.clipSubjects(ctx.plan, c, ctx.index);
                     const clipPerson = clipSubs.find((n) => !subjects[n] || (subjects[n].kind || "person") === "person");
-                    const lastSp = [...shot.blocks].reverse().find((b) => b.type === "line" && b.speaker)?.speaker
-                        || clipPerson || subjectNames[0] || "";
+                    const anyPerson = subjectNames.find((n) => (subjects[n] && (subjects[n].kind || "person") === "person"));
+                    const lastLine = [...shot.blocks].reverse().find((b) => b.type === "line");
+                    const lastSp = lastLine ? (lastLine.speaker || "") : (clipPerson || anyPerson || "");
                     shot.blocks.push({ type: "line", speaker: lastSp, language: ctx.lastLanguage ? ctx.lastLanguage() : "French", tone: "", text: "" });
                     commit(true);
                     requestAnimationFrame(() => {
@@ -1349,8 +1357,9 @@ const H3Sections = (() => {
                 h("span", { class: "sx-hint" }, _t("sx.unknown_subject")),
                 ctx.locked ? null : h("button", { class: "small", onclick: () => editSubject(ctx, null, name) }, _t("sx.create_subject", { name })));
             const u = useOf(c, name);
-            const keep = h("select", { class: "sx-keep", title: _t("sx.keep_hint"), onchange: (e) => { setUse(c, name, "keep", e.target.value, "identical"); ctx.changed(true); } },
-                H3.KEEPS.map((k) => h("option", { value: k, selected: (u.keep || "identical") === k || null, title: _t("sx.keep_h3_" + k) }, _t("sx.keep_" + k))));
+            const defKeep = H3.defaultKeepFor ? H3.defaultKeepFor(s.kind) : (s.kind === "scene" ? "partial" : "identical");
+            const keep = h("select", { class: "sx-keep", title: _t("sx.keep_hint"), onchange: (e) => { setUse(c, name, "keep", e.target.value, defKeep); ctx.changed(true); } },
+                H3.KEEPS.map((k) => h("option", { value: k, selected: (u.keep || defKeep) === k || null, title: _t("sx.keep_h3_" + k) }, _t("sx.keep_" + k))));
             const voice = ctx.free && s.voice ? h("select", { class: "sx-voicekeep", title: _t("sx.voice_keep_hint"),
                 onchange: (e) => { setUse(c, name, "voice_keep", e.target.value, "timbre"); ctx.changed(true); } },
                 H3.VOICE_KEEPS.map((k) => h("option", { value: k, selected: (u.voice_keep || "timbre") === k || null }, "🎙 " + _t("sx.voice_keep_" + k)))) : null;

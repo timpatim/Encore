@@ -60,6 +60,7 @@ time.sleep(1.5)
 PR = f"{root}/projets/rue"
 try:
     call(M, "/test/hide", {"names": []})
+    call(S, "/api/config", {"faces_plus": False})
     call(S, "/api/projects", {"name": "rue", "mode": "free"})
     call(S, P + "/import-plan?filename=rue.json", raw=open(fixture("rue_test_v1.plan.json"), "rb").read(), method="POST")
     for f in (fixture("fillette.png"), fixture("rue.png")):
@@ -302,6 +303,42 @@ try:
             ent = next((e for e in call(S, P + "/trash")["entries"] if e["kind"] == "faces"), None)
             call(S, P + f"/trash/{ent['id']}/restore", {}) if ent else None
             check("…given back by the trash", ent and os.path.isfile(f"{PR}/faces/{t[2]}.mp4") and call(S, P + "/faces")["takes"].get(t[2]), ent)
+            # 0.71: ComfyUI-H3-FaceRefine-Plus (Stitch Plus + Flow Lock + Tone Match + VHS_LoadVideoFFmpeg)
+            call(S, "/api/config", {"faces_plus": True, "faces_tonematch": True})
+            st_plus = call(S, P + "/faces")
+            av_plus = st_plus.get("available") or {}
+            check("0.71: FaceRefine Plus detected automatically (Stitch Plus, Flow Lock, Tone Match, FFmpeg loader)",
+                  av_plus.get("ok") and av_plus.get("plus") and av_plus.get("plus_tonematch") and av_plus.get("plus_ffmpeg")
+                  and st_plus.get("plus_enabled") is True and st_plus.get("tonematch_enabled") is True, st_plus)
+            # Re-open Faces dialog on clip 2 and verify FaceRefine Plus active indicator is shown
+            await page.evaluate("H3Takes.rescan()"); await page.wait_for_timeout(1200)
+            await page.hover(card2); await page.click(card2 + " .tk-faces-btn"); await page.wait_for_timeout(1000)
+            plus_txt = await page.inner_text(".tk-faces-plus-status")
+            check("0.71: Faces dialog displays FaceRefine Plus active badge", "FaceRefine Plus" in plus_txt and "Tone Match" in plus_txt, plus_txt)
+            await page.keyboard.press("Escape"); await page.wait_for_timeout(300)
+            # Run a FaceRefine Plus refinement on clip 1 (changed strength so it re-runs from take 1)
+            jp = call(S, P + "/faces", {"take": t[1], "faces": [{"x": 100, "y": 80, "frame": 10, "strength": 0.85}]})
+            check("0.71: FaceRefine Plus job queued", jp.get("kind") == "faces", jp)
+            run()
+            wf_plus = json.load(open(tmp("mock_last_prompt.json")))
+            kinds_plus = {n["class_type"] for n in wf_plus.values()}
+            cap_plus = call(M, "/test/cap", {}).get("faces_run") or {}
+            sheet_plus = call(S, P + "/faces")["takes"].get(t[1]) or {}
+            check("0.71: FaceRefine Plus workflow wires H3FaceStitchPlus (freq_sep), H3FaceFlowLock, H3FaceToneMatch & VHS_LoadVideoFFmpeg",
+                  {"H3FaceStitchPlus", "H3FaceFlowLock", "H3FaceToneMatch", "VHS_LoadVideoFFmpeg"} <= kinds_plus
+                  and "H3FaceStitch" not in kinds_plus
+                  and cap_plus.get("stitch_plus") == [{"tone_mode": "freq_sep", "mask_dilation": 80, "on_black": False},
+                                                      {"tone_mode": "none", "mask_dilation": 80, "on_black": True}]
+                  and len(cap_plus.get("flowlock") or []) == 1
+                  and cap_plus.get("tonematch") == [{"lip_fix": True, "face_detector": "face_yolov8m.pt"}]
+                  and sheet_plus.get("plus") is True and sheet_plus.get("tonematch") is True,
+                  (sorted(kinds_plus), cap_plus.get("stitch_plus"), cap_plus.get("flowlock"), cap_plus.get("tonematch"), sheet_plus.get("plus")))
+            # Config toggles faces_plus / faces_tonematch work via /api/config
+            cp1 = call(S, "/api/config", {"faces_plus": False, "faces_tonematch": False})
+            cp2 = call(S, "/api/config", {"faces_plus": True, "faces_tonematch": True})
+            check("0.71: faces_plus and faces_tonematch settings persist in /api/config",
+                  cp1.get("faces_plus") is False and cp1.get("faces_tonematch") is False
+                  and cp2.get("faces_plus") is True and cp2.get("faces_tonematch") is True, (cp1, cp2))
             check("no page error", not errs, errs)
             await b.close()
     asyncio.run(main())

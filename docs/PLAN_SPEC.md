@@ -77,7 +77,9 @@ produces a warning.
 | `name` | string | no | `clip_NNN` | Unique label (letters, digits, `_`, `-`), used in file names. |
 | `seed` | integer | no | | Overrides the seed for this clip. Change it to get another take. |
 | `lyrics` | string | no | | `music_video`, informational: the words newly heard in this clip. |
-| `dialogue` | array | no | | `free`: the lines spoken in this clip, each `{"speaker": "<subject name>", "text": "...", "language": "French"}`. Used by the checker (text present in the clip's texts, speaking rate); a speaker counts as a subject of the clip. |
+| `dialogue` | array | no | | `free`: the lines spoken in this clip, each `{"speaker": "<subject name or empty>", "text": "...", "language": "French"}`. Used by the checker (text present in the clip's texts, speaking rate); when `speaker` is given it counts as a subject of the clip, and `speaker` may be omitted or `""` for an unattributed / off-screen / crowd line. |
+| `edit` | boolean | no | | `edit_video` mode only: set to `false` to mark a clip that does **not** edit the source video (it generates freely instead of receiving `<Video 1>`). |
+| `edit_start` | number | no | | `edit_video` mode only: explicit start time (seconds in the source video) for this clip's visible slice, allowing multiple non-contiguous edited intervals across the source video (section 5.2). |
 | `notes` | string | no | | Free text, ignored. |
 
 ### 3.1 Subjects
@@ -93,9 +95,9 @@ produces a warning.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `kind` | `person`, `place`, `object`, `outfit`, `style`, `action`, `pose` | `person` | What the subject is (a person is any character, a robot included). |
+| `kind` | `person`, `place`, `scene`, `object`, `outfit`, `style`, `action`, `pose` | `person` | What the subject is (`person` is any character, a robot included; `scene` is a non-anchored scene inspiration reference giving setting, characters, lighting and atmosphere without locking camera or positions — defaults to `partial` retention). |
 | `description` | string | | Short description, in English. May name other subjects with `@name`. |
-| `pictures` | array | `[]` | `{"file": image label, "role": "what it gives"}`. A subject can take several pictures (face from one, outfit from another); one picture can serve several subjects. Without `role`: appearance (person, object), scene (place), outfit, visual style, motion (action), pose. |
+| `pictures` | array | `[]` | `{"file": image label, "role": "what it gives"}`. A subject can take several pictures (face from one, outfit from another); one picture can serve several subjects. Without `role`: appearance (person, object), scene (place), setting, characters, lighting and atmosphere (scene), outfit, visual style, motion (action), pose. |
 | `voice` | voice label | | `free` mode: the voice sample of the character. Ignored in `music_video` mode. A character without voice speaks with a voice H3 chooses. |
 | `note` | string | | Free text for the user, ignored by the composed prompt (a note for one clip goes in that clip's `subjects`, section 3.2). |
 
@@ -104,7 +106,7 @@ produces a warning.
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | | The subject. |
-| `keep` | `identical` | How closely the clip follows the subject's pictures: `identical` (H3: `fully_preserved`), `partial` (`partially_preserved`), `attribute` (`attribute_transfer`: only what the definition names), `loose` (`weak_reference`). |
+| `keep` | `identical` (`partial` for `scene`) | How closely the clip follows the subject's pictures: `identical` (H3: `fully_preserved`), `partial` (`partially_preserved`), `attribute` (`attribute_transfer`: only what the definition names), `loose` (`weak_reference`). |
 | `voice_keep` | `timbre` | How closely the voice follows its sample: `exact` (`fully_copy`), `partial` (`partially_copy`), `timbre` (`reference`), `loose` (`weak_reference`). |
 | `voice_use` | `auto` | Encore 0.62.4, optional: when the subject's voice goes with this clip. `auto`: only if it speaks there (it says a line `<d>…</d>` of the summary or description, is written `@name (S)` in the clip's texts, or a `dialogue` line is its own; a clip with `prompt_override` keeps all its voices); `always`: even without a line (a laugh, a shout); `never`: no sample, H3 picks a voice. H3 takes at most 3 voices per clip. An older Encore ignores the key (a warning). |
 | `note` | | This clip only: added to the subject's definition (`in this clip: wears a cap`) and given as the reason of its retention. |
@@ -232,9 +234,11 @@ scene is best put where the video itself changes shot. The composed prompt of su
 the target video is an edited version of `<Video 1>`, then gives the instruction and the clip's
 summary: the summary only says what changes in this clip, or nothing.
 
-**After the segment.** The clips that end after `end` do not edit the video: they continue it, from the
+**Multiple intervals and free clips (`edit_start` / `edit`).** Instead of one contiguous segment from `edit_video.start` to `edit_video.end`, individual clips may set `"edit_start": <seconds>` to jump to a specific point in the source video (defining multiple disjoint edited intervals along the same video; subsequent clips without `edit_start` continue right after the previous edited clip). Setting `"edit": false` on a clip lets it generate freely without `<Video 1>` between or after edited intervals. Intervals must stay in non-overlapping chronological order; when `continue: true` is kept across a jump, `edit_start` must leave at least `context_frames` before it.
+
+**After the segment.** Without per-clip `edit_start`, the clips that end after `end` do not edit the video: they continue it, from the
 last edited clip, like any clip (their composed prompt does not name `<Video 1>`). In the final video
-the original sound (`"sound": "original"`) is kept over the edited part only; the clips after it keep
+the original sound (`"sound": "original"`) is kept over the edited spans only; unedited clips keep
 their own sound.
 
 ## 6. The composed prompt

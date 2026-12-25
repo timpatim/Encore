@@ -58,9 +58,15 @@
         const T = opts.takesState, studio = T.studio;
         const index = opts.index;
         const start = opts.mode === "fork" ? opts.record.id : opts.after || null;
+        // 0.73: detect locked draft-upscale pass-2 (pending master-line draft cell, or fork of a draft-upscaled take)
+        const br = (tk().branchesList() || []).find((b) => b.id === opts.branch) || {};
+        const duBranch = br.draft_upscale || null;
+        const duEntry = duBranch && duBranch.takes ? duBranch.takes[String(index)] : null;
+        const isDraftUpscale = !!(duEntry && (opts.mode === "line" || (opts.mode === "fork" && opts.record && opts.record.studio && opts.record.studio.draft_upscale)));
         // a cell of the master line (0.48): the clip of the master plan as it is, no twig to choose
-        L = { opts, T, studio, index, start, twigs: [], planFrom: start, editorBefore: null, box: null, node: null, seedIn: null };
-        L.twigs = opts.mode === "line" ? [] : twigsThrough(T, start);
+        L = { opts, T, studio, index, start, twigs: [], planFrom: start, editorBefore: null, box: null, node: null, seedIn: null,
+            draftUpscale: isDraftUpscale ? { branch: duBranch, entry: duEntry } : null };
+        L.twigs = (opts.mode === "line" || isDraftUpscale) ? [] : twigsThrough(T, start);
         // the editor is borrowed: what it showed is put back when the panel closes
         const S = ed().state;
         L.editorBefore = { plan: S.plan, fileName: S.fileName, sel: S.sel, locked: S.locked, takes: S.lockedTakes, dirty: S.dirty };
@@ -69,7 +75,7 @@
         await loadPlan(start);
         drawTwigs();
         const preset = opts.mode === "fork" ? presetOf(opts.record) : null;
-        L.box = await studio.generationBox(opts.branch, preset);
+        L.box = await studio.generationBox(opts.branch, preset, { draftUpscale: L.draftUpscale });
         L.genBox.replaceChildren(L.box.node);
         document.body.classList.add("launching");
         tk().revealBeside(start, L.node.getBoundingClientRect().width);
@@ -78,7 +84,10 @@
     }
     function presetOf(record) {
         const st = (record && record.studio) || {};
-        return { loras: st.extra_loras || [], upscale_settings: st.upscale ? { ...(st.upscale.settings || {}), enabled: true } : { enabled: false } };
+        const loras = Array.isArray(st.loras)
+            ? st.loras
+            : (((st.models && st.models.loras) || []).map((l) => ({ ...l, enabled: true })));
+        return { loras, upscale_settings: st.upscale ? { ...(st.upscale.settings || {}), enabled: true } : { enabled: false } };
     }
     function close() {
         if (!L) return;
@@ -131,8 +140,8 @@
             return;
         }
         L.go.disabled = false;
-        // the master line takes the clip of the master plan as it is: shown read-only
-        ed().setPlan(plan, L.title, null, L.opts.mode === "line" ? { locked: k, sel: k - 1, lineCell: true } : { locked: 0, sel: k - 1, lockLength: res.lock_length || [] });
+        // the master line (and locked draft-upscale passes) takes the clip of the plan as it is: shown read-only
+        ed().setPlan(plan, L.title, null, (L.opts.mode === "line" || L.draftUpscale) ? { locked: k, sel: k - 1, lineCell: true } : { locked: 0, sel: k - 1, lockLength: res.lock_length || [] });
         drawWhole();
     }
 
@@ -160,11 +169,12 @@
     function build() {
         const o = L.opts, k = L.index;
         const br = (tk().branchesList() || []).find((b) => b.id === o.branch) || { name: o.branch };
-        L.title = o.mode === "fork" ? _t("launch.title_fork", { index: k }) : o.mode === "line" ? _t("launch.title_line", { index: k, name: br.name })
+        L.title = L.draftUpscale ? _t("launch.title_draft_upscale", { index: k, name: br.name })
+            : o.mode === "fork" ? _t("launch.title_fork", { index: k }) : o.mode === "line" ? _t("launch.title_line", { index: k, name: br.name })
             : k === 1 ? _t("launch.title_first", { name: br.name }) : _t("launch.title_next", { index: k });
         const after = o.after ? _t("launch.after_take", { index: k - 1, take: short(o.after) }) : "";
         L.msg = h("div", { class: "warnline", hidden: false });
-        L.go = h("button", { class: "primary", onclick: launch }, _t("launch.generate"));
+        L.go = h("button", { class: "primary", onclick: launch }, L.draftUpscale ? _t("launch.regenerate_upscale") : _t("launch.generate"));
         // 0.49.1: a new take starts with a new seed; the seed of the take redone can be put back
         L.seedIn = h("input", { class: "launch-seed", value: String(randomSeed()) });
         L.ident = h("div", { class: "warnline", hidden: true }, _t("launch.identical"));
@@ -173,7 +183,7 @@
         // « plan of the following clips » (0.48.2): drawn once the plans of the twigs are known (drawTwigs)
         L.twigBox = h("div", { class: "launch-twigs" });
         const twigList = L.twigBox;
-        const importBtn = o.mode === "line" ? null : h("button", {
+        const importBtn = (o.mode === "line" || L.draftUpscale) ? null : h("button", {
             class: "small launch-import-btn",
             title: _t("launch.import_plan_title"),
             onclick: () => importFromPlan(),
@@ -432,10 +442,11 @@
         const gen = L.box ? L.box.value() : {};
         const k = L.index, o = L.opts;
         L.go.disabled = true;
+        const upArg = L.draftUpscale ? null : gen.upscale_settings;
         const job = o.mode === "line"
-            ? await tk().generate(k, { branch: o.branch, line: true, seed, loras: gen.loras, upscaleSettings: gen.upscale_settings })
+            ? await tk().generate(k, { branch: o.branch, line: true, seed, loras: gen.loras, upscaleSettings: upArg })
             : await tk().generate(k, { after: o.after || null, planFrom: L.planFrom, entry, seed, branch: o.branch, addToMaster: !!L.addToMaster,
-                loras: gen.loras, upscaleSettings: gen.upscale_settings, editInstruction: plan.edit_video ? plan.edit_video.instruction ?? null : null });
+                loras: gen.loras, upscaleSettings: upArg, editInstruction: plan.edit_video ? plan.edit_video.instruction ?? null : null });
         if (job) close(); else if (L) L.go.disabled = false;
     }
 

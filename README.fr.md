@@ -34,23 +34,32 @@ dans [docs/PLAN_SPEC.md](docs/PLAN_SPEC.md), en anglais) et en est l'application
 l'inférence : Encore compose les prompts, prépare les fichiers et envoie à ComfyUI des workflows faits de
 ses nœuds natifs et de ceux de deux paquets de nœuds (voir [Prérequis](#prérequis)). Ce qu'il offre :
 
-- **Éditeur de plan** : les clips sur une frise au-dessus de la chanson ; des sujets (un personnage,
-  un lieu, un objet…) avec leurs images et leur voix, nommés `@nom` dans des champs simples ; Encore
-  écrit le prompt dans la forme propre à MiniMax (numéros, définitions, rétention, tâche) et le montre,
-  modifiable ; contrôles du plan et de chaque clip.
+- **Éditeur de plan** : les clips sur une frise au-dessus de la chanson (avec assistant visuel shots &
+  dialogues, frise temporelle ajustable à la souris et export de plan) ; des sujets (`person`, `place`,
+  `scene` d'inspiration, `object`…) avec leurs images et leur voix, nommés `@nom` dans des champs simples
+  (les répliques peuvent aussi être sans sujet) ; Encore écrit le prompt dans la forme propre à MiniMax
+  (numéros, définitions, rétention, tâche) et le montre, modifiable ; contrôles du plan et de chaque clip.
 - **Prises en arbre** : chaque génération est une prise ; une suite est construite sur la prise
   exacte qu'elle continue. Essayez plusieurs prises, gardez la meilleure chaîne (une *brindille*),
   revenez à une plus ancienne. Chaque brindille a son propre plan : les clips déjà générés sont
   figés, les suivants restent modifiables.
-- **Branches** : le même plan avec d'autres images, une autre taille, d'autres LoRA ou réglages
-  d'upscale, côte à côte, sans mélanger leurs prises.
+- **Branches** : de vrais bancs de test indépendants — chaque branche possède sa propre taille d'image,
+  son modèle de diffusion, sa pile complète de LoRA, ses réglages de sampling (sampler, scheduler, steps,
+  SigmaShift, attention), son upscale et son plan maître (avec **Fusionner avec un plan…** et **Upscale de
+  branche depuis brouillons**).
+- **Édition vidéo** : sélection d'un ou **plusieurs intervalles** directement sur une frise visuelle zoomable
+  (créer, redimensionner, déplacer, scinder, fusionner, + mode **Auto** par détection de scènes) et
+  comparaison en mode rideau (bureau et mobile).
 - **File de générations** : un travail à la fois dans ComfyUI, survit à un redémarrage de ComfyUI
-  ou d'Encore, réordonnable, en pause et reprise ; **▶▶ compléter** remplit toute une branche.
-- **Upscale latent** (optionnel) : générer petit, puis agrandir dans une seconde passe.
+  ou d'Encore, réordonnable, en pause et reprise, ETA contextuels (selon la résolution MP, le sampler et
+  les steps) ; **▶▶ compléter** remplit toute une branche.
+- **Upscale latent** (optionnel) : 2 passes sur une branche, ou **upscale depuis brouillons** (générer une
+  branche draft à plus basse résolution, puis upscaler les clips validés dans une nouvelle branche en passe 2
+  uniquement).
 - **Assemblage** : un clic met bout à bout les prises choisies sur la chanson en une vidéo.
-- **Fenêtres de plan** qui disent exactement comment une prise a été
-  faite, un écran d'installation qui installe les packs de nœuds et télécharge les modèles,
-  anglais et français, thèmes sombre et clair.
+- **Fenêtres de plan** qui disent exactement comment une prise a été faite, affinage optionnel des visages
+  lointains (**H3-FaceRefine / FaceRefine-Plus**) et agrandissement **RelayVSR** ×2/×4, écran d'installation
+  qui installe les packs de nœuds et télécharge les modèles, anglais et français, thèmes sombre et clair.
 
 ComfyUI ne sert que de moteur : Encore lui parle à son adresse et ne modifie jamais ses workflows.
 
@@ -508,20 +517,21 @@ existants. Enregistrés dans `defaults.json`, à côté de `config.json`. **LoRA
 
 ## Branches
 
-Le projet dit ce qu'est la vidéo (mode, vidéo, chanson, contexte : **Réglages du projet**). Les
-**branches** en essaient des variations : taille d'image, segment de la vidéo, LoRA, upscale, et leur
-plan maître (sujets avec leurs images et leurs voix, prompts). Elles se règlent dans la fenêtre **réglages…** de la
-branche (un bouton dans son en-tête). La taille : préréglages par format (16:9,
-9:16, 4:3, 3:4, 3:2, 2:3) et mégapixels (0,2 à 2 ; 0,5 MP par défaut, soit 960 × 544 en 16:9 ; mêmes tailles que ComfyUI,
-1 MP = 1024 × 1024 pixels), ou taille libre en multiples
-de 32. Une branche à 0,2 MP permet de tester vite un prompt avant une branche à 1 MP (une même
-graine ne donne pas la même vidéo à une autre taille). Le même écran règle la **taille des
-références** (`max` par défaut, ou `match`), passée à l'encodeur de références H3 : ce n'est plus un
-champ du plan (`ref_image_size` est retiré du plan à l'import ou à l'enregistrement). Plusieurs branches
-permettent d'essayer d'autres images, voix ou tailles en parallèle : donner d'autres images aux sujets du
-plan maître de chaque branche. **Dès qu'une branche a une prise, sa taille et le segment de sa vidéo
-sont figés** : grisés dans les fenêtres, avec une infobulle qui dit pourquoi. Pour d'autres valeurs,
-dupliquer la branche. LoRA, upscale et taille des références restent toujours modifiables. Les prises
+Le projet dit ce qu'est la vidéo (mode, vidéo, chanson, contexte, aperçus, et modèles partagés CLIP / VAE :
+**Réglages du projet**). Les **branches** en essaient des variations : taille d'image, taille des références,
+segment de la vidéo, **modèle de diffusion (`unet_name` + précision), pile complète de LoRA, réglages de
+sampling** (`attention`, `sampler`, `scheduler`, `steps`, `SigmaShift`), upscale, et leur plan maître (sujets
+avec leurs images et leurs voix, prompts). Elles se règlent dans la fenêtre **réglages…** de la branche (un
+bouton dans son en-tête). La taille : préréglages par format (16:9, 9:16, 4:3, 3:4, 3:2, 2:3) et mégapixels
+(0,2 à 2 ; 0,5 MP par défaut, soit 960 × 544 en 16:9 ; mêmes tailles que ComfyUI, 1 MP = 1024 × 1024 pixels),
+ou taille libre en multiples de 32. Une branche à 0,2 ou 0,6 MP permet de tester vite un prompt avant une
+branche en 0,98 MP natif (une même graine ne donne pas la même vidéo à une autre taille). Le même écran règle
+la **taille des références** (`max` par défaut, ou `match`), passée à l'encodeur de références H3 : ce n'est
+plus un champ du plan (`ref_image_size` est retiré du plan à l'import ou à l'enregistrement). Plusieurs branches
+permettent de comparer en parallèle différents modèles de diffusion, LoRA, samplers, images, voix ou tailles.
+**Dès qu'une branche a une prise, sa taille et le segment de sa vidéo sont figés** : grisés dans les fenêtres,
+avec une infobulle qui dit pourquoi. Pour d'autres tailles, dupliquer la branche. Modèle de diffusion, LoRA,
+sampling, upscale et taille des références restent toujours modifiables sans invalider aucune prise. Les prises
 gardent les sujets et fichiers avec lesquels elles ont été faites.
 
 - Un nouveau projet a « Branche 1 », avec un plan maître vide. **+ nouvelle branche** (dans la barre
@@ -550,6 +560,18 @@ gardent les sujets et fichiers avec lesquels elles ont été faites.
   faites (les sujets du plan maître restent modifiables jusqu'à la première prise propre de la branche) ;
   ↻ nouvelle prise… et + clip suivant… fonctionnent sur elles comme sur toute prise.
   Créer une branche ne lance aucune génération.
+- **dupliquer → upscaler vers une nouvelle résolution** (0.73) : crée une nouvelle branche à une résolution
+  supérieure (ex. `0,6 MP → 0,98 MP`) en reprenant les clips brouillons choisis sous forme de cartes ambre
+  (`⇧ à régénérer`) adossées à leurs latents `.safetensors` existants. La régénération (clip par clip ou via
+  `▶▶`) saute la passe 1, upscale le latent brouillon (`LBH 3D` / `LBH 2D` / `ComfyUI`), ré-injecte les frames
+  de raccord déjà raffinées en haute résolution, verrouille l'audio du brouillon en mode libre (optionnel) et
+  n'exécute que la passe 2 (`ManualSigmas`). La résolution cible et les réglages d'upscale sont verrouillés sur
+  la branche ; les nouveaux clips ajoutés ensuite se génèrent normalement à la résolution cible.
+- **Fusionner avec un plan…** (en-tête de branche, 0.67) : importe un `.plan.json` modifié dans une nouvelle
+  branche en choisissant visuellement les prises à conserver (vignettes vidéo, zoom au double-clic, blocage en
+  cascade sur les clips `continue`, contrôle des durées musicales, remplacement d'un clip scindé, renommage
+  automatique des sujets en conflit). Le bouton **Importer depuis un plan…** dans le panneau de lancement
+  permet aussi d'importer la définition d'un clip par son libellé dans une **Nouvelle prise**.
 - Chaque branche est une bande horizontale (un arbre), avec à gauche sa couleur, son nom (un champ :
   taper le nouveau nom, Entrée ou un clic ailleurs l'enregistre, Échap remet l'ancien), sa taille et sa
   chanson.
@@ -831,15 +853,16 @@ corbeille. **L'assemblage et le ×2 partent de la version affinée** ; un ×2 fa
 rouvrant la fenêtre on retrouve ses visages : en ajouter un fait une passe de plus sur la version affinée, en retirer
 ou en changer un les refait tous depuis la prise. Une branche dupliquée copie les versions affinées avec les prises.
 
-Demande le pack **ComfyUI-H3-FaceRefine** (écran Installation, facultatif ; il installe ultralytics et insightface)
-et son détecteur de visages `face_yolov8m.pt` (écran Installation, modèles, dans `models/ultralytics/bbox`) ; la
-régénération passe par le nœud V2V de MultiRef. Sans eux, la fenêtre dit ce qui manque. Environ une minute par
-visage pour une prise de 8 s.
+Demande le pack **ComfyUI-H3-FaceRefine** (ou **ComfyUI-H3-FaceRefine-Plus** pour un meilleur raccord de
+teinte et fondu, 0.71 — écran Installation, facultatif ; il installe ultralytics et insightface) et son détecteur
+de visages `face_yolov8m.pt` (écran Installation, modèles, dans `models/ultralytics/bbox`) ; la régénération
+passe par le nœud V2V de MultiRef. Sans eux, la fenêtre dit ce qui manque. Environ une minute par visage pour une
+prise de 8 s.
 
 ## Adoucir la fin du débruitage (optionnel, par branche, 0.54)
 
 Dans la fenêtre **réglages…** de la branche (Génération) : Encore calcule lui-même les niveaux de bruit
-(planificateur « simple », SigmaShift vidéo du projet) et remonte les derniers avant zéro (« niveaux remontés », 3,
+(planificateur « simple », SigmaShift vidéo de la branche) et remonte les derniers avant zéro (« niveaux remontés », 3,
 et « force », 0,5), pour que chaque clip enchaîné ne sorte pas plus accentué que celui qu'il continue (visages qui
 vieillissent, détail qui s'accumule). Envoyé avec le nœud ManualSigmas de ComfyUI, rien à installer. Sans effet
 avec l'upscale latent ou un autre planificateur (la fenêtre le dit). Chaque prise le garde (fenêtre de son plan,
@@ -884,25 +907,27 @@ taille de la branche. Désactivé par défaut.
   Separate/Concat AV Latent, Latent Cut, Replace Video Latent Frames de ComfyUI).
 - Changer ces réglages ne modifie aucune prise ; les prises faites avec portent la marque ⇧ (détail
   au survol). Une prise seule peut utiliser d'autres réglages, ou aucun (voir plus bas).
-- Temps restant estimé à part pour les générations avec upscale.
+- Temps restant estimé selon la résolution (MP), le sampler et le nombre d'étapes (`timings.json`, 0.74.1),
+  avec recalage en direct dès la 1re étape sur les clips normaux comme sur les passes 2 `draft_upscale`.
 
-## LoRA et upscale par branche et par prise
+## Modèles, LoRA, sampling et upscale par branche et par prise (0.74)
 
-La pile de LoRA des Réglages du projet s'applique toujours. On peut ajouter des LoRA « en plus » :
+Le modèle de diffusion (`unet_name`, `weight_dtype`), la pile complète de LoRA et les réglages de sampling
+(`attention`, `sampler`, `scheduler`, `steps`, `SigmaShift`) vivent sur chaque **branche** (initialisés depuis
+les Réglages par défaut pour la Branche 1, puis copiés à chaque duplication de branche) :
 
-- **Branche** : dans sa fenêtre **réglages…** (⇧ et L sur le bouton quand ils sont actifs). Ajoutés à
-  toutes les prises de la branche ; « modifier… » ouvre les réglages d'upscale de ses prises.
-- **Prise** : dans le panneau de lancement (↻ nouvelle prise…, + clip suivant…) : la liste des LoRA et
-  l'upscale, pour cette prise seulement. La ligne upscale est repliée et dit « comme la branche « X » »
-  ou « modifié pour cette prise » ; **modifier…** déplie le formulaire complet (activé ou non, modèle,
-  taille de départ, passes…), parti des réglages de la branche ; **réinitialiser aux paramètres de la
-  branche** y revient. Depuis ↻, le panneau est pré-rempli avec les LoRA et l'upscale de cette prise ;
-  pour le clip suivant, avec ceux de la branche.
+- **Branche** : dans sa fenêtre **réglages…** (⇧ et L sur le bouton quand l'upscale ou des LoRA sont actifs).
+  Chaque LoRA dispose de sa force et d'une case actif/inactif ; « modifier… » ouvre les réglages d'upscale 2
+  passes de ses prises.
+- **Prise** : dans le panneau de lancement (↻ nouvelle prise…, + clip suivant…) : la **pile complète de LoRA**
+  et l'upscale, pour cette prise seulement (pré-remplis avec ceux de la prise refaite ou de la branche, ce qui
+  permet d'activer, désactiver, ajuster ou ajouter un LoRA ponctuellement). La ligne upscale est repliée et dit
+  « comme la branche « X » » ou « modifié pour cette prise » ; **modifier…** déplie le formulaire complet ;
+  **réinitialiser aux paramètres de la branche** y revient.
 
-Une suite n'hérite pas des LoRA du clip précédent. Ces LoRA s'appliquent aussi à la passe 2 de
-l'upscale. Chaque vignette porte ses badges (L, L×2 : LoRA en plus, ⇧ : upscale ; détail au survol),
-comme la file et les infos de la vidéo. Encore ajoute les chargeurs de LoRA dans le workflow qu'il
-envoie.
+Une suite n'hérite pas des surcharges LoRA ponctuelles du clip précédent. Chaque vignette porte ses badges (L,
+L×2 : LoRA actifs, ⇧ : upscale ; détail au survol), comme la file et les infos de la vidéo. Encore ajoute les
+chargeurs de LoRA dans le workflow qu'il envoie.
 
 La fenêtre de plan **≡** (sur une prise, une génération en cours, un emplacement vide ou un en-tête
 de colonne) finit par un bloc **Génération** : modèles, LoRA, réglages d'upscale (et d'où ils

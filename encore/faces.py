@@ -50,6 +50,15 @@ DETECTOR = "face_yolov8m.pt"
 NODES = ("H3FaceTrackCrop", "H3FaceStitch", "ImageScaleBy", "H3V2VGranularFractionalDenoise", "MiniMaxH3ReferenceToVideo", "EmptyImage", "ImageToMask",
          "VHS_LoadVideo", "VHS_VideoCombine", "SamplerCustomAdvanced", "BasicScheduler", "BasicGuider", "RandomNoise",
          "KSamplerSelect", "VAEDecode", "MiniMaxH3SigmaShift", "MiniMaxH3AudioVAECompatibility")
+PLUS_NODES = ("H3FaceStitchPlus", "H3FaceFlowLock")
+TONEMATCH_NODE = "H3FaceToneMatch"
+FFMPEG_LOADER_NODE = "VHS_LoadVideoFFmpeg"
+FLOWLOCK_SIGMA_FRAC = 1.0 / 150.0
+FLOWLOCK_THRESHOLD = 4.0
+TONEMATCH_LUMA_FRAC = 0.01
+TONEMATCH_CHROMA_FRAC = 1.0 / 300.0
+STITCH_LOWPASS_FRAC = 0.15
+STITCH_DETAIL_GAIN = 1.0
 CANVAS = 512            # the square canvas a face is regenerated on
 CROP_FACTOR = 2.5       # the crop around the face: 2.5 times its size (the face is about 40 % of the canvas)
 STEPS = 4
@@ -69,6 +78,16 @@ def margin_of(config):
         return max(0, min(MAX_MARGIN, int((config or {}).get("faces_margin", MARGIN))))
     except (TypeError, ValueError):
         return MARGIN
+
+
+def plus_of(config) -> bool:
+    """0.71: use ComfyUI-H3-FaceRefine-Plus (Stitch Plus + Flow Lock) automatically when installed."""
+    return bool((config or {}).get("faces_plus", True))
+
+
+def tonematch_of(config) -> bool:
+    """0.71: run H3FaceToneMatch (Lab skin & lip colour match) at the end of a FaceRefine Plus run."""
+    return bool((config or {}).get("faces_tonematch", True))
 MAX_FACES = 6
 OUT_NODE = "900"
 SAVE_CRF = 12           # what ComfyUI gives back (only its face areas are kept)
@@ -152,12 +171,21 @@ def detector_name(info):
 
 
 def availability(info):
-    """{"ok": bool, "missing": [what is missing], "detector": its name in ComfyUI} from ComfyUI's /object_info."""
-    missing = [n for n in NODES if n not in (info or {})]
-    detector = detector_name(info) if "H3FaceTrackCrop" in (info or {}) else None
-    if "H3FaceTrackCrop" in (info or {}) and not detector:
+    """{"ok": bool, "missing": [what is missing], "detector": its name in ComfyUI, "plus": bool, ...} from /object_info."""
+    info = info or {}
+    missing = [n for n in NODES if n not in info]
+    detector = detector_name(info) if "H3FaceTrackCrop" in info else None
+    if "H3FaceTrackCrop" in info and not detector:
         missing.append(DETECTOR)
-    return {"ok": not missing, "missing": missing, "detector": detector}
+    plus = all(n in info for n in PLUS_NODES)
+    return {
+        "ok": not missing,
+        "missing": missing,
+        "detector": detector,
+        "plus": plus,
+        "plus_tonematch": TONEMATCH_NODE in info,
+        "plus_ffmpeg": FFMPEG_LOADER_NODE in info,
+    }
 
 
 def clean_faces(faces, width, height, frames):
@@ -429,12 +457,32 @@ def _track(face, images, detector):
         "absent_shots": "off", "X": int(face["x"]), "Y": int(face["y"]), "frame_index": int(face["frame"])}}
 
 
-def _paste(base, crops, crop, region="face_only", colour=1.0, margin=MARGIN):
+def _paste(base, crops, crop, region="face_only", colour=1.0, margin=MARGIN, use_plus=False):
     soft = region == "face_only"
+    if use_plus:
+        return {"class_type": "H3FaceStitchPlus", "inputs": {
+            "base_images": base, "refined_crops": crops, "transform": [crop, 1], "paste_region": region,
+            "mask_dilation": int(margin) if soft else 0, "feather": 24 if soft else 0,
+            "tone_mode": "freq_sep" if float(colour) > 0 else "none",
+            "lowpass_face_frac": STITCH_LOWPASS_FRAC, "detail_gain": STITCH_DETAIL_GAIN,
+            "blend": 1.0, "undetected_frames": "fade_out" if soft else "skip"}}
     return {"class_type": "H3FaceStitch", "inputs": {
         "base_images": base, "refined_crops": crops, "transform": [crop, 1], "paste_region": region,
         "mask_dilation": int(margin) if soft else 0, "feather": 24 if soft else 0, "colour_match": float(colour), "blend": 1.0,
         "undetected_frames": "fade_out" if soft else "skip", "feather_scales_with_crop": False}}
+
+
+def _flowlock(base, refined):
+    return {"class_type": "H3FaceFlowLock", "inputs": {
+        "base_images": base, "refined_images": refined,
+        "sigma_frac": FLOWLOCK_SIGMA_FRAC, "threshold": FLOWLOCK_THRESHOLD, "base_offset": 0}}
+
+
+def _tonematch(source, processed, face_detector=DETECTOR):
+    return {"class_type": TONEMATCH_NODE, "inputs": {
+        "source_images": source, "processed_images": processed,
+        "sigma_luma_frac": TONEMATCH_LUMA_FRAC, "sigma_chroma_frac": TONEMATCH_CHROMA_FRAC,
+        "source_offset": 0, "lip_fix": True, "face_detector": face_detector or DETECTOR}}
 
 
 def analysis_workflow(video, passes, detector, size, area_prefixes, detect_prefixes, models=None):
@@ -500,10 +548,11 @@ def mask_nodes(count):
 
 
 def workflow(video, passes, prompt, images, models, seed, prefix, mask_prefixes, strength_videos, detector, size,
-             names=None, ref_size="max", margin=MARGIN):
+             names=None, ref_size="max", margin=MARGIN, use_plus=False, use_tonematch=False, use_ffmpeg_loader=False):
     """The refinement: the video (in ComfyUI's input folder, with its sound), one pass per face (track and crop from
     its click; MultiRef's V2V with its strength mask, a grey video, one value per frame, denoise 1.0; H3 in 4 steps
-    with the take's prompt and pictures; stitched back), chained; the last stitched video saved (OUT_NODE); the paste
+    with the take's prompt and pictures; stitched back — with H3FaceStitchPlus + H3FaceFlowLock when FaceRefine Plus
+    is active — and optional H3FaceToneMatch at the end), chained; the last stitched video saved (OUT_NODE); the paste
     mask of each face saved (mask_nodes: white crops on black, no colour match), weighed by Encore afterwards.
 
     passes: [{"x", "y", "frame", "strength"}]; images: the take's pictures (input names) in the order of <Picture N>;
@@ -516,6 +565,11 @@ def workflow(video, passes, prompt, images, models, seed, prefix, mask_prefixes,
     p = _model_nodes(models)
     p["10"] = {"class_type": "VHS_LoadVideo", "inputs": {"video": video, "force_rate": 24, "custom_width": 0, "custom_height": 0,
                                                        "frame_load_cap": 0, "skip_first_frames": 0, "select_every_nth": 1}}
+    if use_plus and use_tonematch and use_ffmpeg_loader:
+        # True BT.709 decode via FFmpeg so H3FaceToneMatch also cancels VHS_LoadVideo's BT.601 decode shift
+        p["11"] = {"class_type": FFMPEG_LOADER_NODE, "inputs": {
+            "video": video, "force_rate": 24, "custom_width": 0, "custom_height": 0,
+            "frame_load_cap": 0, "start_time": 0}}
     p["23"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": m.get("sampler_name") or "res_multistep"}}
     for k, image in enumerate(images):
         p[str(50 + k)] = {"class_type": "LoadImage", "inputs": {"image": image}}
@@ -523,6 +577,7 @@ def workflow(video, passes, prompt, images, models, seed, prefix, mask_prefixes,
     for n, face in enumerate(passes):
         b = 100 + 20 * n
         crop, r2v, v2v, sched, sample, decode, stitch = (str(b + k) for k in range(7))
+        flowlock = str(b + 7)
         guider, noise, white, pasted, strength, smask, msave = (str(b + k) for k in (8, 9, 10, 11, 12, 13, 14))
         p[crop] = _track(face, frames_now, detector)
         r2v_inputs = {"clip": ["5", 0], "vae": ["6", 0], "audio_vae": ["8", 0], "prompt": prompt,
@@ -546,13 +601,22 @@ def workflow(video, passes, prompt, images, models, seed, prefix, mask_prefixes,
                                                                         "sampler": ["23", 0], "sigmas": [sched, 0],
                                                                         "latent_image": [v2v, 0]}}
         p[decode] = {"class_type": "VAEDecode", "inputs": {"samples": [sample, 0], "vae": ["6", 0]}}
-        p[stitch] = _paste(frames_now, [decode, 0], crop, margin=margin)
+        p[stitch] = _paste(frames_now, [decode, 0], crop, margin=margin, use_plus=use_plus)
+        if use_plus:
+            p[flowlock] = _flowlock(frames_now, [stitch, 0])
+            pass_out = [flowlock, 0]
+        else:
+            pass_out = [stitch, 0]
         if "800" not in p:          # black, the video's size and length
             p["800"] = {"class_type": "EmptyImage", "inputs": {"width": int(size[0]), "height": int(size[1]), "batch_size": [crop, 6], "color": 0}}
         p[white] = {"class_type": "EmptyImage", "inputs": {"width": CANVAS, "height": CANVAS, "batch_size": [crop, 6], "color": WHITE}}
-        p[pasted] = _paste(["800", 0], [white, 0], crop, colour=0.0, margin=margin)
+        p[pasted] = _paste(["800", 0], [white, 0], crop, colour=0.0, margin=margin, use_plus=use_plus)
         p[msave] = _combine([pasted, 0], None, mask_prefixes[n], SAVE_CRF)
-        frames_now = [stitch, 0]
+        frames_now = pass_out
+    if use_plus and use_tonematch:
+        tm_source = ["11", 0] if "11" in p else ["10", 0]
+        p["890"] = _tonematch(tm_source, frames_now, face_detector=DETECTOR)
+        frames_now = ["890", 0]
     p[OUT_NODE] = _combine(frames_now, None, prefix, SAVE_CRF)
     return p
 

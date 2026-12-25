@@ -187,6 +187,38 @@ try:
                   and exported["clips"][1]["frames"] == c2_after and "[Shot 2]" in exported["clips"][1]["description"],
                   (dl.suggested_filename, exported.get("version"), exported["clips"][1].get("frames")))
 
+            # 11) 0.72: New subject kind "scene" (defaults to partial / partially_preserved) & subjectless dialogue line
+            await page.click(".sx-newsubject")
+            await page.wait_for_selector(".sx-subject-form", timeout=5000)
+            await page.fill(".sx-sname", "salon_ref")
+            await page.select_option(".sx-skind", "scene")
+            await page.fill(".sx-sdesc", "Warm tavern interior with everyone gathered")
+            await page.click(".tk-modal .sx-save")
+            await page.wait_for_timeout(400)
+            # Mention @salon_ref in clip 2 style and add a subjectless dialogue line in Shot 2
+            await page.fill("textarea.sx-style", "Inspired by @salon_ref.")
+            await page.locator(".sx-shot-card[data-shot-idx='1'] .sx-add-line").click()
+            await page.wait_for_timeout(200)
+            s2_line = page.locator(".sx-shot-card[data-shot-idx='1'] .sx-line-block").last
+            await s2_line.locator(".sx-line-speaker").select_option("")
+            await s2_line.locator(".sx-line-tone").fill("voice-over")
+            await s2_line.locator(".sx-line-text").fill("Et la soirée commence")
+            await page.wait_for_timeout(800)
+            # Check subject keep defaults to "partial" for kind="scene"
+            scene_keep = await page.locator('.sx-use[data-subject="salon_ref"] .sx-keep').input_value()
+            # Switch to H3 prompt tab and read the composed H3 prompt from server
+            await page.click(".sx-tab-h3")
+            await page.wait_for_timeout(700)
+            h3_prompt = await page.input_value("textarea.sx-h3")
+            c2_dlg = await page.evaluate("H3Editor.state.plan.clips[1].dialogue")
+            check("0.72: scene subject kind defaults to partially_preserved & subjectless dialogue line composes cleanly without errors",
+                  scene_keep == "partial"
+                  and "scene reference (setting, characters, lighting and atmosphere)" in h3_prompt
+                  and "partially_preserved" in h3_prompt
+                  and "voice-over: <d>[French] Et la soirée commence</d>" in h3_prompt
+                  and any(d.get("speaker") == "" and d.get("text") == "Et la soirée commence" for d in (c2_dlg or [])),
+                  (scene_keep, c2_dlg, h3_prompt))
+
             check("no uncaught page errors", errs == [], errs)
             await b.close()
 

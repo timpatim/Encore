@@ -198,6 +198,10 @@ class Studio:
                 config["faces_margin"] = max(0, min(256, int(changes["faces_margin"])))
             except (TypeError, ValueError) as exc:
                 raise StudioError(_t("faces.bad_margin")) from exc
+        if "faces_plus" in changes:
+            config["faces_plus"] = bool(changes["faces_plus"])
+        if "faces_tonematch" in changes:
+            config["faces_tonematch"] = bool(changes["faces_tonematch"])
         projects.save_config(self.config_path, config)
         self.config = config
         projects.CONFIG = config
@@ -227,7 +231,9 @@ class Studio:
                 "language": i18n.language(), "languages": i18n.languages(), "ntfy_last": dict(notify.LAST),
                 "mobile": self.mobile.public() if getattr(self, "mobile", None) else None,
                 "faces_blend": engine_mod.assembler.faces_blend(self.config),
-                "faces_margin": engine_mod.faces.margin_of(self.config)}
+                "faces_margin": engine_mod.faces.margin_of(self.config),
+                "faces_plus": engine_mod.faces.plus_of(self.config),
+                "faces_tonematch": engine_mod.faces.tonematch_of(self.config)}
 
     # ------------------------------------------------------------------ ComfyUI
     def comfy(self, path, timeout=20):
@@ -728,10 +734,23 @@ def make_handler(studio: Studio):
                                               label=query.get("name"), keep_from=query.get("keep_from") or None)
                 else:
                     body = self.json_body() or {}
-                    out = projects.new_branch(root, name, body.get("how") or "empty", source=body.get("source"),
-                                              leaf=body.get("leaf"), upto=body.get("upto"), label=body.get("name"), keep=body.get("keep"))
+                    out = projects.new_branch(
+                        root, name, body.get("how") or "empty", source=body.get("source"),
+                        leaf=body.get("leaf"), upto=body.get("upto"), label=body.get("name"), keep=body.get("keep"),
+                        width=body.get("width"), height=body.get("height"), draft_upscale=body.get("draft_upscale"),
+                    )
                 out["project"] = projects.read_project(root, name)
                 return self.send_json(out)
+            if len(rest) == 4 and rest[2] == "draft-preview" and method == "GET":
+                path = projects.project_dir(root, name)
+                bid, idx = rest[1], int(rest[3])
+                _lat, mp4 = projects.draft_upscale_files(path, bid, idx)
+                if not mp4.is_file():
+                    br = projects.find_branch(projects.read_meta(path)["branches"], bid)
+                    tid = (((br.get("draft_upscale") or {}).get("takes") or {}).get(str(idx)) or {}).get("take")
+                    if tid:
+                        mp4 = takes.take_files(path, idx, tid)[2]
+                return self.send_file(mp4, cache=True)
             if len(rest) == 3 and rest[2] == "fill" and method == "POST":
                 body = self.json_body() or {}
                 return self.send_json(studio.engine.fill_twig(name, rest[1], leaf=body.get("leaf") or None,

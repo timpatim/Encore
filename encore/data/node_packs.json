@@ -70,6 +70,19 @@
         "H3FaceStitch"
       ],
       "why": "refining distant faces (optional)"
+    },
+    {
+      "id": "facerefine_plus",
+      "name": "ComfyUI-H3-FaceRefine-Plus",
+      "url": "https://github.com/AnniCodex/ComfyUI-H3-FaceRefine-Plus.git",
+      "folder": "ComfyUI-H3-FaceRefine-Plus",
+      "required": false,
+      "nodes": [
+        "H3FaceStitchPlus",
+        "H3FaceFlowLock",
+        "H3FaceToneMatch"
+      ],
+      "why": "anti-wobble Flow Lock, antialiased Stitch Plus and Tone Match for face refinement (optional)"
     }
   ]
 }

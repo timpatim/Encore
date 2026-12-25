@@ -125,13 +125,26 @@ class _DispatchMixin:
             song = self._send_input(client, shifted, takes.file_sha(shifted), "", prefix=root_prefix, job=job)
         source, parent = self._prepare_clip_source(client, ffmpeg, path, name, plan, entry, index, width, height, local, job)
         silent = None
-        if free and int(spec.get("tail") or 0) and not spec.get("end_lock"):
+        if free and int(spec.get("tail") or 0) and not spec.get("end_lock") and not spec.get("draft_upscale"):
             context = int(row["context"]) if source else 0
             wav, mask = prepare.silent_tail(ffmpeg, path, int(entry["frames"]), context, int(spec["tail"]), feather=int(plan.get("audio_feather_ticks", 8)))
             silent = {
                 "silence": self._send_input(client, wav, takes.file_sha(wav), "", prefix=root_prefix, job=job),
                 "mask": self._send_input(client, mask, takes.file_sha(mask), "", prefix=root_prefix, job=job),
             }
+        draft_upscale = None
+        if spec.get("draft_upscale"):
+            draft_upscale = dict(spec["draft_upscale"])
+            v_lat, a_lat = self._send_draft_latents(
+                client, path, name, draft_upscale["branch"], draft_upscale["clip_index"], draft_upscale["draft_take"],
+                job, need_audio=free,
+            )
+            draft_upscale["video_latent"] = v_lat
+            if a_lat:
+                draft_upscale["audio_latent"] = a_lat
+            if free and draft_upscale.get("lock_audio"):
+                amask = prepare.locked_audio_mask(ffmpeg, path, int(entry["frames"]) + int(spec.get("tail") or 0))
+                draft_upscale["audio_mask"] = self._send_input(client, amask, takes.file_sha(amask), "", prefix=root_prefix, job=job)
         end_lock = self._prepare_end_lock(client, ffmpeg, path, name, plan, index, width, height, free, source, spec, row, job)
         edit = None
         if edit_spec:
@@ -152,7 +165,7 @@ class _DispatchMixin:
             "song": song, "clip_start": row["raw_start_seconds"], "context": int(row["context"]),
             "feather": int(plan.get("audio_feather_ticks", 8)), "source": source, "edit": edit,
             "save_prefix": save_prefix, "preview_prefix": f"{here}/previews/{take_id}", "names": ref_inputs(info),
-            "upscale": spec.get("upscale"), "context_latent": spec.get("context_latent") or 0,
+            "upscale": spec.get("upscale"), "draft_upscale": draft_upscale, "context_latent": spec.get("context_latent") or 0,
             "sigmas": spec.get("sigmas"), "silent_tail": silent, "end_lock": end_lock,
         })
         missing = sorted({n["class_type"] for n in workflow.values() if n["class_type"] not in info})
@@ -229,13 +242,21 @@ class _DispatchMixin:
                 strengths.append(self._send_input(client, mask, takes.file_sha(mask), here, job=job))
             if len(strengths) != count:
                 raise StudioError(_t("faces.mask_failed"))
+            use_plus = bool(available.get("plus") and faces.plus_of(self.studio.config))
+            use_tonematch = bool(use_plus and available.get("plus_tonematch") and faces.tonematch_of(self.studio.config))
+            use_ffmpeg_loader = bool(use_tonematch and available.get("plus_ffmpeg"))
             workflow = faces.workflow(
                 video, passes, prompt, images, (record.get("studio") or {}).get("models"), job.get("seed") or 0,
                 prefix, [f"{prefix}_mask{first + n}" for n in range(count)], strengths, available["detector"], size,
                 ref_inputs(info)["ref_image"],
                 ref_size=(record.get("studio") or {}).get("ref_image_size") or projects.DEFAULT_REF_SIZE,
                 margin=faces.margin_of(self.studio.config),
+                use_plus=use_plus,
+                use_tonematch=use_tonematch,
+                use_ffmpeg_loader=use_ffmpeg_loader,
             )
+            with self.lock:
+                job["faces_plus"], job["faces_tonematch"] = use_plus, use_tonematch
             step = _t("faces.step", count=count)
         missing = sorted({n["class_type"] for n in workflow.values() if n["class_type"] not in info})
         if missing:
@@ -307,6 +328,27 @@ class _DispatchMixin:
             self._put(client, file, remote, sub, "output", progress)
             self.uploaded[key] = True
         return f"{sub}/{remote}"
+
+    def _send_draft_latents(self, client, path, name, branch_id, index, draft_take_id, job, need_audio=True):
+        """0.73.2: split the uncut draft AV .safetensors into stock ComfyUI .latent files (video + optional audio)
+        and upload them to ComfyUI's input folder for built-in LoadLatent."""
+        file, _mp4 = projects.draft_upscale_files(path, branch_id, index)
+        if not file.is_file():
+            file = takes.take_files(path, index, draft_take_id)[0]
+        if not file.is_file():
+            raise StudioError(_t("projects.draft_upscale_no_latent", index=index, take=draft_take_id or "?"))
+        src_sha = takes.file_sha(file)
+        vid_local = prepare._cache(path, ("draft_vid", branch_id, int(index), src_sha), ".latent")
+        aud_local = prepare._cache(path, ("draft_aud", branch_id, int(index), src_sha), ".latent") if need_audio else None
+        if not vid_local.is_file() or (aud_local is not None and not aud_local.is_file()):
+            try:
+                latents.split_to_comfy_latents(file, vid_local, aud_local)
+            except latents.LatentError as exc:
+                raise StudioError(_t("projects.draft_upscale_no_latent", index=index, take=f"{draft_take_id}: {exc}")) from exc
+        root_prefix = f"{WORK_DIR}_{name}_"
+        remote_v = self._send_input(client, vid_local, takes.file_sha(vid_local), "", prefix=root_prefix, job=job)
+        remote_a = self._send_input(client, aud_local, takes.file_sha(aud_local), "", prefix=root_prefix, job=job) if aud_local else None
+        return remote_v, remote_a
 
     def _resolve_assembly(self, job):
         """The takes of a planned assembly (generations it waited for), known only now."""

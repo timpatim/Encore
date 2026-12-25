@@ -20,7 +20,10 @@ plugin.
 | `parity_test.py` (0.64) | also 8 timing variants: visible lengths, new scenes without lead-in, continuations with their context, the same verdict (17k + 5 / 17k) and the same timing in Python and in the page |
 | `sigmas_test.py` | 0.54: the noise levels Encore computes (« simple » with the video sigma shift: 100 99 97 95 92 88 80 63 0 at 12 / 8 steps), the end softened (formula, only the tail moves, order kept), when it applies, ManualSigmas in the workflow |
 | `retouch_test.js` | 0.53, frames to retouch: file names, frames cut for the clips chosen, where retouched pictures go and what is refused (name, clip, locked, continues, time, twice, 9 pictures), anchors replaced |
-| `latents_test.py` | 0.50: a take's latent written in MultiRef's `.safetensors` format; an old `.pt` of the plugin rewritten without torch (and refused when it holds anything else); 0.56: a latent cut back to its planned frames (Geiru drop), F32 and F16 |
+| `latents_test.py` | 0.50: a take's latent written in MultiRef's `.safetensors` format; an old `.pt` of the plugin rewritten without torch (and refused when it holds anything else); 0.56: a latent cut back to its planned frames (Geiru drop), F32 and F16; 0.73.2: `split_to_comfy_latents` stock `.latent` export |
+| `maintainability_test.py` | server routing/security, atomic writes, `_compose_launch_plan` cut-predecessor cases (0.73.1), branch-level model/LoRA/sampling & legacy migration (0.74.0), context-aware ETA estimation by MP/sampler/steps & node 75 tracking (0.74.1) |
+| `merge_test.py` | 0.67: plan merge analysis, `continue` cascade blocking, musical duration segment matching, split-clip replacement, subject conflict renaming, and `extract_clip` |
+| `edit_intervals_test.py` | 0.69: multi-interval video editing (`edit_start`, `edit: false`), Python/JS parity, scene auto-detection, and in-place `insert_branch_clips` / `remove_branch_clips` take shifting |
 
 ## End-to-end tests (`e2e/`) — Linux or WSL
 
@@ -88,6 +91,11 @@ for a human reader (`e2e/out/<test>.log`).
 | `z7_visible_test` | 0.64: a v7 plan imported is converted (continuations less 39, new scene unchanged, no crossfade); shot times moved by the context for a continuation only, no lead-in sentence; a continuation of 17k + 5 refused; generated lengths 209/209/209/175/175 with contexts 0/39/39/39/0, the new scene starting right after clip 4; the plan of a take in visible lengths; the video lasts the sum of the lengths; a project made before 0.64 listed as too old and refused |
 | `z6_chain_test` | 0.63.5: line 1-6 (5 a new scene), 🗑 on 4 then on 6, selection empty: 6 launched again on the master line (no « chain broken »), its plan starts at 5, the assembly from 6 gives 5-6; 4 restored from the trash: the chain 1-6 is whole again |
 | `z5_labels_test` | 0.63.3: two branches with different master plans: the header shows the first's labels, the second its own row (names, cut at clip 3); cut lines per branch on its height only; scrolled under the header, the header shows the second's labels and its own row is hidden; back up, the first's again; ≡ on a label of the second branch: its clip |
+| `z8_merge_import_test` | 0.67: interactive « Merge with plan… » modal (keep/replace takes, thumbnails, double-click zoom, `continue` cascade lock, musical duration validation, subject renaming) and « Import from plan… » in the Launch Panel |
+| `z9_shots_dialogues_test` | 0.68: shot & dialogue assistant, interactive draggable shot-boundary timeline, automatic H3 prompt composition, and plan export |
+| `z10_multi_interval_test` | 0.69: multi-interval video editing on the zoomable filmstrip, interval split/merge, Auto scene mode, and in-place clip insertion/removal around generated takes |
+| `z11_layout_test` | 0.72.1 / 0.73.3: per-column contour layout (`layoutForest`) keeping adjacent alternative takes aligned on the same row without staircase drift |
+| `z12_draft_upscale_test` | 0.73: draft-to-target resolution branch upscale (pending amber draft cards, locked target resolution & upscale settings, pass-2-only ComfyUI workflow via `LoadLatent`, `▶▶` chaining, and subsequent normal high-res clips) |
 | `n1_subjects_test` | 0.53.8: only the subjects a generation used are frozen (a subject no clip uses stays editable), a generation cancelled frees them |
 | `h1_ui_test` | 0.52.2: the note of a subject in a clip keeps the focus and the caret while typing; thumbnails of pictures whole (contain) and shown large when hovered, above the windows |
 | (0.50) | the rest: the whole suite runs on the new workflow (native nodes, MultiRef, VHS); `b1_api_test`, `v30_test` and `v37_test` check its nodes (pictures, start video, edited video) |

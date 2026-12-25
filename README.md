@@ -34,21 +34,31 @@ and is the application around it. ComfyUI does all the inference: Encore compose
 the files and sends ComfyUI workflows made of its own nodes and those of two node packs (see
 [Requirements](#requirements)). What it offers:
 
-- **Plan editor**: clips on a timeline over the song; subjects (a character, a place, an object…) with
-  their pictures and voice, named `@name` in plain fields; Encore writes the prompt in MiniMax's own form
-  (numbers, definitions, retention, task) and shows it, editable; checks of the plan and of each clip.
+- **Plan editor**: clips on a timeline over the song (with interactive shot & dialogue assistant,
+  draggable shot-boundary timeline, and plan export); subjects (`person`, `place`, `scene` inspiration,
+  `object`…) with their pictures and voice, named `@name` in plain fields (dialogue lines can also be
+  speakerless); Encore writes the prompt in MiniMax's own form (numbers, definitions, retention, task)
+  and shows it, editable; checks of the plan and of each clip.
 - **Takes as a tree**: every generation is a take; a continuation is built on the exact take it
   follows. Try several takes, keep the best chain (a *twig*), go back to an earlier one. Each twig has
   its own plan: the clips already generated are frozen, the next ones can be rewritten.
-- **Branches**: the same plan with other pictures, another size, other LoRA or upscale settings,
-  side by side, without mixing their takes.
+- **Branches**: independent test benches for the same project — each branch owns its own picture size,
+  diffusion model, full LoRA stack, sampling settings (sampler, scheduler, steps, SigmaShift, attention),
+  upscale settings, and master plan (with interactive **Merge with plan…** and **Draft-to-target resolution
+  upscale**).
+- **Video editing**: single or **multi-interval** editing on an interactive zoomable filmstrip (create,
+  resize, move, split, merge intervals, plus **Auto** scene-detection mode) and curtain comparison
+  (desktop and mobile).
 - **Generation queue**: runs one job at a time in ComfyUI, survives a restart of ComfyUI or of
-  Encore, can be reordered, paused and resumed; **▶▶ complete** fills a whole branch.
-- **Latent upscale** (optional): generate small, then upscale in a second pass.
+  Encore, can be reordered, paused and resumed, context-aware ETAs (by resolution MP, sampler and steps);
+  **▶▶ complete** fills a whole branch.
+- **Latent upscale** (optional): two-pass upscale per branch, or **draft-to-target branch upscale**
+  (generate a draft branch at low resolution, then upscale selected clips into a higher-res branch running
+  pass 2 only).
 - **Assembly**: one click puts the chosen takes end to end on the song into a video.
-- **Plan windows** that say exactly how a take was made, an installation
-  screen that installs the node packs and downloads the models, English and French, dark and
-  light themes.
+- **Plan windows** that say exactly how a take was made, optional **H3-FaceRefine / FaceRefine-Plus**
+  distant-face refinement and **RelayVSR** ×2/×4 upscaling, an installation screen that installs the node
+  packs and downloads the models, English and French, dark and light themes.
 
 ComfyUI is only the engine: Encore talks to it at its address and never changes its workflows.
 
@@ -487,20 +497,21 @@ hand.
 
 ## Branches
 
-A project says what the video is (mode, video, song, context: **Project settings**). **Branches** try
-variations of it: picture size, segment of the video, LoRA, upscale, and its master plan (subjects with
-their pictures and voices, prompts). They are set in the **settings…** window of the branch (one button in its
-header). The size: presets by format (16:9, 9:16, 4:3, 3:4, 3:2, 2:3) and
-megapixels (0.2 to 2; 0.5 MP by default, that is 960 × 544 in 16:9; same sizes as ComfyUI,
-1 MP = 1024 × 1024 pixels), or a free size in multiples of 32. A 0.2 MP branch lets you test a
-prompt quickly before a 1 MP branch (the same seed does not give the same video at another size).
-The same screen sets the **reference size** (`max` by default, or `match`), passed to the H3
-reference encoder: it is no longer a field of the plan (`ref_image_size` is removed from the plan
-on import or save). Several branches let you try other pictures, voices or sizes side by side: give
-the subjects of each branch's master plan other pictures. **Once a branch has a take, its size and the
-segment of its video are frozen**: greyed in the windows, with a tooltip saying why. To try other values,
-duplicate the branch. LoRA, upscale and reference size can always change. The takes keep the subjects
-and files they were made with.
+A project says what the video is (mode, video, song, context, preview settings, and shared CLIP / VAE models:
+**Project settings**). **Branches** try variations of it: picture size, reference size, segment of the video,
+**diffusion model (`unet_name` + precision), full LoRA stack, sampling settings** (`attention`, `sampler`,
+`scheduler`, `steps`, `SigmaShift`), upscale, and its master plan (subjects with their pictures and voices,
+prompts). They are set in the **settings…** window of the branch (one button in its header). The size: presets
+by format (16:9, 9:16, 4:3, 3:4, 3:2, 2:3) and megapixels (0.2 to 2; 0.5 MP by default, that is 960 × 544 in
+16:9; same sizes as ComfyUI, 1 MP = 1024 × 1024 pixels), or a free size in multiples of 32. A 0.2 MP or 0.6 MP
+branch lets you test prompts quickly before a native 0.98 MP branch (the same seed does not give the same video
+at another size). The same screen sets the **reference size** (`max` by default, or `match`), passed to the H3
+reference encoder: it is no longer a field of the plan (`ref_image_size` is removed from the plan on import or
+save). Several branches let you compare different diffusion models, LoRAs, samplers, pictures, voices or sizes
+side by side. **Once a branch has a take, its size and the segment of its video are frozen**: greyed in the
+windows, with a tooltip saying why. To try other sizes, duplicate the branch. Diffusion model, LoRAs, sampling,
+upscale and reference size can always change without invalidating any take. The takes keep the subjects and files
+they were made with.
 
 - A new project has « Branch 1 », with an empty master plan. **+ new branch** (in the bar above the
   graph, always in view) opens a window; once the branch is made, the view scrolls to it:
@@ -525,6 +536,18 @@ and files they were made with.
   its subjects; the copies keep the subjects and files they were made with (the master plan's subjects stay
   editable until the branch's own first take); ↻ new take… and + next clip… work on them like on any take.
   Making a branch starts no generation.
+- **duplicate → upscale to a new resolution** (0.73): creates a new branch at a higher target resolution
+  (e.g. `0.6 MP → 0.98 MP`), carrying the chosen draft clips as pending amber cards (`⇧ to regenerate`) backed
+  by their saved `.safetensors` latents. Regenerating each clip (individually or via `▶▶`) skips pass 1,
+  latent-upscales the draft (`LBH 3D` / `LBH 2D` / `ComfyUI`), splices high-res continuation frames, optionally
+  locks the draft's clean audio in free mode, and runs only the pass-2 diffusion steps (`ManualSigmas`). Target
+  resolution and upscale settings are locked for the branch; any new clips added afterwards generate normally at
+  the target resolution.
+- **Merge with plan…** (branch header, 0.67): imports an updated `.plan.json` into a new branch while
+  interactively choosing which existing takes to keep (with video thumbnails, double-click zoom, automatic
+  `continue` cascade blocking, musical duration checks, split-clip replacement, and conflict-free subject
+  renaming). **Import from plan…** in the Launch Panel also lets you import a single clip's definition by name
+  into a **New take**.
 - Each branch is a horizontal band (a tree), with on the left its color, its name (a field: type the
   new name, Enter or a click elsewhere saves it, Esc gives the old one back), its size and its song.
 - **delete** (branch header, not while the branch is generating): moves its takes, its plans and its
@@ -789,14 +812,15 @@ from the refined version**; a ×2 made before goes to the trash. Opening the win
 is one pass more on the refined version, removing or changing one makes them all again from the take. A duplicated
 branch copies the refined versions with the takes.
 
-Needs the **ComfyUI-H3-FaceRefine** pack (Installation screen, optional; it installs ultralytics and insightface)
-and its face detector `face_yolov8m.pt` (Installation screen, models, in `models/ultralytics/bbox`); the regeneration
-uses MultiRef's V2V node. Without them the window says what is missing. About a minute for an 8 s take per face.
+Needs the **ComfyUI-H3-FaceRefine** pack (or **ComfyUI-H3-FaceRefine-Plus** for enhanced tone-matching and
+blending, 0.71 — Installation screen, optional; it installs ultralytics and insightface) and its face detector
+`face_yolov8m.pt` (Installation screen, models, in `models/ultralytics/bbox`); the regeneration uses MultiRef's
+V2V node. Without them the window says what is missing. About a minute for an 8 s take per face.
 
 ## Soften the end of denoising (optional, per branch, 0.54)
 
 In the **settings…** window of the branch (Generation): Encore computes the noise levels itself (« simple »
-scheduler, the project's video SigmaShift) and lifts the last ones before zero (« levels lifted », 3, and
+scheduler, the branch's video SigmaShift) and lifts the last ones before zero (« levels lifted », 3, and
 « strength », 0.5), so each chained clip does not come out crisper than the one it continues (faces aging, detail
 building up). Sent with ComfyUI's ManualSigmas, nothing to install. No effect with the latent upscale or another
 scheduler (the window says so). Each take records it (its plan window, the video information). Formula of « H3
@@ -840,24 +864,25 @@ default.
   Separate/Concat AV Latent, Latent Cut, Replace Video Latent Frames nodes).
 - Changing these settings changes no take; takes made with it carry the ⇧ mark (details on
   hover). A single take can use other settings, or none (see below).
-- Time left is estimated separately for generations with upscale.
+- Time left is estimated per resolution (MP), sampler, and step count (`timings.json`, 0.74.1), with live
+  recalculation from step 1 on both normal clips and `draft_upscale` pass-2 runs.
 
-## LoRA and upscale per branch and per take
+## Models, LoRA, sampling, and upscale per branch and per take (0.74)
 
-The LoRA stack of the Project settings always applies. « Extra » LoRA can be added:
+Diffusion model (`unet_name`, `weight_dtype`), full LoRA stack, and sampling settings (`attention`, `sampler`,
+`scheduler`, `steps`, `SigmaShift`) live on each **branch** (copied from Default settings for Branch 1, then
+inherited whenever a branch is duplicated):
 
-- **Branch**: in its **settings…** window (⇧ and L on the button when they are on). Added to every take
-  of the branch; « modify… » opens the upscale settings of its takes.
-- **Take**: in the launch panel (↻ new take…, + next clip…): the LoRA list and the upscale for this
-  take only. The upscale line is folded and says « like branch « X » » or « changed for this take »;
-  **modify…** unfolds the full form (on/off, model, start size, passes…), started from the branch's
-  settings; **reset to the branch's settings** goes back to them. From ↻, the panel is pre-filled
-  with that take's LoRA and upscale; for the next clip, with those of the branch.
+- **Branch**: in its **settings…** window (⇧ and L on the button when upscale or LoRAs are active). Each LoRA
+  has its strength and an enabled checkbox; « modify… » opens the 2-pass upscale settings of its takes.
+- **Take**: in the launch panel (↻ new take…, + next clip…): the **full LoRA stack** and the upscale for this
+  take only (pre-filled with the forked take's stack or the branch's stack, so you can toggle, tweak, add or
+  remove any LoRA for one take). The upscale line is folded and says « like branch « X » » or « changed for this
+  take »; **modify…** unfolds the full form; **reset to the branch's settings** goes back to them.
 
-A continuation does not inherit the LoRA of the previous clip. These LoRA
-also apply to pass 2 of the upscale. Each thumbnail carries its badges (L, L×2: extra LoRA, ⇧:
-upscale; details on hover), like the queue and the video info. Encore adds the LoRA loaders to the
-workflow it sends.
+A continuation does not inherit per-take LoRA overrides from the previous clip. Each thumbnail carries its badges
+(L, L×2: active LoRAs, ⇧: upscale; details on hover), like the queue and the video info. Encore adds the LoRA
+loaders to the workflow it sends.
 
 The plan window **≡** (on a take, a generation in progress, a placeholder or a column header) ends
 with a **Generation** block: models, LoRA, upscale settings (and where they come from), seed, size,

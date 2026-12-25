@@ -43,9 +43,8 @@ try:
     call(S, P + "/import-plan?filename=rue.json", raw=open(fixture("rue_test_v1.plan.json"), "rb").read(), method="POST")
     for f in (fixture("fillette.png"), fixture("rue.png")):
         call(S, f"{P}/resources?kind=images&filename={os.path.basename(f)}", raw=open(f, "rb").read(), method="POST")
-    settings = call(S, P)["settings"]
-    want = [v for v in sigmas.tail(sigmas.simple_sigmas(float(settings["shift_video"]), int(settings["steps"])), 3, 0.5)]
     br = call(S, P)["branches"][0]
+    want = [v for v in sigmas.tail(sigmas.simple_sigmas(float(br["shift_video"]), int(br["steps"])), 3, 0.5)]
     check("a branch starts with the setting off (3 levels, strength 0.5)", br.get("sigma_tail") == {"enabled": False, "steps": 3, "strength": 0.5}, br.get("sigma_tail"))
     r0, wf = make({"line": True})
     check("off: BasicScheduler, as before", wf["24"]["class_type"] == "BasicScheduler", wf["24"])
@@ -62,7 +61,7 @@ try:
     check("…its plan window gets it", ((tp.get("generation") or {}).get("models") or {}).get("sigma_tail", {}).get("steps") == 3, tp.get("generation"))
     call(S, P + "/branches/b1", {"sigma_tail": {"steps": 2, "strength": 1.0}}, "PUT")
     r2, wf = make({})
-    want2 = [v for v in sigmas.tail(sigmas.simple_sigmas(float(settings["shift_video"]), int(settings["steps"])), 2, 1.0)]
+    want2 = [v for v in sigmas.tail(sigmas.simple_sigmas(float(br["shift_video"]), int(br["steps"])), 2, 1.0)]
     check("2 levels, strength 1: those levels", same(levels(wf), want2), (levels(wf), want2))
     # no effect with the latent upscale, or another scheduler
     call(S, P + "/branches/b1", {"upscale": {"enabled": True, "model": "minimax_h3_latent_upscaler_3d_fp16.safetensors"}}, "PUT")
@@ -71,10 +70,10 @@ try:
     take3 = [t for c in call(S, P + "/takes")["clips"] for t in c["takes"] if t["id"] == r3.get("take_id")]
     check("…and the take does not claim it", take3 and not ((take3[0].get("record") or take3[0]).get("studio", {}).get("models") or {}).get("sigma_tail"), take3[:1])
     call(S, P + "/branches/b1", {"upscale": {"enabled": False}}, "PUT")
-    call(S, P + "/settings", dict(settings, scheduler="karras"), "PUT")
+    call(S, P + "/branches/b1", {"scheduler": "karras"}, "PUT")
     r4, wf = make({})
     check("with the « karras » scheduler: BasicScheduler, karras", wf["24"]["class_type"] == "BasicScheduler" and wf["24"]["inputs"]["scheduler"] == "karras", wf["24"])
-    call(S, P + "/settings", dict(settings, scheduler="simple"), "PUT")
+    call(S, P + "/branches/b1", {"scheduler": "simple"}, "PUT")
     # the assembled video's information
     a = call(S, P + "/assemble", {"clip": 1, "take": r1["take_id"], "branch": "b1"})
     run()

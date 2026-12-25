@@ -4,6 +4,117 @@ Versions d'Encore (appelé H3 Studio jusqu'à la 0.16). Chaque version est livr�
 `Encore_vX.Y.zip`. Depuis la 0.50, Encore n'a plus besoin du plugin ComfyUI ComfyUI-H3-ClipPlan (jusqu'à la
 0.49 : 4.0 ou plus récent).
 
+## 0.74.1
+
+- **Estimation d'ETA par contexte (résolution en MP, sampler, nombre de steps et suivi `draft_upscale`).**
+  - `timings.json` enregistre désormais la résolution (`mp`), les `steps`, le `sampler`, l'`attention` et le drapeau `draft_upscale` de chaque génération (historique porté à 120 entrées pour les clips et 60 pour les autres tâches, rétro-compatible avec les fichiers existants).
+  - L'estimation filtre les mesures comparables (même sampler/attention et MP à ±15 %) afin que passer de `0,6 MP` à `0,98 MP` ou changer de sampler ne soit plus faussé par les générations précédentes ; sur une résolution inédite, une loi de puissance bornée (`[0, 1.2]`) extrapole la hausse non linéaire du coût par pixel.
+  - Suivi corrigé pour `draft_upscale` : `steps` et `sampler` reflètent la passe 2, le websocket suit le nœud `75` en plus du `25` (recalage en direct dès le step 1) et partage les mesures par step avec les clips normaux de même résolution.
+
+## 0.74.0
+
+- **Modèle de diffusion, pile complète de LoRAs et sampling déplacés au niveau de chaque branche.**
+  - Chaque branche possède désormais son propre `unet_name`, `weight_dtype`, sa pile complète de `loras` (avec cases actif/inactif) et ses réglages de sampling (`attention`, `sampler_name`, `scheduler`, `steps`, `shift_video`, `shift_audio`) : chaque branche devient un banc de test indépendant pour comparer modèles, LoRAs et samplers.
+  - Les Réglages du projet conservent l'essence (mode, vidéo, chanson, contexte), les aperçus (`crf`, aperçu en direct) et les modèles partagés (`clip_name`, `clip_type`, `video_vae`, `audio_vae`) ; les Réglages par défaut gardent l'ensemble pour initialiser la 1re branche des nouveaux projets.
+  - Le panneau de lancement (`Nouvelle prise` / `Clip suivant`) affiche désormais la pile complète de LoRAs (pré-remplie depuis la branche ou la prise forkée) pour activer, désactiver ou ajuster librement chaque LoRA sur une prise.
+  - Migration transparente des projets existants : les branches pré-0.74 héritent automatiquement du modèle, du sampling et de la fusion `LoRAs projet + LoRAs de branche`, sans invalider aucune prise existante.
+
+## 0.73.3
+
+- **Graphe des prises : les nouvelles prises de clips adjacents restent sur la même ligne.**
+  - Les grandes cases pointillées `+ clip suivant` ne sont plus créées sur les prises alternatives entre des clips déjà
+    existants du plan (elles sont conservées sur la ligne du plan maître et après le dernier clip du plan ; le bouton
+    `+ clip suivant` au survol de chaque carte reste disponible). Deux nouvelles prises consécutives (ex. clips 17 et 18)
+    s'alignent désormais sur la même ligne.
+
+## 0.73.2
+
+- **Correction du crash ComfyUI lors de l'upscale depuis brouillon (`'list' object has no attribute 'unbind'`).**
+  - `MiniMaxH3MotionContextLoadLatent` renvoie volontairement une simple liste `[video, audio]` plutôt qu'un
+    `NestedTensor`, ce que `LTXVSeparateAVLatent` ne sait pas séparer.
+  - Encore découpe désormais le `.safetensors` brouillon en fichiers `.latent` ComfyUI standards (`latent_tensor` +
+    `latent_format_version_0`) via `latents.split_to_comfy_latents` et les charge directement avec le nœud natif
+    `LoadLatent` de ComfyUI.
+
+## 0.73.1
+
+- **Correction de l'erreur « Nouvelle prise » (`le plan choisi ne passe pas par cette prise du clip N`).**
+  - `_compose_launch_plan` dans `encore/engine.py` transmet désormais la prise `after` explicite du clip `index - 1`
+    dans `prefer` lors de l'appel à `plans.plan_of(...)` (et n'échoue plus quand `after` est absent sur une nouvelle
+    scène autonome), ce qui évite un faux blocage lors d'une *Nouvelle prise* sur un clip en changement de scène (`✂`)
+    dont le prédécesseur diffère de la sélection enregistrée dans `selection.json` (ou se trouve sur une autre branche).
+  - `plans.predecessor_of` se replie désormais sur `record.parent` (comme `takes.predecessor`), et les jobs en file
+    exposent aussi `draft_upscale`.
+
+## 0.73.0
+
+- **Nouvelle branche à résolution supérieure depuis brouillons (latent upscale + passe 2 uniquement).**
+  - Dans **Dupliquer la branche**, ajout de l'option **« upscaler vers une nouvelle résolution »** (`how="upscale"`) :
+    crée une nouvelle branche à une résolution plus grande (ex. `0,6 MP → 0,9 MP`) en reprenant les clips choisis sous
+    forme de brouillons à régénérer adossés à leurs latents `.safetensors` existants (`store/draft_upscale/<branche>/`).
+  - Les clips en attente de régénération s'affichent sur la ligne *master* avec l'aperçu vidéo non upscalé, une bordure
+    pointillée ambre, le badge `⇧ à régénérer` et la pastille `source → cible` (ainsi qu'un compteur dans l'en-tête de
+    branche).
+  - La régénération (clip par clip ou enchaînée via `▶▶`) saute totalement la passe 1, upscale le latent brouillon avec
+    l'upscaler choisi (`LBH 3D` / `LBH 2D` / `ComfyUI`), ré-injecte le contexte déjà raffiné en haute résolution pour les
+    clips en continuation, verrouille l'audio du brouillon par défaut en mode libre (optionnel), et n'exécute que les
+    derniers steps de diffusion (`ManualSigmas`).
+  - La résolution cible et les paramètres d'upscale sont verrouillés pour la branche ; une fois régénérée, la prise haute
+    résolution remplace la carte brouillon en conservant le lien vers le latent d'origine pour pouvoir relancer une
+    **Nouvelle prise** (autre graine) sur la passe 2. Les nouveaux clips ajoutés ensuite se génèrent normalement à la
+    résolution de la nouvelle branche.
+
+## 0.72.1
+
+- **Graphe des prises : placement compact par contour de colonnes (corrige le décalage vertical en escalier).**
+  - Remplacement du calcul par boîte englobante globale (`sizeOf`/`place`) dans `ui/plan_takes_ui.js` par un placement
+    par contour de colonnes (`layoutForest`). Les nouvelles prises situées dans des colonnes disjointes s'alignent
+    désormais sur la même ligne juste sous le *master plan* au lieu de descendre en escalier de droite à gauche, tout
+    en garantissant une ligne principale droite, aucun chevauchement de cartes et aucun croisement de liens.
+
+## 0.72.0
+
+- **Nouveau type de sujet `scene` (scène d'inspiration, sans ancrage de frame).**
+  - Ajout du type `scene` (`🎬 scène (inspiration)`), défini auprès de H3 comme une référence de scène (décor,
+    personnages, lumière et ambiance) avec la fidélité **`partially_preserved`** par défaut (conserve la pièce,
+    l'apparence des personnages, l'éclairage et l'atmosphère tout en laissant cadrage, caméra, déplacements et poses
+    évoluer librement). S'utilise via `@nom` comme les autres sujets.
+- **Lignes de dialogue sans sujet rattaché.**
+  - Les répliques en mode libre peuvent désormais choisir **« — Sans sujet »** (`speaker` vide, pratique pour une voix
+    off, un narrateur ou un figurant sans fiche sujet), avec ton/manière optionnel. La validation, la numérotation
+    des voix H3 (`mark_speakers` / `speakersOf`) et le ré-import structuré des shots préservent ces répliques sans
+    jamais les raccrocher à tort à un `@sujet` voisin.
+
+## 0.71.0
+
+- **Intégration de ComfyUI-H3-FaceRefine-Plus (Flow Lock anti-tremblement, Stitch Plus et Tone Match).**
+  - Ajout de `ComfyUI-H3-FaceRefine-Plus` (`AnniCodex/ComfyUI-H3-FaceRefine-Plus`) dans les packs facultatifs
+    installables en 1 clic depuis l'écran *Installation* (`node_packs.json`).
+  - Lorsqu'il est installé et activé (activé par défaut), l'affinage des visages (`faces.py`) remplace automatiquement
+    `H3FaceStitch` par **`H3FaceStitchPlus`** (`tone_mode="freq_sep"`, recollage antialiasé à séparation de fréquences)
+    suivi de **`H3FaceFlowLock`** (recalage par flot optique pour supprimer le tremblement du visage), puis termine par
+    **`H3FaceToneMatch`** (`lip_fix=True`, alimenté par `VHS_LoadVideoFFmpeg` quand il est disponible pour conserver
+    les vraies couleurs BT.709). Repli transparent sur `H3FaceStitch` standard s'il n'est pas installé ou désactivé.
+  - Ajout des options **FaceRefine Plus** et **Tone Match** dans la section *Visages affinés* de l'accueil, et
+    indicateur de statut dans la fenêtre *Affiner les visages*.
+
+## 0.70.0
+
+- **Visualisation rideau avant / après sur l'application mobile (vidéos éditées uniquement).**
+  - Ajout de `GET /api/compare/<job_id>` sur le serveur mobile (`mobile.py`) et autorisation des fichiers
+    `previews/compare/*.mp4` : les prises issues d'une édition vidéo signalent `can_compare: true` et réutilisent
+    l'extrait source mis en cache, calé exactement sur la tranche multi-intervalles de la prise (`edit_slice` /
+    `edit_start` / `edit_video`).
+  - Dans `mobile.html`, l'ouverture d'un clip édité terminé affiche un bouton **Rideau** (absent des prises non
+    éditées, assemblages, VSR et visages) avec poignée tactile / glisser au doigt, lecture synchronisée (originale
+    muette) et barre lecture/pause + curseur adaptée au mobile.
+
+## 0.69.5
+
+- **Correction des lignes d'options inactives restant visibles dans la modale ✨ Auto….** La règle CSS
+  `.tk-inline { display: flex; }` écrasait l'attribut HTML `hidden` ; ajout de `.tk-inline[hidden] { display: none; }`
+  pour n'afficher que la ligne correspondant au bouton radio actif (sections 1 et 2).
+
 ## 0.69.4
 
 - **Intervalles automatiques par scène : choix par durée finale voulue et clips par défaut autour de 5 s.**

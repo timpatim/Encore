@@ -121,7 +121,7 @@ class _HarvestMixin:
                     job.setdefault("t_start", now)
                     node = str(data.get("node"))
                     job["step"] = _t(STEP_KEYS[node]) if node in STEP_KEYS else (job.get("step") or _t("engine.preparing"))
-                    if node == "25":
+                    if node == "25" or (node == "75" and job.get("draft_upscale")):
                         job.setdefault("t_sample", now)
                     elif node in ("26", "27", "28") and job.get("t_sample"):
                         job.setdefault("t_sample_end", now)
@@ -129,11 +129,12 @@ class _HarvestMixin:
                 job["status"] = "running"
                 job.setdefault("t_start", now)
                 job["progress"] = {"value": data.get("value"), "max": data.get("max")}
-                if str(data.get("node")) == "25" and data.get("value"):
+                pnode = str(data.get("node"))
+                if (pnode == "25" or (pnode == "75" and job.get("draft_upscale"))) and data.get("value"):
                     job.setdefault("t_sample", now)
                     job["t_step"] = [int(data["value"]), int(data.get("max") or 0), now]
-                if str(data.get("node")) in STEP_KEYS:
-                    job["step"] = _t(STEP_KEYS[str(data.get("node"))])
+                if pnode in STEP_KEYS:
+                    job["step"] = _t(STEP_KEYS[pnode])
             elif kind in ("execution_success", "execution_error", "execution_interrupted"):
                 self.wake.set()
 
@@ -326,7 +327,8 @@ class _HarvestMixin:
         curves = old_curves + [{"strength": c["strength"], "weight": c["weight"], "sizes": c.get("sizes")} for c in job.get("curves") or []]
         takes.write_json_atomic(
             faces.sheet_of(path, job["source_take"]),
-            {"faces": job["faces"], "made": time.time(), "size": job.get("size"), "frames": job.get("frames"), "curves": curves},
+            {"faces": job["faces"], "made": time.time(), "size": job.get("size"), "frames": job.get("frames"),
+             "curves": curves, "plus": bool(job.get("faces_plus")), "tonematch": bool(job.get("faces_tonematch"))},
             indent=1,
             ensure_ascii=True,
         )

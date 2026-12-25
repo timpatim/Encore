@@ -31,31 +31,30 @@ try:
     A, B = "/api/projects/alpha", "/api/projects/beta"
     # ---- the server: order of the delayed saves
     st = call(A)["settings"]
-    newer = dict(st, steps=12); older = dict(st, steps=3)
+    newer = dict(st, crf=12); older = dict(st, crf=3)
     call(A + "/settings", newer, "PUT", {"X-Encore-Page": "pg1", "X-Encore-Seq": "5"})
     out = call(A + "/settings", older, "PUT", {"X-Encore-Page": "pg1", "X-Encore-Seq": "4"})
-    check("a save older than one already applied (same page) is ignored, and said", out.get("stale") is True and call(A)["settings"]["steps"] == 12, out)
+    check("a save older than one already applied (same page) is ignored, and said", out.get("stale") is True and call(A)["settings"]["crf"] == 12, out)
     check("…and logged", "save ignored" in open(LOG, encoding="utf-8").read())
-    call(A + "/settings", dict(st, steps=7), "PUT", {"X-Encore-Page": "pg2", "X-Encore-Seq": "1"})
-    check("another page has its own numbers", call(A)["settings"]["steps"] == 7)
-    call(A + "/settings", dict(st, steps=9), "PUT")
-    check("a save without numbers is applied as before", call(A)["settings"]["steps"] == 9)
+    call(A + "/settings", dict(st, crf=15), "PUT", {"X-Encore-Page": "pg2", "X-Encore-Seq": "1"})
+    check("another page has its own numbers", call(A)["settings"]["crf"] == 15)
+    call(A + "/settings", dict(st, crf=18), "PUT")
+    check("a save without numbers is applied as before", call(A)["settings"]["crf"] == 18)
     # ---- changes of the same project at the same moment: none lost (settings and the branch's name, 25 times)
     lost = []
     for i in range(25):
         cur = call(A)["settings"]
-        t1 = threading.Thread(target=call, args=(A + "/settings", dict(cur, steps=20 + i), "PUT"))
+        t1 = threading.Thread(target=call, args=(A + "/settings", dict(cur, crf=10 + i), "PUT"))
         t2 = threading.Thread(target=call, args=(A + "/branches/b1", {"name": f"branche {i}"}, "PUT"))
         t1.start(); t2.start(); t1.join(); t2.join()
         pr = call(A)
-        if pr["settings"]["steps"] != 20 + i or pr["branches"][0]["name"] != f"branche {i}":
-            lost.append((i, pr["settings"]["steps"], pr["branches"][0]["name"]))
+        if pr["settings"]["crf"] != 10 + i or pr["branches"][0]["name"] != f"branche {i}":
+            lost.append((i, pr["settings"]["crf"], pr["branches"][0]["name"]))
     check("two changes of one project at once: both kept, 25 times out of 25", not lost, lost)
     # ---- a change refused is logged
     call(A + "/branches/zz", {"name": "x"}, "PUT")
     check("a change refused is in the log", "refused: PUT /api/projects/alpha/branches/zz" in open(LOG, encoding="utf-8").read())
-    st_b = call(B)["settings"]; st_b["loras"] = [{"name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", "strength": 1.0, "enabled": False}]
-    call(B + "/settings", st_b, "PUT")
+    call(B + "/branches/b1", {"loras": [{"name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", "strength": 1.0, "enabled": False}]}, "PUT")
 
     async def main():
         async with async_playwright() as p:
@@ -63,7 +62,7 @@ try:
             page = await b.new_page(viewport={"width": 1600, "height": 950}); errs = []
             page.on("pageerror", lambda e: errs.append(str(e)))
             await page.goto(S + "/"); await page.evaluate("localStorage.setItem('h3studio.project','beta')"); await page.reload(); await page.wait_for_timeout(1500)
-            # the first save of the settings held up 1.5 s on its way (a busy server): the second must not pass it
+            # 0.74: branch LoRA save held up 1.5 s on its way: the second must not pass it
             held = {"n": 0}
             async def slow(route):
                 if route.request.method == "PUT":
@@ -71,37 +70,42 @@ try:
                     if held["n"] == 1:
                         await asyncio.sleep(1.5)
                 await route.continue_()
-            await page.route("**/api/projects/beta/settings", slow)
-            await page.locator("button", has_text="Project settings").first.click(); await page.wait_for_timeout(1200)
-            box = page.locator(".studio-loras").first
+            await page.route("**/api/projects/beta/branches/b1", slow)
+            await page.evaluate("H3Branch.settings('b1'); 0"); await page.wait_for_timeout(1200)
+            box = page.locator(".br-settings .studio-loras").first
             await box.locator("button", has_text="Add a LoRA").click(); await page.wait_for_timeout(700)      # 1st save (an empty line)
             await box.locator(".studio-lora select").nth(1).select_option("feu.safetensors"); await page.wait_for_timeout(100)  # 2nd save
             await page.locator(".tk-modal .tk-box-head button").last.click()
             await page.wait_for_timeout(2600)
-            loras = call(B)["settings"]["loras"]
+            loras = call(B)["branches"][0]["loras"]
             check("a LoRA unchecked, a second one added then chosen while the first save is held up: the server has it",
                   [(l["name"], l["enabled"]) for l in loras] == [("minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", False), ("feu.safetensors", True)], loras)
-            await page.unroute("**/api/projects/beta/settings")
-            # the window shows what the server holds, and « Saved ✓ »
-            st2 = call(B)["settings"]; st2["steps"] = 17; call(B + "/settings", st2, "PUT")          # changed from outside the page
+            await page.unroute("**/api/projects/beta/branches/b1")
+            # project settings window reads the server when it opens, shows « Saved ✓ », and survives essence change
+            st2 = call(B)["settings"]; st2["crf"] = 22; call(B + "/settings", st2, "PUT")          # changed from outside the page
             await page.locator("button", has_text="Project settings").first.click(); await page.wait_for_timeout(1200)
-            steps = await page.evaluate("H3Studio.state.settings.steps")
-            check("the settings window reads the server when it opens", steps == 17, steps)
-            await page.locator(".studio-loras .studio-lora input[type=number]").first.fill("0.8")
-            await page.locator(".studio-loras .studio-lora input[type=number]").first.dispatch_event("change"); await page.wait_for_timeout(900)
+            crf = await page.evaluate("H3Studio.state.settings.crf")
+            check("the settings window reads the server when it opens", crf == 22, crf)
+            await page.locator(".tk-modal .tk-row", has_text="Preview quality").locator("input").fill("20")
+            await page.locator(".tk-modal .tk-row", has_text="Preview quality").locator("input").dispatch_event("change"); await page.wait_for_timeout(900)
             check("« Saved ✓ » after a save", "Saved" in await page.locator(".tk-modal .settings-saved").inner_text())
-            # 0.69.3: changing an essence setting inside Project Settings must NOT detach model / LoRA edits from P.settings
             await page.locator(".br-essence select").last.select_option(index=0)
             await page.wait_for_timeout(600)
-            unet_sel = page.locator(".tk-modal .tk-row", has_text="Diffusion model").locator("select")
-            await unet_sel.select_option("other.safetensors")
-            await page.locator(".studio-loras .studio-lora input[type=number]").first.fill("0.65")  # input only (no change event before close!)
+            await page.locator(".tk-modal .tk-row", has_text="Preview quality").locator("input").fill("21")
             await page.locator(".tk-modal .tk-box-head button").last.click(); await page.wait_for_timeout(700)
-            st_after = call(B)["settings"]
-            check("0.69.3: model & LoRA strength saved even after changing essence in the same Project Settings modal",
-                  st_after.get("unet_name") == "other.safetensors"
-                  and abs(float((st_after.get("loras") or [{}])[0].get("strength", 0)) - 0.65) < 1e-6, st_after)
-            # 0.69.3: H3Pick (>= 8 options) on diffusion model and LoRA persists the clicked option
+            check("0.69.3: project settings saved even after changing essence in the same Project Settings modal",
+                  call(B)["settings"].get("crf") == 21, call(B)["settings"])
+            # 0.74: branch settings saves model + LoRA strength on input-only before close, and H3Pick (>=8 items)
+            await page.evaluate("H3Branch.settings('b1'); 0"); await page.wait_for_timeout(900)
+            unet_sel = page.locator(".br-settings .tk-row", has_text="Diffusion model").locator("select")
+            await unet_sel.select_option("other.safetensors")
+            await page.locator(".br-settings .studio-loras .studio-lora input[type=number]").first.fill("0.65")  # input only before close!
+            await page.locator(".tk-modal .tk-box-head button").last.click(); await page.wait_for_timeout(700)
+            br_after = call(B)["branches"][0]
+            check("0.74: branch model & LoRA strength saved on close even with input-only edit",
+                  br_after.get("unet_name") == "other.safetensors"
+                  and abs(float((br_after.get("loras") or [{}])[0].get("strength", 0)) - 0.65) < 1e-6, br_after)
+            # H3Pick (>= 8 options) on branch diffusion model and LoRA persists the clicked option
             await page.evaluate("""() => {
                 const info = H3Studio.state.info;
                 if (info && info.UNETLoader) info.UNETLoader.input.required.unet_name = [[
@@ -110,20 +114,18 @@ try:
                     "m7.safetensors", "m8.safetensors", "pick_model_9.safetensors"
                 ]];
             }""")
-            await page.locator("button", has_text="Project settings").first.click(); await page.wait_for_timeout(800)
-            # Click diffusion model select -> H3Pick popup -> pick_model_9.safetensors
-            await page.locator(".tk-modal .tk-row", has_text="Diffusion model").locator("select").click()
+            await page.evaluate("H3Branch.settings('b1'); 0"); await page.wait_for_timeout(800)
+            await page.locator(".br-settings .tk-row", has_text="Diffusion model").locator("select").click()
             await page.wait_for_selector(".h3-pick-pop .h3-pick-item", timeout=5000)
             await page.locator(".h3-pick-pop .h3-pick-item", has_text="pick_model_9.safetensors").click()
-            # Click first LoRA select (already >= 8 options in mock!) -> H3Pick popup -> perso/style_12.safetensors
-            await page.locator(".studio-loras .studio-lora select").first.click()
+            await page.locator(".br-settings .studio-loras .studio-lora select").first.click()
             await page.wait_for_selector(".h3-pick-pop .h3-pick-item", timeout=5000)
             await page.locator(".h3-pick-pop .h3-pick-item", has_text="perso/style_12.safetensors").click()
             await page.locator(".tk-modal .tk-box-head button").last.click(); await page.wait_for_timeout(600)
-            st_pick = call(B)["settings"]
-            check("0.69.3: H3Pick selection on >=8-item model and LoRA dropdowns is persisted immediately",
-                  st_pick.get("unet_name") == "pick_model_9.safetensors"
-                  and (st_pick.get("loras") or [{}])[0].get("name") == "perso/style_12.safetensors", st_pick)
+            br_pick = call(B)["branches"][0]
+            check("0.74: H3Pick selection on >=8-item branch model and LoRA dropdowns is persisted immediately",
+                  br_pick.get("unet_name") == "pick_model_9.safetensors"
+                  and (br_pick.get("loras") or [{}])[0].get("name") == "perso/style_12.safetensors", br_pick)
             # an answer of beta coming back once alpha is open changes nothing in alpha
             async def late(route):
                 await asyncio.sleep(1.5); await route.continue_()

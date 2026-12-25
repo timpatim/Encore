@@ -522,10 +522,13 @@
             return null;
         }
     }
-    // the generation settings a take was made with (LoRA and upscale), to make another one alike
+    // the generation settings a take was made with (full LoRA stack and upscale), to make another one alike
     function takeSettings(record) {
         const st = (record && record.studio) || {};
-        return { loras: st.extra_loras || [], upscaleSettings: st.upscale ? { ...(st.upscale.settings || {}), enabled: true } : { enabled: false } };
+        const loras = Array.isArray(st.loras)
+            ? st.loras
+            : (((st.models && st.models.loras) || []).map((l) => ({ ...l, enabled: true })));
+        return { loras, upscaleSettings: st.upscale ? { ...(st.upscale.settings || {}), enabled: true } : { enabled: false } };
     }
     // the launch panel (plan_launch.js): « new take » of a take (fork), or the clip after a take (or clip 1)
     function openLaunch(opts) {
@@ -774,8 +777,8 @@
                 + (m.attention ? ` · ${m.attention}` : "")
                 + (m.sigma_tail ? _t("takes.gen_sigma_tail", { steps: m.sigma_tail.steps, strength: m.sigma_tail.strength }) : "")),
             gen.tail ? planRow(_t("takes.gen_geiru"), _t("takes.gen_geiru_value", { frames: gen.tail })) : null,
-            planRow(_t("takes.gen_project_lora"), fmt(m.loras)),
-            planRow(_t("takes.gen_extra_lora"), fmt(gen.extra_loras)),
+            planRow(_t("takes.gen_lora"), fmt(m.loras)),
+            gen.extra_loras && gen.extra_loras.length ? planRow(_t("takes.gen_extra_lora"), fmt(gen.extra_loras)) : null,
             planRow(_t("takes.gen_upscale"), up ? up.summary + (up.source ? ` (${_t("takes.upscale_from_" + up.source)})` : "") : _t("takes.no")),
             gen.song ? planRow(_t("takes.gen_song"), String(gen.song).split("/").pop()) : null);
     }
@@ -1137,18 +1140,24 @@
         }
         const free = H3.mode(p) === "free";
         const active = T.resolved?.branch === br.id;
+        const duTakes = (br.draft_upscale && br.draft_upscale.takes) || null;
+        const duPending = duTakes ? Object.keys(duTakes).filter((k) => !lineTakeOf(br.id, Number(k))).length : 0;
         return h("div", { class: `tk-band-head tk-stick-x${active ? " active" : ""}`, "data-branch": br.id, "data-y": band.y, "data-h": band.h, style: `left:${LEFT}px;top:${band.y}px;width:${HEADW}px;min-height:${Math.min(band.h, CARD_H)}px;border-color:${br.color}` },
             h("div", { class: "tk-band-title" }, foldToggle(br, false), h("i", { style: `background:${br.color}` }),
                 nameField(br),
                 active ? h("span", { class: "hint" }, _t("takes.selection")) : null),
             h("div", { class: "hint" }, _t("takes.mp_ref", { width: br.width, height: br.height, v2: ((br.width * br.height) / (1024 * 1024)).toFixed(2).replace(/0$/, "").replace(".", H3I18n.decimal()), v3: br.ref_image_size || "max" })),
+            duPending ? h("div", { class: "tk-draft-pill", title: (br.draft_upscale && br.draft_upscale.summary) || "" }, _t("takes.draft_upscale_pending_badge", { count: duPending })) : null,
             !free ? h("div", { class: "hint" }, "♪ " + (br.song ? br.song.split("/").pop() : _t("takes.no_song"))) : null,
             h("div", { class: "tk-inline", style: "margin-top:6px" },
-                h("button", { class: "small tk-brsettings", onclick: () => window.H3Branch.settings(br.id),
-                    title: [br.upscale && br.upscale.enabled ? "⇧ " + _t("takes.latent_upscale_first_pass_at_a") : "",
-                        (br.loras || []).length ? _t("takes.lora_added_to_the_takes_of") + T.studio.fmtLoras(br.loras) : ""].filter(Boolean).join("\n") || null },
-                    _t("takes.branch_settings"), br.upscale && br.upscale.enabled ? h("span", { class: "tk-up-on" }, " ⇧") : null,
-                    (br.loras || []).length ? h("span", { class: "tk-lora-on" }, ` L${br.loras.length > 1 ? "×" + br.loras.length : ""}`) : null),
+                (() => {
+                    const activeLoras = (br.loras || []).filter((l) => l && l.name && l.enabled !== false);
+                    return h("button", { class: "small tk-brsettings", onclick: () => window.H3Branch.settings(br.id),
+                        title: [br.upscale && br.upscale.enabled ? "⇧ " + _t("takes.latent_upscale_first_pass_at_a") : "",
+                            activeLoras.length ? _t("takes.lora_of_branch") + T.studio.fmtLoras(activeLoras) : ""].filter(Boolean).join("\n") || null },
+                        _t("takes.branch_settings"), br.upscale && br.upscale.enabled ? h("span", { class: "tk-up-on" }, " ⇧") : null,
+                        activeLoras.length ? h("span", { class: "tk-lora-on" }, ` L${activeLoras.length > 1 ? "×" + activeLoras.length : ""}`) : null);
+                })(),
                 h("button", { class: "small tk-master", title: _t("takes.master_plan_title"), onclick: () => T.studio.openPlanScreen({ branch: br.id, leaf: null }) }, _t("takes.master_plan_button")),
                 fillButton(br),
                 h("button", { class: "small tk-dup", title: _t("takes.duplicate_branch_title"), onclick: () => window.H3Branch.create({ how: "copy", source: br.id, duplicate: true }) }, _t("takes.duplicate_branch")),
@@ -1254,7 +1263,7 @@
         try { data = await T.studio.fillBranch(br.id, true, true, leaf); } catch (e) { alert(e.message); return; }
         if (!data.items.length) { alert(_t("takes.nothing_to_generate_each_clip_has")); return; }
         const fmt = (s) => (s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${String(Math.round(s % 3600 / 60)).padStart(2, "0")}`);
-        const lines = data.items.map((it) => `• clip ${it.clip} ${it.name}${it.new_scene && it.clip > 1 ? _t("takes.new_scene") : ""}`);
+        const lines = data.items.map((it) => `• clip ${it.clip} ${it.name}${it.new_scene && it.clip > 1 ? _t("takes.new_scene") : ""}${it.draft_upscale ? _t("takes.draft_upscale_fill_tag") : ""}`);
         const head = _t("takes.branch_clip_s_to_generate_in", { name: br.name, length: data.items.length })
             + (data.line ? _t("takes.starting_point_the_master_plan") : _t("takes.starting_point_the_selection_of_this"))
             + (data.eta ? _t("takes.estimated_time_from_previous_generations", { v0: fmt(data.eta) }) : "");
@@ -1267,6 +1276,50 @@
             toast(_t("takes.generation_s_added_to_the_queue", { length: (res.launched || []).length }) + (res.assembly ? _t("takes.then_assembly") : ""));
             studioPollSoon(300);
         } catch (e) { alert(e.message); }
+    }
+    // 0.72.1: per-column contour layout for the takes tree — keeps the master line (first child at every step) on a
+    // straight top row while packing forks in disjoint columns on the same row instead of stacking a global staircase
+    function layoutForest(items, children, topY, cardH, vg, xOf) {
+        const colBottom = {};
+        const layoutTree = (it) => {
+            const kids = children[it.key] || [];
+            it.y = 0;
+            const top = { [it.index]: 0 }, bot = { [it.index]: cardH }, nodes = [it];
+            for (let i = 0; i < kids.length; i++) {
+                const sub = layoutTree(kids[i]);
+                let shift = 0;
+                if (i > 0) {
+                    shift = -Infinity;
+                    for (const [c, subTop] of Object.entries(sub.top)) {
+                        if (bot[c] !== undefined) shift = Math.max(shift, bot[c] + vg - subTop);
+                    }
+                    if (!Number.isFinite(shift)) shift = cardH + vg;
+                }
+                for (const m of sub.nodes) { m.y += shift; nodes.push(m); }
+                for (const [c, subTop] of Object.entries(sub.top)) {
+                    const t = subTop + shift;
+                    top[c] = top[c] === undefined ? t : Math.min(top[c], t);
+                }
+                for (const [c, subBot] of Object.entries(sub.bot)) {
+                    const b = subBot + shift;
+                    bot[c] = bot[c] === undefined ? b : Math.max(bot[c], b);
+                }
+            }
+            return { top, bot, nodes };
+        };
+        const roots = items.filter((it) => !it.parent).sort((a, b) => a.index - b.index || a.order - b.order);
+        for (const root of roots) {
+            const sub = layoutTree(root);
+            let top = topY;
+            for (const [c, subTop] of Object.entries(sub.top)) {
+                if (colBottom[c] !== undefined) top = Math.max(top, colBottom[c] + vg * 2 - subTop);
+            }
+            for (const m of sub.nodes) { m.y += top; m.x = xOf(m.index); }
+            for (const [c, subBot] of Object.entries(sub.bot)) {
+                colBottom[c] = Math.max(colBottom[c] ?? -Infinity, top + subBot);
+            }
+        }
+        return colBottom;
     }
     function buildBands(p) {
         const n = columnCount(p), def = defBranch();
@@ -1361,10 +1414,13 @@
                 prevKey = cell.key;
             }
             // an empty box to the right of each end of the branch: the next clip, to generate after this take
+            // 0.73.3: kept on the master line and past the end of the master plan; omitted between existing clips on
+            // alternative takes (their hover « + next clip » button stays) so adjacent forks stay on the same row
             const hasChild = new Set(items.filter((it) => it.parent).map((it) => it.parent));
             for (const it of [...items]) {
                 if (it.kind === "startvideo" || it.kind === "cell" || hasChild.has(it.key)) continue;
                 if (it.kind === "ghost" && ["error", "cancelled", "done"].includes(it.job.status)) continue;
+                if (!it.line && it.index < master.clips.length) continue;
                 const slot = { key: "s:" + it.key, kind: "slot", index: it.index + 1, parent: it.key, order: Infinity, branch: br.id,
                     token: it.kind === "take" ? tokenOf(it.record.id) : it.job.token, after: it };
                 items.push(slot);
@@ -1374,36 +1430,7 @@
             const children = {};
             for (const it of items) if (it.parent) (children[it.parent] = children[it.parent] || []).push(it);
             for (const list of Object.values(children)) list.sort((a, b) => a.order - b.order);
-            const colBottom = {};
-            {
-                const span = {};
-                const sizeOf = (it) => {
-                    const kids = children[it.key] || [];
-                    const total = kids.reduce((acc, k) => acc + sizeOf(k), 0) + VG * Math.max(0, kids.length - 1);
-                    return (span[it.key] = Math.max(CARD_H, total));
-                };
-                const place = (it, top) => {
-                    const kids = children[it.key] || [];
-                    // aligned on the top: the first child of each take is on its row, so the master line is a straight row
-                    if (!kids.length) it.y = top;
-                    else {
-                        let yy = top;
-                        for (const k of kids) { place(k, yy); yy += span[k.key] + VG; }
-                        it.y = kids[0].y;
-                    }
-                    it.x = colX(it.index);
-                };
-                const subtree = (it, out = []) => { out.push(it); for (const k of children[it.key] || []) subtree(k, out); return out; };
-                const roots = items.filter((it) => !it.parent).sort((a, b) => a.index - b.index || a.order - b.order);
-                for (const root of roots) {
-                    sizeOf(root);
-                    const members = subtree(root);
-                    let top = y;
-                    for (const c of new Set(members.map((m) => m.index))) if (colBottom[c] !== undefined) top = Math.max(top, colBottom[c] + VG * 2);
-                    place(root, top);
-                    for (const m of members) colBottom[m.index] = Math.max(colBottom[m.index] ?? -Infinity, m.y + CARD_H);
-                }
-            }
+            const colBottom = layoutForest(items, children, y, CARD_H, VG, colX);
             // "générer": clip 1, when the branch has none yet (every other clip comes after a take)
             for (let index = 1; index <= Math.max(1, Math.min(1, n)); index++) {
                 if (items.some((it) => it.index === index)) continue;
@@ -1467,7 +1494,9 @@
         },
             branch ? h("i", { class: "tk-branch-mark", style: `background:${branchColor(branch)}` }) : null,
             copyBadge(record),
-            record.studio ? badges(record.studio.upscale, record.studio.upscale ? _t("takes.latent_upscale_summary", { summary: record.studio.upscale.summary }) : "", record.studio.extra_loras) : null,
+            record.studio ? badges(record.studio.upscale || record.studio.draft_upscale,
+                (record.studio.upscale || record.studio.draft_upscale) ? _t("takes.latent_upscale_summary", { summary: (record.studio.upscale || record.studio.draft_upscale).summary }) : "",
+                (record.studio.models && record.studio.models.loras) || record.studio.extra_loras) : null,
             h("div", { class: "tk-thumb" }, hasPreview(record.id) ? video : h("span", { class: "hint" }, _t("takes.no_preview")),
                 h("span", { class: "tk-dur", title: _t("takes.clip_length") }, clipLength(record.frames ? record.frames - (Number((record.studio || {}).context) || 0) : (clip || {}).frames)),   // 0.64: visible
                 node.line ? h("span", { class: "tk-line-tag", title: _t("takes.line_take_title") }, _t("takes.line_take_tag")) : null),
@@ -1737,6 +1766,13 @@
         };
         const av = st.available;
         const running = facesRunning(record.id);
+        const plusActive = !!(av && av.plus && st.plus_enabled !== false);
+        const tmActive = !!(plusActive && av.plus_tonematch && st.tonematch_enabled !== false);
+        const plusStatus = av && av.ok
+            ? (plusActive
+                ? h("div", { class: "hint tk-faces-plus-status" }, "✨ " + _t(tmActive ? "faces.plus_active_tm" : "faces.plus_active"))
+                : h("div", { class: "hint tk-faces-plus-status" }, _t(av.plus ? "faces.plus_disabled" : "faces.plus_not_installed")))
+            : null;
         const update = () => {
             const k = how();
             const bits = [];
@@ -1792,7 +1828,7 @@
                     h("span", { style: "flex:1" }), ...extra, h("button", { onclick: close }, _t("takes.close"))),
                 stage,
                 h("div", { class: "tk-inline tk-faces-controls" }, play, seek, flabel),
-                rows, note,
+                rows, note, plusStatus,
                 h("p", { class: "hint" }, _t("faces.hint")),
                 h("div", { class: "tk-inline", style: "justify-content:flex-end" }, go)));
         document.body.append(overlay);
@@ -2058,6 +2094,41 @@
     // an empty cell of the master line: the clip of the master plan, generated once, in order (the first one only)
     function cellCard(cell) {
         const clip = cell.clip || {};
+        const br = branchesList().find((b) => b.id === cell.branch) || {};
+        const du = br.draft_upscale && br.draft_upscale.takes ? br.draft_upscale.takes[String(cell.index)] : null;
+        if (du) {
+            const video = du.has_preview && T.studio && T.studio.draftPreviewUrl
+                ? thumbVideo(`du:${cell.branch}:${cell.index}`, () => {
+                    const v = h("video", { muted: true, loop: true, playsinline: true, preload: "metadata", src: T.studio.draftPreviewUrl(cell.branch, cell.index) });
+                    v.muted = true;
+                    v.addEventListener("loadeddata", () => {
+                        const seek = du.context ? Math.min(du.context / 24 + 0.15, (v.duration || 1) / 2) : Math.min(0.5, (v.duration || 1) / 3);
+                        try { v.currentTime = seek; } catch (_) { /* ignore */ }
+                    }, { once: true });
+                    return v;
+                })
+                : null;
+            const w0 = du.width || (br.draft_upscale.source_size || [0, 0])[0];
+            const h0 = du.height || (br.draft_upscale.source_size || [0, 0])[1];
+            const title = cell.active
+                ? _t("takes.draft_upscale_cell_title", { index: cell.index, w0, h0, w: br.width, h: br.height })
+                : _t("takes.draft_upscale_cell_later", { index: cell.index, before: cell.index - 1, w0, h0, w: br.width, h: br.height });
+            return h("div", { class: `tk-card tk-cell tk-cell-draft${cell.active ? " active" : ""}`, "data-cell": `${cell.branch}:${cell.index}`, "data-draft-upscale": "1",
+                style: `left:${cell.x}px;top:${cell.y}px;width:${COLW}px;height:${CARD_H}px`,
+                title,
+                onclick: () => { if (!T.dragged && cell.active) openLaunch({ mode: "line", index: cell.index, after: cell.after, branch: cell.branch }); },
+                onmouseenter: () => { if (video && video.src) { video.muted = !T.soundOnHover; video.play().catch(() => { video.muted = true; video.play().catch(() => {}); }); } },
+                onmouseleave: () => { if (video) video.pause(); } },
+                h("div", { class: "tk-thumb" },
+                    video || h("span", { class: "hint" }, _t("takes.no_preview")),
+                    h("span", { class: "tk-draft-tag" }, _t("takes.draft_upscale_tag")),
+                    h("span", { class: "tk-draft-res" }, `${w0}×${h0} → ${br.width}×${br.height}`),
+                    h("span", { class: "tk-draft-act" }, cell.active ? "▶" : "🔒")),
+                h("div", { class: "tk-meta" },
+                    h("span", {}, `${cell.index} ${clip.continue && cell.index > 1 ? "↪ " : ""}${clip.name || ""}`),
+                    h("span", { class: "hint" }, clipLength(clip.frames))),
+                planButton(cell.index, null, { branch: cell.branch }));
+        }
         const src = sourceThumb(cell.index, cell.branch, "", true);     // an edited video: the slice this clip edits (0.52.4: every cell)
         return h("div", { class: `tk-card tk-cell${cell.active ? " active" : ""}${src ? " has-src" : ""}`, "data-cell": `${cell.branch}:${cell.index}`,
             style: `left:${cell.x}px;top:${cell.y}px;width:${COLW}px;height:${CARD_H}px`,
@@ -2732,6 +2803,6 @@
         // 0.56: a still thumbnail of a take shows its planned part (not the context, not the end buffer)
         // 0.57: the queue's finished list: a take (its viewer when it is of the project open), a video file
         openTake: (index, id, z) => { if (!recordAny(id)) return false; openViewer(index, id, z); return true; },
-        openFile: (ex) => openExport(ex), recordSpan,
+        openFile: (ex) => openExport(ex), recordSpan, _layoutForest: layoutForest,
         restThumb: (v, id) => { const r = recordAny(id); v.__span = r ? spanOf(r.clip, r) : null; if (v.__span && !(v.__span.end > v.__span.start)) v.__span = null; restSpan(v); } };
 })();

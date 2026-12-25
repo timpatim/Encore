@@ -144,6 +144,31 @@ def cut_end(src: Path, dst: Path, frames: int):
     return dst
 
 
+def split_to_comfy_latents(src: Path, dst_video: Path, dst_audio: Path | None = None):
+    """0.73.2: split an h3_motion_context AV .safetensors ({video, audio}) into stock ComfyUI .latent files
+    loadable by ComfyUI's built-in LoadLatent (with empty latent_format_version_0 so multiplier == 1.0)."""
+    header = check_av(src)
+    with open(src, "rb") as handle:
+        size = struct.unpack("<Q", handle.read(8))[0]
+        handle.seek(8 + size)
+        blob = handle.read()
+    v_info = header["video"]
+    va, vb = (int(x) for x in v_info["data_offsets"])
+    v_shape = list(v_info["shape"])
+    if len(v_shape) == 4:
+        v_shape = [1] + v_shape
+    marker = ("F32", [0], b"")
+    write_safetensors(dst_video, {"latent_tensor": (v_info["dtype"], v_shape, blob[va:vb]), "latent_format_version_0": marker})
+    if dst_audio is not None:
+        a_info = header["audio"]
+        aa, ab = (int(x) for x in a_info["data_offsets"])
+        a_shape = list(a_info["shape"])
+        if len(a_shape) == 3:
+            a_shape = [1] + a_shape
+        write_safetensors(dst_audio, {"latent_tensor": (a_info["dtype"], a_shape, blob[aa:ab]), "latent_format_version_0": marker})
+    return dst_video, dst_audio
+
+
 # --------------------------------------------------------------------------- the .pt of the plugin
 class _Tensor:
     def __init__(self, dtype, shape, data):

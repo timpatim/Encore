@@ -132,4 +132,21 @@ const p66NoDlg = X.parseDescription(inlineDesc, { free: true, dialogue: [], defa
 assert.strictEqual(p66NoDlg.shots[0].blocks[1].speaker, "phileas");
 assert.strictEqual(p66NoDlg.shots[1].blocks[1].speaker, "garm");
 
+// 0.72: "scene" subject kind (default keep = partial) & subjectless dialogue lines
+assert.ok(H3.SUBJECT_KINDS.includes("scene"));
+assert.strictEqual(H3.defaultKeepFor("scene"), "partial");
+assert.strictEqual(H3.defaultKeepFor("person"), "identical");
+const p72 = fresh();
+p72.subjects.salon = { kind: "scene", description: "warm living room with the group", pictures: [{ file: "rue" }] };
+p72.clips[0].description = "Look inspired by @salon.\n[Shot 1] @fillette walks across the room. voice-over, warmly: <d>[French] Il était une fois</d>";
+p72.clips[0].dialogue = [{ speaker: "", text: "Il était une fois", language: "French" }];
+assert.deepStrictEqual(H3.validate(p72).filter((m) => m.level === "error"), []);
+assert.deepStrictEqual([...H3.speakersOf(p72.clips[0], H3.clipSubjects(p72, p72.clips[0], 1))], []);
+const parsed72 = X.parseDescription(p72.clips[0].description, { free: true, dialogue: p72.clips[0].dialogue, defaultLang: "French", subjects: p72.subjects });
+assert.strictEqual(parsed72.shots[0].blocks[0].text, "@fillette walks across the room.");
+assert.strictEqual(parsed72.shots[0].blocks[1].speaker, "");
+assert.strictEqual(parsed72.shots[0].blocks[1].tone, "voice-over, warmly");
+assert.strictEqual(parsed72.shots[0].blocks[1].text, "Il était une fois");
+assert.strictEqual(X.serializeDescription(parsed72.style, parsed72.shots), p72.clips[0].description);
+
 console.log("plan screen helpers OK");

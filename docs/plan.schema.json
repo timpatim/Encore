@@ -271,13 +271,24 @@
           "notes": {
             "type": "string"
           },
+          "edit": {
+            "type": "boolean",
+            "description": "edit_video mode only: false marks a clip that generates freely without editing the source video."
+          },
+          "edit_start": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "edit_video mode only: explicit start time (seconds in the source video) for this clip's visible slice, enabling multiple edited intervals."
+          },
           "dialogue": {
             "type": "array",
             "description": "free mode: the lines spoken in this clip, for the checker. The prompt holds what H3 actually says.",
             "items": {
               "type": "object",
               "required": [
-                "speaker",
                 "text"
               ],
               "additionalProperties": false,
@@ -286,8 +297,11 @@
               },
               "properties": {
                 "speaker": {
-                  "type": "string",
-                  "description": "Name of a subject."
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Name of a subject, or empty/omitted for a line not attached to a declared subject."
                 },
                 "text": {
                   "type": "string",
@@ -443,6 +457,7 @@
             "enum": [
               "person",
               "place",
+              "scene",
               "object",
               "outfit",
               "style",

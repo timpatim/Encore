@@ -38,15 +38,23 @@ _PLAN_KEYS = {
     "edit_video",
 }
 FILE_KINDS = ("image", "voice", "video")
-SUBJECT_KINDS = ("person", "place", "object", "outfit", "style", "action", "pose")
-KIND_WORDS = {"person": "a character", "place": "a place", "object": "an object", "outfit": "an outfit",
+SUBJECT_KINDS = ("person", "place", "scene", "object", "outfit", "style", "action", "pose")
+KIND_WORDS = {"person": "a character", "place": "a place",
+              "scene": "a scene reference (setting, characters, lighting and atmosphere)",
+              "object": "an object", "outfit": "an outfit",
               "style": "a visual style", "action": "an action", "pose": "a pose"}
-DEFAULT_ROLES = {"person": "appearance", "place": "scene", "object": "appearance", "outfit": "outfit",
+DEFAULT_ROLES = {"person": "appearance", "place": "scene", "scene": "scene reference",
+                 "object": "appearance", "outfit": "outfit",
                  "style": "visual style", "action": "motion", "pose": "pose"}
 KEEP_MARKERS = {"identical": "fully_preserved", "partial": "partially_preserved",
                 "attribute": "attribute_transfer", "loose": "weak_reference"}
 VOICE_MARKERS = {"exact": "fully_copy", "partial": "partially_copy", "timbre": "reference", "loose": "weak_reference"}
 DEFAULT_KEEP, DEFAULT_VOICE_KEEP = "identical", "timbre"
+DEFAULT_KEEP_BY_KIND = {"scene": "partial"}
+SCENE_PARTIAL_REASON = (
+    "preserve the setting, characters' appearance, lighting and atmosphere from the reference while "
+    "camera angle, framing, character positions and motion evolve freely with the action"
+)
 # 0.62.4: when a subject's voice goes with a clip: « auto » only if it speaks there (a line <d>…</d> or a dialogue line
 # of its own; a prompt written by hand keeps all its voices), « always », « never »
 VOICE_USES, DEFAULT_VOICE_USE = ("auto", "always", "never"), "auto"
@@ -293,7 +301,7 @@ def _validate_dialogue(clip, label, frames, free, errors, warnings):
             if key not in _DIALOGUE_KEYS and not key.startswith("_"):
                 warnings.append(f"{where}: unknown key '{key}' is ignored")
         speaker, text = line.get("speaker"), line.get("text")
-        if not isinstance(speaker, str) or not SUBJECT_NAME_RE.match(speaker):
+        if speaker not in (None, "") and (not isinstance(speaker, str) or not SUBJECT_NAME_RE.match(speaker)):
             errors.append(f"{where}: 'speaker' must be the name of a subject (got {speaker!r})")
         if not isinstance(text, str) or not text.strip():
             errors.append(f"{where}: 'text' must be a non-empty string")
@@ -944,7 +952,7 @@ def mentioned_subjects(clip, instruction=None):
                 names.append(name)
     for line in clip.get("dialogue") or []:
         speaker = line.get("speaker") if isinstance(line, dict) else None
-        if isinstance(speaker, str) and speaker not in names:
+        if isinstance(speaker, str) and speaker and speaker not in names:
             names.append(speaker)
     return names
 
@@ -969,16 +977,19 @@ def mark_speakers(text, number, dialogue, ids):
         found = [x for x in SPEAKER_RE.finditer(seg) if x.group(1) in number]
         explicit = [x for x in found if x.group(2)]
         speaker = explicit[-1].group(1) if explicit else None
+        dlg_matched = False
         if speaker is None:
             said = _squash(m.group(1))
             for line in dialogue or []:
                 who, words = (line or {}).get("speaker"), _squash(str((line or {}).get("text") or ""))
-                if who in number and words and words in said:
-                    speaker = who
+                if words and words in said:
+                    dlg_matched = True
+                    if who in number:
+                        speaker = who
                     break
-        if speaker is None and found:
+        if speaker is None and not dlg_matched and found:
             speaker = found[0].group(1)
-        if speaker is None and cut == last_end:
+        if speaker is None and not dlg_matched and cut == last_end:
             speaker = last_speaker
         if speaker:
             ids.setdefault(speaker, len(ids) + 1)
@@ -1128,8 +1139,10 @@ def _compose_defs_and_retention(subjects, names, uses, number, ids, shots, key_s
         defs.append(line + ".")
         seen = [f"[Shot {i + 1}]" for i, b in enumerate(shots) if re.search(rf"(?<![\w@])@{re.escape(name)}(?![\w-])", b)]
         scope = f" (appears in {', '.join(seen)})" if seen else ""
-        keep = use.get("keep", DEFAULT_KEEP)
-        why = mention_text(use.get("note") or "", number, ids).strip() or KEEP_REASONS[keep]
+        default_keep = DEFAULT_KEEP_BY_KIND.get(kind, DEFAULT_KEEP)
+        keep = use.get("keep", default_keep)
+        default_why = SCENE_PARTIAL_REASON if kind == "scene" and keep == "partial" else KEEP_REASONS[keep]
+        why = mention_text(use.get("note") or "", number, ids).strip() or default_why
         retention.append(f"<Subject {number[name]}>{scope}: {KEEP_MARKERS[keep]} - {why}")
     if first:
         defs.append(f"{{picture:{first}}} is the first frame of [Shot 1].")

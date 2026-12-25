@@ -90,7 +90,7 @@ def portion_of(record):
 
 
 def predecessor_of(record):
-    return ((record or {}).get("studio") or {}).get("predecessor")
+    return ((record or {}).get("studio") or {}).get("predecessor") or (record or {}).get("parent")
 
 
 def branch_of(record, default=None):
@@ -297,11 +297,34 @@ def frozen_of(path: Path, branch_id, known=None, pending=None):
     the first generation of the branch: it is the contract of the branch."""
     known = records_by_id(path) if known is None else known
     pending = _pending_of(path) if pending is None else pending
-    if not has_own_takes(path, branch_id, known, pending):
+    draft_clips = []
+    try:
+        meta = json.loads((path / "project.json").read_text(encoding="utf-8")) if (path / "project.json").is_file() else {}
+        br = next((b for b in meta.get("branches") or [] if b.get("id") == branch_id), None)
+        du_takes = ((br or {}).get("draft_upscale") or {}).get("takes") or {}
+        draft_clips = sorted(int(k) for k in du_takes if str(k).isdigit())
+    except (OSError, ValueError):
+        draft_clips = []
+    if not has_own_takes(path, branch_id, known, pending) and not draft_clips:
         return None
-    launched = sorted(line_of(path, branch_id, known, pending))
+    launched = sorted(set(line_of(path, branch_id, known, pending)) | set(draft_clips))
+    subs = set(used_subjects(path, branch_id, known, pending))
+    if draft_clips:
+        master_plan = load(path)["masters"].get(branch_id) or {}
+        m_clips = master_plan.get("clips") or []
+        m_subs = set((master_plan.get("subjects") or {}).keys())
+        for i in draft_clips:
+            if 0 < i <= len(m_clips):
+                text = " ".join(str(v or "") for v in (m_clips[i - 1].get("description"), m_clips[i - 1].get("prompt_override")))
+                for s in m_subs:
+                    if f"@{s}" in text:
+                        subs.add(s)
+                for ln in m_clips[i - 1].get("lines") or []:
+                    sp = (ln or {}).get("speaker")
+                    if sp in m_subs:
+                        subs.add(sp)
     return {"clips": max(launched) if launched else 0, "launched": launched,
-            "subjects": used_subjects(path, branch_id, known, pending)}
+            "subjects": sorted(subs)}
 
 
 def used_subjects(path: Path, branch_id, known=None, pending=None):

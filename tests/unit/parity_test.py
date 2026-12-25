@@ -83,6 +83,9 @@ VOICE_VARIANTS = [
                      "description": "[Shot 1] @homme looks at @fillette. <d>Silence !</d>"}}),
     with_voices({0: {"prompt_override": "@fillette and @homme and @rue in the street."}}),  # by hand: all its voices
     with_voices({0: {"dialogue": [], "summary": "@rue (S) hums, @homme waits.", "description": "[Shot 1] @fillette sits."}}),  # marked (S)
+    # 0.72: subjectless dialogue line beside a mentioned subject must NOT pull that subject's voice
+    with_voices({0: {"dialogue": [{"speaker": "", "text": "Une voix lointaine", "language": "French"}],
+                     "description": "[Shot 1] @fillette looks around. <d>[French] Une voix lointaine</d>"}}),
 ]
 
 

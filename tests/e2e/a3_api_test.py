@@ -129,12 +129,14 @@ try:
     run()
     check("once made, the take is still selected", {c["index"]: c["selected"] for c in call(S, P + "/takes")["clips"]}.get(5) == p5)
 
-    # ---------------- the settings of the project are saved (0.44.1: lost in 0.42) and used by the next generation
+    # ---------------- branch generation settings (0.74: model & sampling on the branch) and project settings (crf)
     st = call(S, P)["settings"]
-    out = call(S, P + "/settings", dict(st, unet_name="autre_modele_h3.safetensors", steps=6), "PUT")
-    pr = call(S, P)["settings"]
-    check("project settings saved", out.get("settings", {}).get("unet_name") == "autre_modele_h3.safetensors"
-          and pr["unet_name"] == "autre_modele_h3.safetensors" and pr["steps"] == 6, out.get("error"))
+    out_p = call(S, P + "/settings", dict(st, crf=17), "PUT")
+    check("project settings saved (crf)", out_p.get("settings", {}).get("crf") == 17 and call(S, P)["settings"]["crf"] == 17, out_p.get("error"))
+    out = call(S, P + "/branches/b1", {"unet_name": "autre_modele_h3.safetensors", "steps": 6}, "PUT")
+    br1 = next(b for b in call(S, P)["branches"] if b["id"] == "b1")
+    check("branch model & steps saved", out.get("branch", {}).get("unet_name") == "autre_modele_h3.safetensors"
+          and br1["unet_name"] == "autre_modele_h3.safetensors" and br1["steps"] == 6, out.get("error"))
     call(S, P + "/generate", {"clip": 2, "after": t1, "branch": "b1"}); run()
     wf = json.load(open(tmp("mock_last_prompt.json")))
     check("…and sent to ComfyUI with the next generation",
